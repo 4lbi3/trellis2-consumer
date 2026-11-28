@@ -10,3 +10,5 @@ __pycache__/
 *.pyc
 # Firmware binaries (downloaded by firmware-gc11.0.1/fetch-firmware.sh)
 firmware-gc11.0.1/amdgpu/
+# Site-specific overrides sourced by env.sh
+env.local.sh

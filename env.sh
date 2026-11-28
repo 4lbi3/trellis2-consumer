@@ -27,3 +27,6 @@ export HF_HOME="${HF_HOME:-$HOME/.cache/huggingface}"
 export TRITON_CACHE_DIR="$ROOT/cache/triton"
 export FLEX_GEMM_AUTOTUNE_CACHE_PATH="$ROOT/cache/flex_gemm_autotune.json"
 export MALLOC_ARENA_MAX=2
+
+# Site-specific overrides (not versioned), e.g. `export HF_HOME=/data/huggingface`
+if [ -f "$ROOT/env.local.sh" ]; then source "$ROOT/env.local.sh"; fi

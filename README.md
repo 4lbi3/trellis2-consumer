@@ -42,6 +42,9 @@ python download_models.py --pipelines 512      # add 1024 and/or 1024_cascade if
 `setup.sh` is idempotent (~4 minutes on the 780M) and ends with a check: extensions import, `cubvh`
 is absent, no copyleft module is loaded.
 
+Site-specific settings (for example `export HF_HOME=/data/huggingface` to keep the models on another
+disk) go in an optional `env.local.sh` next to `env.sh`; it is sourced automatically and not versioned.
+
 ## Usage
 
 ```bash
