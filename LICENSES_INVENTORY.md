@@ -41,6 +41,12 @@ model cards. **This is not legal advice**: it is a list for whoever has to revie
   urllib3, filelock, charset-normalizer, moderngl, glcontext, inquirerpy, pfzy, wcwidth, rocm-bootstrap (MIT);
   certifi, tqdm (MPL-2.0 / MIT); pillow (MIT-CMU); typing_extensions (PSF-2.0); packaging (Apache-2.0 or BSD-2).
   `imageio-ffmpeg` can download an FFmpeg binary (LGPL/GPL) only when used for video: not used here.
+- **Web UI** (`app.py`): gradio, gradio-client (Apache-2.0; the browser bundle includes its 3D viewer);
+  fastapi, uvicorn, starlette, httpx, httpcore, h11, anyio, pydantic, typer, rich, markdown-it-py, mdurl,
+  pydub, pytz, tomlkit, safehttpx, groovy, hf-gradio, annotated-types, annotated-doc, typing-inspection,
+  brotli (MIT / BSD); python-multipart, opentelemetry-api, tzdata (Apache-2.0); click, pandas, pygments,
+  python-dateutil, semantic-version (BSD); shellingham (ISC); orjson (Apache-2.0 or MIT, parts MPL-2.0).
+  Gradio analytics are disabled by `app.py` (`GRADIO_ANALYTICS_ENABLED=False`).
 - **Firmware** (optional, Radeon 780M fix): AMD linux-firmware files, redistributable under AMD's firmware
   license; not stored in this repository (`firmware-gc11.0.1/fetch-firmware.sh` downloads them).
 

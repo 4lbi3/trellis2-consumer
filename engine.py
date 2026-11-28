@@ -1,0 +1,264 @@
+"""Reusable TRELLIS.2 generation engine for AMD GPUs (ROCm), shared by generate.py and app.py.
+
+The engine loads the pipeline once and can then run any of the pipeline types it was built for.
+With weight streaming (default) idle models take no RAM, so one engine can serve 512, 1024 and
+1024_cascade without reloading anything.
+
+Memory optimizations (all lossless):
+- load only the flow models the selected pipeline types use;
+- weight streaming: weights are read from disk straight into GPU memory only while a model runs
+  (shims/streaming_models.py);
+- requires_grad_(False) on every weight (FlexGEMM otherwise builds backward neighbour maps);
+- chunked FP32 LayerNorm for large 2-D tensors;
+- release_memory() (gc + empty_cache + malloc_trim) after loading and after every stage;
+- patches that free decoder, export and CuMesh remeshing intermediates (patches/);
+- everything under torch.no_grad(), no preview rendering, direct GLB export.
+"""
+import ctypes
+import gc
+import json
+import os
+import resource
+import time
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+from huggingface_hub import snapshot_download
+from PIL import Image
+
+from download_models import EXCLUDED, PINS, PIPELINES
+
+ROOT = Path(__file__).resolve().parent
+REMBG = {"birefnet": "ZhengPeng7/BiRefNet", "rmbg2": "briaai/RMBG-2.0"}
+MAIN_REPO = "microsoft/TRELLIS.2-4B"
+
+
+def release_memory():
+    gc.collect()
+    if torch.cuda.is_initialized():
+        torch.cuda.empty_cache()
+    trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
+    if trim is not None:
+        trim.argtypes = [ctypes.c_size_t]
+        trim(0)
+
+
+def chunked_layer_norm(module, x, original, max_elements=8 * 1024 * 1024):
+    """Normalize large 2-D half/bf16 inputs in FP32 row blocks instead of one FP32 copy."""
+    if (x.ndim != 2 or tuple(module.normalized_shape) != (x.shape[-1],)
+            or x.dtype not in (torch.float16, torch.bfloat16)
+            or x.numel() <= max_elements or torch.is_grad_enabled()):
+        return original(module, x)
+    rows = max(1, max_elements // x.shape[1])
+    out = torch.empty_like(x)
+    for s in range(0, x.shape[0], rows):
+        e = min(s + rows, x.shape[0])
+        out[s:e].copy_(F.layer_norm(x[s:e].float(), module.normalized_shape,
+                                    module.weight, module.bias, module.eps))
+    return out
+
+
+def rss_now_gib():
+    with open("/proc/self/status") as f:
+        for line in f:
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) / 2**20
+    return 0.0
+
+
+def rss_peak_gib():
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
+
+
+class Timer:
+    """Per-stage wall time, GPU memory peaks and process RSS."""
+
+    def __init__(self, verbose=True):
+        self.rows = []
+        self.verbose = verbose
+
+    def __call__(self, name):
+        timer = self
+
+        class _Stage:
+            def __enter__(self):
+                if torch.cuda.is_initialized():
+                    torch.cuda.synchronize()
+                    torch.cuda.reset_peak_memory_stats()
+                self.t = time.perf_counter()
+                if timer.verbose:
+                    print(f"[stage] {name} ...", flush=True)
+
+            def __exit__(self, *exc):
+                gpu = torch.cuda.is_initialized()
+                if gpu:
+                    torch.cuda.synchronize()
+                row = {"stage": name, "seconds": round(time.perf_counter() - self.t, 2),
+                       "peak_alloc_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2) if gpu else 0.0,
+                       "peak_reserved_gib": round(torch.cuda.max_memory_reserved() / 2**30, 2) if gpu else 0.0,
+                       "max_rss_gib": round(rss_peak_gib(), 2), "rss_now_gib": round(rss_now_gib(), 2),
+                       "ok": exc[0] is None}
+                timer.rows.append(row)
+                if timer.verbose:
+                    print(f"[stage] {name}: {row}", flush=True)
+                release_memory()
+        return _Stage()
+
+
+def model_snapshot(repo, local_only=True):
+    return snapshot_download(repo, revision=PINS[repo], local_files_only=local_only)
+
+
+def available_pipelines():
+    """Pipeline types whose checkpoints are all downloaded locally."""
+    try:
+        snap = Path(model_snapshot(MAIN_REPO))
+    except Exception:
+        return []
+    models = json.loads((snap / "pipeline.json").read_text())["args"]["models"]
+    ok = []
+    for p in PIPELINES:
+        needed = [v for k, v in models.items() if k not in EXCLUDED[p] and v.startswith("ckpts/")]
+        if all((snap / f"{v}.safetensors").exists() for v in needed):
+            ok.append(p)
+    return ok
+
+
+def build_config(pipelines, low_vram, session, rembg):
+    """Write a pipeline.json that keeps only the flow models the given pipeline types need."""
+    needed = [MAIN_REPO, "microsoft/TRELLIS-image-large",
+              "facebook/dinov3-vitl16-pretrain-lvd1689m", REMBG[rembg]]
+    snap = {r: model_snapshot(r) for r in needed}
+    config = json.loads((Path(snap[MAIN_REPO]) / "pipeline.json").read_text())
+    models = config["args"]["models"]
+    excluded = set.intersection(*(set(EXCLUDED[p]) for p in pipelines))
+    for name in excluded:
+        models.pop(name)
+    models["sparse_structure_decoder"] = str(Path(snap["microsoft/TRELLIS-image-large"]) / "ckpts/ss_dec_conv3d_16l8_fp16")
+    cond = config["args"]["image_cond_model"]["args"]
+    cond["model_name"] = snap[cond["model_name"]]
+    # Background removal: BiRefNet (MIT) instead of RMBG-2.0 (CC BY-NC); same BiRefNet wrapper
+    assert config["args"]["rembg_model"]["name"] == "BiRefNet", config["args"]["rembg_model"]
+    config["args"]["rembg_model"]["args"]["model_name"] = snap[REMBG[rembg]]
+    config["args"]["low_vram"] = low_vram
+    config["args"]["default_pipeline_type"] = pipelines[0]
+    session.mkdir(parents=True, exist_ok=True)
+    path = session / "pipeline.json"
+    path.write_text(json.dumps(config, indent=1))
+    return snap[MAIN_REPO], path
+
+
+class Engine:
+    def __init__(self, pipelines=("512",), stream=True, profile="low-vram", rembg="birefnet",
+                 rembg_dtype="fp16", chunk_norm=True, session=None, verbose=True):
+        if stream and profile != "low-vram":
+            raise ValueError("stream requires profile low-vram (disable streaming with all-gpu)")
+        self.pipelines = list(pipelines)
+        self.stream, self.profile, self.rembg, self.rembg_dtype = stream, profile, rembg, rembg_dtype
+        self.verbose = verbose
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")
+        os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+        from trellis2.pipelines import Trellis2ImageTo3DPipeline
+        from trellis2.modules.norm import LayerNorm32
+
+        if chunk_norm and not getattr(LayerNorm32, "_chunked", False):
+            original = LayerNorm32.forward
+            LayerNorm32.forward = lambda self, x: chunked_layer_norm(self, x, original)
+            LayerNorm32._chunked = True
+
+        self.session = Path(session) if session else ROOT / "runs" / time.strftime("%Y%m%d-%H%M%S")
+        snap, cfg_path = build_config(self.pipelines, profile == "low-vram", self.session, rembg)
+        self.timer = Timer(verbose)
+
+        if stream:
+            import streaming_models
+            import trellis2.models as trellis_models
+            self._streaming = streaming_models
+            orig = getattr(trellis_models, "_orig_from_pretrained", trellis_models.from_pretrained)
+            trellis_models._orig_from_pretrained = orig
+
+            def _streamed_from_pretrained(path, **kwargs):
+                # build without random init and without weights in RAM; weights come from the file on use
+                if kwargs or not os.path.exists(f"{path}.json"):
+                    module = orig(path, **kwargs)
+                    streaming_models.StreamedModule(module, f"{path}.safetensors", os.path.basename(path))
+                else:
+                    module = streaming_models.construct_streamed(path, trellis_models, orig)
+                release_memory()
+                return module
+            trellis_models.from_pretrained = _streamed_from_pretrained
+
+        with self.timer("load"):
+            pipe = Trellis2ImageTo3DPipeline.from_pretrained(snap, config_file=os.path.relpath(cfg_path, snap))
+            for m in list(pipe.models.values()) + [pipe.image_cond_model.model, pipe.rembg_model.model]:
+                if m is not None:
+                    m.requires_grad_(False)
+            if rembg_dtype == "fp16":
+                # BiRefNet in fp16: equivalent masks (IoU 0.988 vs RMBG-2.0, same as fp32), 4x faster
+                pipe.rembg_model.model.half()
+            if stream:
+                cfg_args = json.loads(cfg_path.read_text())["args"]
+                for wrapper, key in ((pipe.image_cond_model, "image_cond_model"),
+                                     (pipe.rembg_model, "rembg_model")):
+                    weights = Path(cfg_args[key]["args"]["model_name"]) / "model.safetensors"
+                    self._streaming.StreamedModule(wrapper.model, weights, key)
+                release_memory()
+            # all-gpu: moves every model to the GPU; low-vram: only sets the device, the pipeline
+            # moves each model to the GPU while it runs.
+            pipe.cuda()
+        self.pipe = pipe
+        self.load_row = self.timer.rows[-1]
+
+    def preprocess(self, image):
+        """Background removal (if the image has no alpha) + crop; returns an RGBA PIL image."""
+        with torch.no_grad():
+            return self.pipe.preprocess_image(image)
+
+    def generate(self, image, output, pipeline="512", seed=42, steps=12, texture_size=1024,
+                 decimation=200000, preprocessed=False):
+        """Image (path or PIL) -> GLB at `output`. Returns a report dict with per-stage stats."""
+        if pipeline not in self.pipelines:
+            raise ValueError(f"pipeline {pipeline} not loaded (available: {self.pipelines})")
+        import cumesh.bvh
+        import o_voxel
+        timer = Timer(self.verbose)
+        if self.stream:
+            self._streaming.STATS.clear()
+        bvh_stats = getattr(cumesh.bvh, "STATS", [])
+        bvh_stats.clear()
+        if isinstance(image, (str, Path)):
+            image = Image.open(image)
+        sampler = {"steps": steps}
+        with torch.no_grad():
+            if not preprocessed:
+                with timer("preprocess"):
+                    image = self.pipe.preprocess_image(image)
+            with timer("generate"):
+                mesh = self.pipe.run(image, seed=seed, preprocess_image=False, pipeline_type=pipeline,
+                                     sparse_structure_sampler_params=sampler, shape_slat_sampler_params=sampler,
+                                     tex_slat_sampler_params=sampler)[0]
+            del image
+            with timer("export_glb"):
+                glb = o_voxel.postprocess.to_glb(
+                    vertices=mesh.vertices, faces=mesh.faces, attr_volume=mesh.attrs, coords=mesh.coords,
+                    attr_layout=self.pipe.pbr_attr_layout, grid_size=round(1 / mesh.voxel_size),
+                    aabb=[[-0.5] * 3, [0.5] * 3], decimation_target=decimation,
+                    texture_size=texture_size, remesh=True, remesh_band=1, remesh_project=0,
+                    use_tqdm=False)
+                del mesh
+                Path(output).parent.mkdir(parents=True, exist_ok=True)
+                glb.export(str(output), file_type="glb", extension_webp=True)
+        return {
+            "output": str(output),
+            "params": {"pipeline": pipeline, "seed": seed, "steps": steps, "texture_size": texture_size,
+                       "decimation": decimation, "stream": self.stream, "profile": self.profile,
+                       "rembg": self.rembg, "rembg_dtype": self.rembg_dtype},
+            "device": torch.cuda.get_device_name(0), "torch": torch.__version__,
+            "stages": timer.rows, "total_seconds": round(sum(r["seconds"] for r in timer.rows), 1),
+            "stream_loads": [{"model": n, "seconds": s, "gib": g}
+                             for n, s, g in (self._streaming.STATS if self.stream else [])],
+            "bvh_calls": [{"verts": v, "faces": f, "queries": q, "seconds": round(s, 2)}
+                          for v, f, q, s in bvh_stats],
+            "glb_bytes": Path(output).stat().st_size,
+        }

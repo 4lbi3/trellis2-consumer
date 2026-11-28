@@ -1,0 +1,225 @@
+"""Web UI for TRELLIS.2 on AMD GPUs: generate GLBs from images and browse every GLB produced.
+
+Built on engine.py (weight streaming, BiRefNet, per-pipeline model selection). The 3D viewer renders
+in the browser of whoever is looking, so the server does no preview rendering; gallery thumbnails
+are rendered on the CPU.
+
+Usage:
+    source env.sh
+    python app.py                          # http://127.0.0.1:7860
+    python app.py --host 0.0.0.0           # reachable from the local network (no auth by default!)
+    python app.py --host 0.0.0.0 --auth user:password
+"""
+import os
+
+os.environ.setdefault("GRADIO_ANALYTICS_ENABLED", "False")  # no usage statistics sent to Gradio
+
+import argparse
+import hashlib
+import json
+import random
+import time
+from datetime import datetime
+from pathlib import Path
+
+import gradio as gr
+
+from engine import ROOT, Engine, Timer, available_pipelines
+
+MAX_SEED = 2**31 - 1
+THUMBS = ROOT / "cache" / "thumbnails"
+PIPELINE_HELP = {
+    "512": "512 — fastest (a few minutes)",
+    "1024": "1024 direct — more detail, no 512 models",
+    "1024_cascade": "1024 cascade — 512 shape refined to 1024",
+}
+
+
+# ----------------------------------------------------------------------------- generation
+
+def make_generate(engine, out_root):
+    def generate(image, pipeline, seed, randomize, steps, texture_size, decimation,
+                 progress=gr.Progress(track_tqdm=True)):
+        if image is None:
+            raise gr.Error("Upload an image first.")
+        if randomize:
+            seed = random.randint(0, MAX_SEED)
+        job = out_root / datetime.now().strftime("%Y%m%d-%H%M%S")
+        job.mkdir(parents=True, exist_ok=True)
+        image.save(job / "input.png")
+
+        progress(0, desc="Removing background")
+        timer = Timer(verbose=False)
+        with timer("preprocess"):
+            processed = engine.preprocess(image)
+        processed.save(job / "processed.png")
+        yield processed, None, None, f"Background removed in {timer.rows[-1]['seconds']} s. Generating…", seed
+
+        report = engine.generate(processed, job / "model.glb", pipeline=pipeline, seed=int(seed),
+                                 steps=int(steps), texture_size=int(texture_size),
+                                 decimation=int(decimation), preprocessed=True)
+        report["stages"] = timer.rows + report["stages"]
+        report["total_seconds"] = round(sum(r["seconds"] for r in report["stages"]), 1)
+        (job / "report.json").write_text(json.dumps(report, indent=1))
+        try:
+            from preview_glb import thumbnail
+            thumbnail(job / "model.glb", job / "thumbnail.png")
+        except Exception as e:  # a missing thumbnail must not lose the GLB
+            print("thumbnail failed:", e)
+        yield processed, str(job / "model.glb"), str(job / "model.glb"), summary(report), seed
+    return generate
+
+
+def summary(report):
+    p = report.get("params") or report.get("args") or {}  # "args": reports written by generate.py
+    lines = [f"**{report.get('total_seconds', '?')} s total** · pipeline `{p.get('pipeline', '?')}` · "
+             f"seed {p.get('seed', '?')} · texture {p.get('texture_size', '?')} · "
+             f"{p.get('decimation', '?')} faces target",
+             "", "| Stage | Seconds | GPU peak (GiB) | Process RAM (GiB) |", "|---|---|---|---|"]
+    for r in report.get("stages", []):
+        lines.append(f"| {r['stage']} | {r['seconds']} | {r['peak_alloc_gib']} | {r['rss_now_gib']} |")
+    if report.get("glb_bytes"):
+        lines.append(f"\nGLB size: {report['glb_bytes'] / 2**20:.1f} MiB")
+    return "\n".join(lines)
+
+
+# ----------------------------------------------------------------------------- gallery
+
+def find_report(glb):
+    for cand in (glb.with_suffix(".json"), glb.parent / "report.json"):
+        if cand.exists():
+            try:
+                return json.loads(cand.read_text())
+            except Exception:
+                pass
+    return None
+
+
+def thumb_for(glb):
+    own = glb.parent / "thumbnail.png"
+    if glb.name == "model.glb" and own.exists():
+        return own
+    key = hashlib.sha1(f"{glb.resolve()}:{glb.stat().st_mtime_ns}".encode()).hexdigest()[:20]
+    cached = THUMBS / f"{key}.png"
+    if not cached.exists():
+        from preview_glb import thumbnail
+        THUMBS.mkdir(parents=True, exist_ok=True)
+        thumbnail(glb, cached)
+    return cached
+
+
+def make_gallery(dirs):
+    def scan(progress=gr.Progress()):
+        glbs = sorted({p.resolve() for d in dirs for p in Path(d).rglob("*.glb")},
+                      key=lambda p: p.stat().st_mtime, reverse=True)
+        items, paths = [], []
+        for glb in progress.tqdm(glbs, desc="Thumbnails"):
+            try:
+                thumb = thumb_for(glb)
+            except Exception as e:
+                print(f"thumbnail failed for {glb}: {e}")
+                continue
+            label = glb.parent.name if glb.name == "model.glb" else glb.stem
+            items.append((str(thumb), f"{label} · {glb.stat().st_size / 2**20:.0f} MiB"))
+            paths.append(str(glb))
+        return items, paths, f"{len(paths)} models found."
+
+    def select(paths, evt: gr.SelectData):
+        glb = Path(paths[evt.index])
+        when = datetime.fromtimestamp(glb.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+        report = find_report(glb)
+        info = f"`{glb}`\n\n{when} · {glb.stat().st_size / 2**20:.1f} MiB"
+        if report:
+            info += "\n\n" + summary(report)
+        return str(glb), str(glb), info
+    return scan, select
+
+
+# ----------------------------------------------------------------------------- UI
+
+def build_ui(engine, out_root, gallery_dirs):
+    pipelines = engine.pipelines
+    generate = make_generate(engine, out_root)
+    scan, select = make_gallery(gallery_dirs)
+
+    with gr.Blocks(title="TRELLIS.2 on ROCm") as demo:
+        gr.Markdown("## TRELLIS.2 on ROCm — image to 3D")
+        with gr.Tab("Generate"):
+            with gr.Row():
+                with gr.Column(scale=1):
+                    image = gr.Image(label="Input image", type="pil", image_mode="RGBA", height=360)
+                    pipeline = gr.Radio([(PIPELINE_HELP.get(p, p), p) for p in pipelines],
+                                        value=pipelines[0], label="Pipeline")
+                    with gr.Row():
+                        seed = gr.Number(value=42, precision=0, label="Seed", minimum=0, maximum=MAX_SEED)
+                        randomize = gr.Checkbox(value=False, label="Random seed")
+                    texture = gr.Radio([1024, 2048, 4096], value=2048, label="Texture size")
+                    decimation = gr.Slider(100_000, 1_000_000, value=500_000, step=50_000, label="Target faces")
+                    with gr.Accordion("Advanced", open=False):
+                        steps = gr.Slider(4, 50, value=12, step=1, label="Sampling steps (all stages)")
+                    run = gr.Button("Generate", variant="primary")
+                with gr.Column(scale=2):
+                    with gr.Row():
+                        processed = gr.Image(label="Background removed", type="pil", height=240,
+                                             interactive=False)
+                        stats = gr.Markdown()
+                    model = gr.Model3D(label="Result", height=520, display_mode="solid",
+                                       clear_color=(0.92, 0.92, 0.92, 1.0))
+                    download = gr.File(label="Download GLB", interactive=False)
+            run.click(generate, [image, pipeline, seed, randomize, steps, texture, decimation],
+                      [processed, model, download, stats, seed])
+
+        with gr.Tab("Gallery") as gallery_tab:
+            paths = gr.State([])
+            with gr.Row():
+                refresh = gr.Button("Refresh", scale=0)
+                count = gr.Markdown()
+            with gr.Row():
+                with gr.Column(scale=1):
+                    gallery = gr.Gallery(label="All generated models (newest first)", columns=4,
+                                         height=640, allow_preview=False)
+                with gr.Column(scale=1):
+                    g_model = gr.Model3D(label="Selected model", height=520, display_mode="solid",
+                                         clear_color=(0.92, 0.92, 0.92, 1.0))
+                    g_file = gr.File(label="Download GLB", interactive=False)
+                    g_info = gr.Markdown()
+            refresh.click(scan, None, [gallery, paths, count])
+            gallery_tab.select(scan, None, [gallery, paths, count])
+            gallery.select(select, [paths], [g_model, g_file, g_info])
+    return demo
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--host", default="127.0.0.1", help="0.0.0.0 to serve on the local network")
+    ap.add_argument("--port", type=int, default=7860)
+    ap.add_argument("--auth", default=None, help="user:password required to open the UI")
+    ap.add_argument("--pipelines", nargs="+", default=None,
+                    help="pipeline types to offer (default: every type whose checkpoints are downloaded)")
+    ap.add_argument("--outputs", default=str(ROOT / "outputs" / "app"), help="where new jobs are saved")
+    ap.add_argument("--gallery", nargs="+", default=None,
+                    help="folders scanned (recursively) for GLBs (default: ./outputs)")
+    ap.add_argument("--no-stream", action="store_true", help="disable weight streaming")
+    args = ap.parse_args()
+
+    pipelines = args.pipelines or available_pipelines()
+    if not pipelines:
+        raise SystemExit("No pipeline checkpoints found: run download_models.py first.")
+    pipelines = sorted(pipelines, key=lambda p: ["512", "1024", "1024_cascade"].index(p))
+    out_root = Path(args.outputs)
+    gallery_dirs = [Path(d) for d in (args.gallery or [ROOT / "outputs"])]
+    out_root.mkdir(parents=True, exist_ok=True)
+
+    t0 = time.time()
+    engine = Engine(pipelines=pipelines, stream=not args.no_stream, verbose=False)
+    print(f"Engine ready in {time.time() - t0:.1f} s · pipelines {pipelines} · models {sorted(engine.pipe.models)}")
+
+    demo = build_ui(engine, out_root, gallery_dirs)
+    demo.queue(default_concurrency_limit=1)  # one GPU: one generation at a time, others wait in line
+    auth = tuple(args.auth.split(":", 1)) if args.auth else None
+    demo.launch(server_name=args.host, server_port=args.port, auth=auth, ssr_mode=False,
+                allowed_paths=[str(out_root), str(THUMBS)] + [str(d) for d in gallery_dirs])
+
+
+if __name__ == "__main__":
+    main()

@@ -65,6 +65,27 @@ python preview_glb.py OUT.glb OUT_preview.png      # 4 views, no OpenGL needed
 Each run writes a JSON report with per-stage time and memory peaks, streaming loads and BVH queries.
 `bench_runs.sh` also logs system memory and GPU clock, power and temperature.
 
+## Web UI
+
+```bash
+source env.sh
+python app.py                                   # http://127.0.0.1:7860
+python app.py --host 0.0.0.0 --auth user:pass   # from other devices on the local network
+```
+
+- **Generate**: upload an image, pick pipeline, seed, texture size and target faces; the UI shows the
+  image after background removal, progress, the resulting GLB in an interactive 3D viewer, a download
+  button and per-stage time and memory.
+- **Gallery**: every GLB under `outputs/` (newest first) with thumbnails; select one to inspect it in
+  3D, download it and see the parameters of its run.
+
+The engine is loaded once with all downloaded pipeline types: with streaming, idle models take no RAM
+(about 1 GiB for the whole idle app). The 3D viewer renders in the browser of whoever is looking, so
+the server does no preview rendering; gallery thumbnails are rendered on the CPU. One generation runs
+at a time; further requests wait in a queue. Jobs are saved in `outputs/app/<timestamp>/`
+(input, background-removed image, GLB, report, thumbnail). Gradio usage statistics are disabled.
+Without `--auth`, anyone who can reach the port can generate: bind to `0.0.0.0` only on trusted networks.
+
 ## What changes compared with TRELLIS.2
 
 | Component | Change | Why |
@@ -78,7 +99,7 @@ Each run writes a JSON report with per-stage time and memory peaks, streaming lo
 | `patches/cumesh-02` | free remeshing intermediates | memory peaks |
 | `shims/nvdiffrast` | `rasterize`/`interpolate` in pure PyTorch | no HIP port of nvdiffrast's rasterizer, its GL backend needs EGL; non-commercial license |
 | `shims/streaming_models.py` | weight streaming (below) | memory on integrated GPUs |
-| `generate.py` | per-pipeline model selection, frozen weights, chunked FP32 LayerNorm, `malloc_trim` | memory |
+| `engine.py` (used by `generate.py` and `app.py`) | per-pipeline model selection, frozen weights, chunked FP32 LayerNorm, `malloc_trim` | memory |
 
 ### Weight streaming
 

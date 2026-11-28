@@ -55,14 +55,22 @@ def render(mesh, eye, size, device):
     return (img.flip(0).cpu().numpy() * 255).astype(np.uint8)  # row 0 = y=-1 -> flip
 
 
+def thumbnail(glb, png, size=384, device="cpu"):
+    """Single 3/4 view of a GLB, rendered on the CPU by default (does not use the GPU)."""
+    mesh = trimesh.load(glb, force="mesh")
+    Image.fromarray(render(mesh, (1.5, 1.0, 1.9), size, device)).save(png)
+    return png
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("glb")
     ap.add_argument("png")
     ap.add_argument("--size", type=int, default=512)
+    ap.add_argument("--cpu", action="store_true", help="render on the CPU (leave the GPU alone)")
     args = ap.parse_args()
     mesh = trimesh.load(args.glb, force="mesh")
-    device = "cuda" if torch.cuda.is_available() else "cpu"
+    device = "cuda" if torch.cuda.is_available() and not args.cpu else "cpu"
     eyes = [(0, 0.3, 2.2), (2.2, 0.3, 0), (0, 0.3, -2.2), (1.5, 1.4, 1.5)]
     tiles = [render(mesh, e, args.size, device) for e in eyes]
     grid = np.concatenate([np.concatenate(tiles[:2], 1), np.concatenate(tiles[2:], 1)], 0)
