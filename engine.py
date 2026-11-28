@@ -16,6 +16,7 @@ Memory optimizations (all lossless):
 """
 import ctypes
 import gc
+import inspect
 import json
 import os
 import resource
@@ -32,6 +33,13 @@ from download_models import EXCLUDED, PINS, PIPELINES
 ROOT = Path(__file__).resolve().parent
 REMBG = {"birefnet": "ZhengPeng7/BiRefNet", "rmbg2": "briaai/RMBG-2.0"}
 MAIN_REPO = "microsoft/TRELLIS.2-4B"
+
+
+# UV unwrapping: clusters larger than this are split before xatlas (0 = never split). xatlas handles
+# each cluster on one thread with superlinear cost. On a 500k-face mesh whose fast clustering left one
+# 191k-face cluster, xatlas took 482 s unsplit and 5.6 s split at 10k faces, with fewer seams (313k vs
+# 340k output vertices), higher UV utilization (0.550 vs 0.540) and more uniform texel density.
+MAX_CHART_FACES = int(os.environ.get("TRELLIS_MAX_CHART_FACES", "10000"))
 
 
 def release_memory():
@@ -216,7 +224,7 @@ class Engine:
             return self.pipe.preprocess_image(image)
 
     def generate(self, image, output, pipeline="512", seed=42, steps=12, texture_size=1024,
-                 decimation=200000, preprocessed=False):
+                 decimation=200000, preprocessed=False, max_chart_faces=MAX_CHART_FACES):
         """Image (path or PIL) -> GLB at `output`. Returns a report dict with per-stage stats."""
         if pipeline not in self.pipelines:
             raise ValueError(f"pipeline {pipeline} not loaded (available: {self.pipelines})")
@@ -240,19 +248,22 @@ class Engine:
                                      tex_slat_sampler_params=sampler)[0]
             del image
             with timer("export_glb"):
+                # needs patches/trellis2-06 + cumesh-03; older builds keep the original unwrapping
+                chart_kwargs = ({"mesh_cluster_max_faces": max_chart_faces} if "mesh_cluster_max_faces"
+                                in inspect.signature(o_voxel.postprocess.to_glb).parameters else {})
                 glb = o_voxel.postprocess.to_glb(
                     vertices=mesh.vertices, faces=mesh.faces, attr_volume=mesh.attrs, coords=mesh.coords,
                     attr_layout=self.pipe.pbr_attr_layout, grid_size=round(1 / mesh.voxel_size),
                     aabb=[[-0.5] * 3, [0.5] * 3], decimation_target=decimation,
                     texture_size=texture_size, remesh=True, remesh_band=1, remesh_project=0,
-                    use_tqdm=False)
+                    use_tqdm=False, **chart_kwargs)
                 del mesh
                 Path(output).parent.mkdir(parents=True, exist_ok=True)
                 glb.export(str(output), file_type="glb", extension_webp=True)
         return {
             "output": str(output),
             "params": {"pipeline": pipeline, "seed": seed, "steps": steps, "texture_size": texture_size,
-                       "decimation": decimation, "stream": self.stream, "profile": self.profile,
+                       "decimation": decimation, "max_chart_faces": max_chart_faces, "stream": self.stream, "profile": self.profile,
                        "rembg": self.rembg, "rembg_dtype": self.rembg_dtype},
             "device": torch.cuda.get_device_name(0), "torch": torch.__version__,
             "stages": timer.rows, "total_seconds": round(sum(r["seconds"] for r in timer.rows), 1),

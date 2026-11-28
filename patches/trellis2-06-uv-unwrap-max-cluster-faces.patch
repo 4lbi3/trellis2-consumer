@@ -1,0 +1,28 @@
+diff --git a/o-voxel/o_voxel/postprocess.py b/o-voxel/o_voxel/postprocess.py
+--- a/o-voxel/o_voxel/postprocess.py
++++ b/o-voxel/o_voxel/postprocess.py
+@@ -29,6 +29,7 @@
+     mesh_cluster_refine_iterations=0,
+     mesh_cluster_global_iterations=1,
+     mesh_cluster_smooth_strength=1,
++    mesh_cluster_max_faces: int = 0,
+     verbose: bool = False,
+     use_tqdm: bool = False,
+ ):
+@@ -54,6 +55,8 @@
+         mesh_cluster_refine_iterations: number of iterations for refining clusters in uv unwrapping
+         mesh_cluster_global_iterations: number of global iterations for clustering in uv unwrapping
+         mesh_cluster_smooth_strength: strength of smoothing for clustering in uv unwrapping
++        mesh_cluster_max_faces: split clusters larger than this before xatlas (0 = never); bounds the
++            UV unwrapping time when the fast clustering leaves one very large cluster
+         verbose: whether to print verbose messages
+         use_tqdm: whether to use tqdm to display progress bar
+     """
+@@ -213,6 +216,7 @@
+             "global_iterations": mesh_cluster_global_iterations,
+             "smooth_strength": mesh_cluster_smooth_strength,
+         },
++        max_chart_faces=mesh_cluster_max_faces,
+         return_vmaps=True,
+         verbose=verbose,
+     )

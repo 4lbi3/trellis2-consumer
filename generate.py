@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 
 from download_models import PIPELINES
-from engine import REMBG, ROOT, Engine
+from engine import MAX_CHART_FACES, REMBG, ROOT, Engine
 
 
 def main():
@@ -28,6 +28,8 @@ def main():
     ap.add_argument("--steps", type=int, default=12)
     ap.add_argument("--texture-size", type=int, default=1024)
     ap.add_argument("--decimation", type=int, default=200000, help="target face count of the GLB")
+    ap.add_argument("--max-chart-faces", type=int, default=None,
+                    help="split UV clusters larger than this before xatlas (0 = never; default %d)" % MAX_CHART_FACES)
     ap.add_argument("--no-chunk-norm", action="store_true")
     ap.add_argument("--rembg", default="birefnet", choices=sorted(REMBG),
                     help="birefnet = MIT (default); rmbg2 = RMBG-2.0, non-commercial use only")
@@ -43,7 +45,8 @@ def main():
     print(f"device ready | pipeline {args.pipeline} | profile {args.profile} | stream {args.stream} "
           f"| models: {sorted(engine.pipe.models)}")
     report = engine.generate(args.image, args.output, pipeline=args.pipeline, seed=args.seed, steps=args.steps,
-                             texture_size=args.texture_size, decimation=args.decimation)
+                             texture_size=args.texture_size, decimation=args.decimation,
+                             **({} if args.max_chart_faces is None else {"max_chart_faces": args.max_chart_faces}))
     report = {"image": args.image, **report, "args": vars(args)}
     report["stages"] = [engine.load_row] + report["stages"]
     report["total_seconds"] = round(sum(r["seconds"] for r in report["stages"]), 1)

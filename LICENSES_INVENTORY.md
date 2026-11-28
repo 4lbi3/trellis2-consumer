@@ -1,4 +1,4 @@
-# License inventory — TRELLIS.2 on ROCm
+# License inventory — TRELLIS.2 on ROCm and CUDA
 
 Compiled on 2026-11-28 from the metadata of the 62 packages in `.venv`, the LICENSE files of the
 sources built from source, the 69 license files shipped in the ROCm pip packages and the Hugging Face
@@ -35,6 +35,12 @@ model cards. **This is not legal advice**: it is a list for whoever has to revie
   Apache-2.0 or University of Illinois/NCSA. Only copyleft: `mpfr` (GPL/LGPL) in `_rocm_sdk_devel/lib/rocm_sysdeps`,
   part of the compiler toolchain, not loaded at runtime. The `amd-torch-device-*` and `rocm-sdk-*` packages
   declare no license in their metadata: they contain kernels and libraries covered by the files above.
+- **CUDA backend** (`BACKEND=cuda`, PyTorch 2.6.0+cu124): the `nvidia-*-cu12` wheels pulled by torch
+  (cuBLAS, cuDNN, cuFFT, cuRAND, cuSOLVER, cuSPARSE, cuSPARSELt, NCCL, CUDA runtime, NVRTC, nvJitLink, CUPTI,
+  NVTX) are "NVIDIA Proprietary Software": NVIDIA's license for these redistributable runtime libraries allows
+  commercial use, under its own terms (e.g. no reverse engineering). The CUDA toolkit (`nvcc`) is only used
+  to build CuMesh, FlexGEMM and o-voxel. triton 3.2 (MIT), sympy 1.13.1 (BSD). No non-commercial NVIDIA
+  research code is used on this backend either (no nvdiffrast, no cubvh).
 - **Python**: transformers, timm, kornia, kornia_rs, huggingface_hub, hf-xet, safetensors, tokenizers, requests,
   opencv-python-headless, regex, ninja (Apache-2.0); numpy, scipy, sympy, mpmath, networkx, fsspec, idna, Jinja2,
   MarkupSafe, imageio, imageio-ffmpeg, prompt_toolkit, zstandard (BSD); trimesh, einops, PyYAML, setuptools, wheel,

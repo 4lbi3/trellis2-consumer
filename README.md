@@ -1,46 +1,69 @@
-# TRELLIS.2 on AMD GPUs with ROCm — including integrated GPUs, with permissively licensed components
+# TRELLIS.2 on consumer GPUs — AMD with ROCm (including integrated GPUs) and NVIDIA with CUDA — with permissively licensed components
 
 Patches, shims and scripts to run [TRELLIS.2](https://github.com/microsoft/TRELLIS.2) (image → 3D
 GLB with PBR textures) on AMD GPUs through ROCm installed from pip, with no sudo needed for the
-Python environment. Verified on a **Radeon 780M integrated GPU (gfx1103)** with 32 GB of shared RAM.
+Python environment, and on NVIDIA GPUs with CUDA. Verified on a **Radeon 780M integrated GPU
+(gfx1103)** with 32 GB of shared RAM and on an **RTX 3060 Laptop GPU with 6 GB of VRAM** (WSL2).
 
 > Community project, not affiliated with or endorsed by Microsoft or AMD. TRELLIS.2 is a Microsoft
 > project; ROCm and Radeon are trademarks of Advanced Micro Devices, Inc.
 
 Main result: with weight streaming a full generation uses **~4–5 GiB of process RAM** (plus ~3 GiB of
-GPU memory), with no loss of quality compared with the original pipeline.
+GPU memory), with no loss of quality compared with the original pipeline. All three pipelines,
+including `1024`, run on a 6 GB laptop GPU.
 
-| Pipeline (texture 2048, 500k faces, simple object) | Total time | Process RAM | GPU peak |
-|---|---|---|---|
-| `512` | 3:47 | 4.0 GiB | 2.6 GiB |
-| `1024` (direct, no 512 models) | 10:58 | 5.1 GiB | 2.9 GiB |
-| `1024_cascade` | 11:10 | 4.6 GiB | 2.9 GiB |
+| Pipeline (texture 2048, 500k faces, simple object) | Radeon 780M: time | RTX 3060 Laptop 6 GB: time | Process RAM | GPU peak (allocated) |
+|---|---|---|---|---|
+| `512` | 3:17 | 1:41 | 4.0–4.5 GiB | 2.6 GiB |
+| `1024` (direct, no 512 models) | 10:58 | 4:14 | 5.1–5.4 GiB | 2.9 GiB |
+| `1024_cascade` | 11:10 | 4:49 | 4.6–5.0 GiB | 2.9 GiB |
 
-Time depends heavily on the object: a complex object took 8:49 at 512.
-Without streaming the same 512 generation used 17.4 GB of RAM and 40 s of loading (now 6 s).
+The 780M `1024` times were measured before the UV unwrapping fix (below), which took the `512` run
+from 3:47 to 3:17. Time depends heavily on the object: a complex object took 8:49 at 512 on the 780M. On the laptop the
+sampling time varies by up to 2× between identical runs because of thermal throttling (GPU at
+88–93 °C). Without streaming the same 512 generation used 17.4 GB of RAM and 40 s of loading (now 6 s).
 
 ## Requirements
+
+AMD (`BACKEND=rocm`):
 
 - Linux with an AMD GPU supported by the ROCm 10.2 pip wheels (verified: gfx1103; the HIP build
   patches have been used by others on gfx1100–1102 and gfx1201).
 - Access to `/dev/kfd` and `/dev/dri` (user in the `render` group), `git`, `gcc`/`g++`, [`uv`](https://docs.astral.sh/uv/).
-- Disk: ~10 GB for the environment, 9–14 GB for the models (only those of the chosen pipeline).
-- A Hugging Face account that accepted the DINOv3 license (`hf auth login`).
 - **Radeon 780M / 760M (Phoenix, Hawk Point)**: without a firmware fix the GPU resets under load
   (`MES failed to respond to msg=REMOVE_QUEUE`). See [firmware-gc11.0.1/](firmware-gc11.0.1/README.md):
   upstream GC 11.0.1 firmware + kernel parameter `amdgpu.cwsr_enable=0` (needs sudo and a reboot;
   rollback included).
 
+NVIDIA (`BACKEND=cuda`):
+
+- Linux or WSL2 with the NVIDIA driver, a CUDA 12.x toolkit with `nvcc` (12.4 matches the pinned
+  PyTorch 2.6.0+cu124; set `CUDA_HOME` if it is not `/usr/local/cuda`), `git`, `gcc`/`g++`, `uv`.
+- Verified: RTX 3060 Laptop GPU (6 GB, sm_86) under WSL2 with Ubuntu 24.04 and CUDA 12.4.
+
+Both:
+
+- Disk: ~6–11 GB for the environment, 9–14 GB for the models (only those of the chosen pipeline).
+- A Hugging Face account that accepted the DINOv3 license (`hf auth login`).
+
 ## Install
 
 ```bash
-GPU_ARCH=gfx1103 ./setup.sh          # venv, ROCm PyTorch, pinned sources + patches, HIP builds
+GPU_ARCH=gfx1103 ./setup.sh          # AMD: venv, ROCm PyTorch, pinned sources + patches, HIP builds
+./setup.sh                           # NVIDIA (detected through nvidia-smi): CUDA PyTorch, CUDA builds
 source env.sh
 python download_models.py --pipelines 512      # add 1024 and/or 1024_cascade if needed
 ```
 
-`setup.sh` is idempotent (~4 minutes on the 780M) and ends with a check: extensions import, `cubvh`
-is absent, no copyleft module is loaded.
+The backend is detected (NVIDIA if `nvidia-smi` works, otherwise ROCm) or forced with
+`BACKEND=rocm|cuda`; it is recorded in the venv and `env.sh` picks it up. `setup.sh` is idempotent
+(~4 minutes on the 780M, ~10–20 minutes on a 4-core laptop; use `MAX_JOBS=4` with little RAM) and
+ends with a check: extensions import, `cubvh` is absent, no copyleft module is loaded.
+
+**WSL2**: keep the repository and the models inside the Linux filesystem (e.g. `~/trellis2-rocm`), not
+under `/mnt/c`: weight streaming reads the checkpoints at every generation, and Windows drives are
+much slower from WSL. The virtual disk of WSL grows with use; `wsl --manage <distro> --set-sparse true`
+lets Windows reclaim the space freed inside it.
 
 Site-specific settings (for example `export HF_HOME=/data/huggingface` to keep the models on another
 disk) go in an optional `env.local.sh` next to `env.sh`; it is sourced automatically and not versioned.
@@ -60,10 +83,11 @@ python preview_glb.py OUT.glb OUT_preview.png      # 4 views, no OpenGL needed
 | `--profile` | `low-vram` (default), `all-gpu` | `all-gpu` (with `--no-stream`) runs out of memory at 512 with 13 GiB of GTT |
 | `--rembg` | `birefnet` (default, MIT), `rmbg2` | RMBG-2.0 is CC BY-NC (non-commercial use only) |
 | `--rembg-dtype` | `fp16` (default), `fp32` | |
+| `--max-chart-faces` | 10000 (default), 0 = never | UV unwrapping: split larger clusters before xatlas (below) |
 | `--seed`, `--steps` | 42, 12 | |
 
 Each run writes a JSON report with per-stage time and memory peaks, streaming loads and BVH queries.
-`bench_runs.sh` also logs system memory and GPU clock, power and temperature.
+`bench_runs.sh` (AMD) also logs system memory and GPU clock, power and temperature.
 
 ## Web UI
 
@@ -97,6 +121,7 @@ Without `--auth`, anyone who can reach the port can generate: bind to `0.0.0.0` 
 | `patches/trellis2-05`, `flexgemm-01` | ROCm build, C++20 (required by PyTorch 2.15) | build |
 | `patches/cumesh-01` | HIP build; **cubvh removed**, `cuBVH` on libigl (MPL-2.0) | cubvh derives from instant-ngp (NVIDIA research-only license) |
 | `patches/cumesh-02` | free remeshing intermediates | memory peaks |
+| `patches/cumesh-03`, `trellis2-06` | split oversized UV clusters before xatlas (`max_chart_faces`) | export time (below) |
 | `shims/nvdiffrast` | `rasterize`/`interpolate` in pure PyTorch | no HIP port of nvdiffrast's rasterizer, its GL backend needs EGL; non-commercial license |
 | `shims/streaming_models.py` | weight streaming (below) | memory on integrated GPUs |
 | `engine.py` (used by `generate.py` and `app.py`) | per-pipeline model selection, frozen weights, chunked FP32 LayerNorm, `malloc_trim` | memory |
@@ -110,6 +135,25 @@ read from the `.safetensors` file straight into GPU memory (≈0.5 s for 2.4 GiB
 `.cpu()` frees them. Buffers computed at construction stay resident; if a parameter were missing from
 the file, the original loader is used instead.
 
+### UV unwrapping time
+
+Before baking the texture, `to_glb` clusters the faces on the GPU and gives each cluster to xatlas.
+xatlas processes each cluster on a single thread, with a cost that grows faster than linearly with its
+size: when the fast clustering leaves one very large cluster the whole export waits for it. It depends
+on the generated shape, not on the GPU: on one `1024_cascade` mesh (474k faces) a single cluster held
+191k faces and xatlas took 5–15 minutes, on both test machines. Clusters larger than
+`max_chart_faces` are now split into spatially compact parts (deterministic k-means on face
+centroids). On that mesh:
+
+| | xatlas time | output vertices (seams) | UV utilization | texel density CV |
+|---|---|---|---|---|
+| original | 482 s | 339,531 | 0.540 | 0.194 |
+| split at 10k faces (default) | 5.6 s | 313,522 | 0.550 | 0.117 |
+| split at 20k faces | 21 s | 326,791 | 0.554 | 0.157 |
+
+Geometry is unchanged; only the layout of the texture atlas differs. `--max-chart-faces 0` restores
+the original behavior.
+
 ## Verification
 
 - Streaming: every tensor of all 8 checkpoints identical to the original loader; a flow model's output
@@ -121,7 +165,9 @@ the file, the original loader is used instead.
 
 ## Performance notes
 
-- Sampling is compute-bound: the 780M runs at ~2.4–2.5 GHz of 2.6 max, ~47 W, up to 90 °C.
+- Sampling is compute-bound: the 780M runs at ~2.4–2.5 GHz of 2.6 max, ~47 W, up to 90 °C. The RTX
+  3060 Laptop draws 52–76 W and throttles at 88–93 °C (mean SM clock 0.7–1.5 GHz): cooling matters.
+- On NVIDIA, SDPA uses PyTorch's own flash/memory-efficient kernels; no flash-attn build is needed.
 - PyTorch TunableOp: ~10% on the sparse-structure stage (fixed shapes), no net gain on the sparse
   stages of new objects; off by default.
 - hipBLAS is preferred over hipBLASLt (`TORCH_BLAS_PREFER_HIPBLASLT=0`).
@@ -136,7 +182,8 @@ own license). This is not legal advice: check for your own use case. Model weigh
 
 ## Limitations
 
-- Verified only on a Radeon 780M; other GPUs need a different `GPU_ARCH` and are untested.
+- Verified only on a Radeon 780M and an RTX 3060 Laptop GPU (WSL2); other AMD GPUs need a different
+  `GPU_ARCH`. Native Windows is not supported by `setup.sh` (use WSL2).
 - `1536_cascade` untested. No preview/video rendering (nvdiffrec not included).
 
 ## Acknowledgments
