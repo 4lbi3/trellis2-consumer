@@ -1,0 +1,129 @@
+# TRELLIS.2 on AMD GPUs with ROCm — including integrated GPUs, with permissively licensed components
+
+Patches, shims and scripts to run [TRELLIS.2](https://github.com/microsoft/TRELLIS.2) (image → 3D
+GLB with PBR textures) on AMD GPUs through ROCm installed from pip, with no sudo needed for the
+Python environment. Verified on a **Radeon 780M integrated GPU (gfx1103)** with 32 GB of shared RAM.
+
+> Community project, not affiliated with or endorsed by Microsoft or AMD. TRELLIS.2 is a Microsoft
+> project; ROCm and Radeon are trademarks of Advanced Micro Devices, Inc.
+
+Main result: with weight streaming a full generation uses **~4–5 GiB of process RAM** (plus ~3 GiB of
+GPU memory), with no loss of quality compared with the original pipeline.
+
+| Pipeline (texture 2048, 500k faces, simple object) | Total time | Process RAM | GPU peak |
+|---|---|---|---|
+| `512` | 3:47 | 4.0 GiB | 2.6 GiB |
+| `1024` (direct, no 512 models) | 10:58 | 5.1 GiB | 2.9 GiB |
+| `1024_cascade` | 11:10 | 4.6 GiB | 2.9 GiB |
+
+Time depends heavily on the object: a complex object took 8:49 at 512.
+Without streaming the same 512 generation used 17.4 GB of RAM and 40 s of loading (now 6 s).
+
+## Requirements
+
+- Linux with an AMD GPU supported by the ROCm 10.2 pip wheels (verified: gfx1103; the HIP build
+  patches have been used by others on gfx1100–1102 and gfx1201).
+- Access to `/dev/kfd` and `/dev/dri` (user in the `render` group), `git`, `gcc`/`g++`, [`uv`](https://docs.astral.sh/uv/).
+- Disk: ~10 GB for the environment, 9–14 GB for the models (only those of the chosen pipeline).
+- A Hugging Face account that accepted the DINOv3 license (`hf auth login`).
+- **Radeon 780M / 760M (Phoenix, Hawk Point)**: without a firmware fix the GPU resets under load
+  (`MES failed to respond to msg=REMOVE_QUEUE`). See [firmware-gc11.0.1/](firmware-gc11.0.1/README.md):
+  upstream GC 11.0.1 firmware + kernel parameter `amdgpu.cwsr_enable=0` (needs sudo and a reboot;
+  rollback included).
+
+## Install
+
+```bash
+GPU_ARCH=gfx1103 ./setup.sh          # venv, ROCm PyTorch, pinned sources + patches, HIP builds
+source env.sh
+python download_models.py --pipelines 512      # add 1024 and/or 1024_cascade if needed
+```
+
+`setup.sh` is idempotent (~4 minutes on the 780M) and ends with a check: extensions import, `cubvh`
+is absent, no copyleft module is loaded.
+
+## Usage
+
+```bash
+source env.sh
+python generate.py IMAGE.png OUT.glb --pipeline 512 --texture-size 2048 --decimation 500000
+python preview_glb.py OUT.glb OUT_preview.png      # 4 views, no OpenGL needed
+```
+
+| Option | Values | Notes |
+|---|---|---|
+| `--pipeline` | `512` (default), `1024`, `1024_cascade` | loads only the models the pipeline needs |
+| `--stream` / `--no-stream` | default on | weights read from disk straight into GPU memory only while needed |
+| `--profile` | `low-vram` (default), `all-gpu` | `all-gpu` (with `--no-stream`) runs out of memory at 512 with 13 GiB of GTT |
+| `--rembg` | `birefnet` (default, MIT), `rmbg2` | RMBG-2.0 is CC BY-NC (non-commercial use only) |
+| `--rembg-dtype` | `fp16` (default), `fp32` | |
+| `--seed`, `--steps` | 42, 12 | |
+
+Each run writes a JSON report with per-stage time and memory peaks, streaming loads and BVH queries.
+`bench_runs.sh` also logs system memory and GPU clock, power and temperature.
+
+## What changes compared with TRELLIS.2
+
+| Component | Change | Why |
+|---|---|---|
+| `patches/trellis2-01` | `sdpa` backend for sparse attention | flash_attn/xformers are CUDA-only |
+| `patches/trellis2-02` | free decoder and export intermediates | memory peaks |
+| `patches/trellis2-03` | BiRefNet in fp16 | 4× faster, half the memory, equivalent masks |
+| `patches/trellis2-04` | no `easydict` (LGPL) and `plyfile` (GPL) at runtime | licensing |
+| `patches/trellis2-05`, `flexgemm-01` | ROCm build, C++20 (required by PyTorch 2.15) | build |
+| `patches/cumesh-01` | HIP build; **cubvh removed**, `cuBVH` on libigl (MPL-2.0) | cubvh derives from instant-ngp (NVIDIA research-only license) |
+| `patches/cumesh-02` | free remeshing intermediates | memory peaks |
+| `shims/nvdiffrast` | `rasterize`/`interpolate` in pure PyTorch | no HIP port of nvdiffrast's rasterizer, its GL backend needs EGL; non-commercial license |
+| `shims/streaming_models.py` | weight streaming (below) | memory on integrated GPUs |
+| `generate.py` | per-pipeline model selection, frozen weights, chunked FP32 LayerNorm, `malloc_trim` | memory |
+
+### Weight streaming
+
+On an APU the CPU and GPU share RAM: the original `low_vram` mode keeps every weight in RAM and makes a
+copy in GPU memory while a model runs. With streaming, models are built without random initialization
+and without weights ("meta" tensors, zero memory); when the pipeline calls `.to(cuda)` the weights are
+read from the `.safetensors` file straight into GPU memory (≈0.5 s for 2.4 GiB from the page cache) and
+`.cpu()` frees them. Buffers computed at construction stay resident; if a parameter were missing from
+the file, the original loader is used instead.
+
+## Verification
+
+- Streaming: every tensor of all 8 checkpoints identical to the original loader; a flow model's output
+  bit-identical.
+- `shims/nvdiffrast`: coverage and triangle ids identical to a brute-force reference rasterizer.
+- libigl BVH vs cubvh on ~8M real queries (`compare_bvh.py`): distances identical within 6e-8.
+- BiRefNet vs RMBG-2.0 on 16 images (`compare_rembg.py`): mean IoU 0.988.
+- GLBs from identical runs differ slightly with the original code too (non-deterministic GPU operations).
+
+## Performance notes
+
+- Sampling is compute-bound: the 780M runs at ~2.4–2.5 GHz of 2.6 max, ~47 W, up to 90 °C.
+- PyTorch TunableOp: ~10% on the sparse-structure stage (fixed shapes), no net gain on the sparse
+  stages of new objects; off by default.
+- hipBLAS is preferred over hipBLASLt (`TORCH_BLAS_PREFER_HIPBLASLT=0`).
+
+## Licensing
+
+This repository is released under the [MIT License](LICENSE). The patches modify MIT-licensed
+upstream projects whose notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+For every runtime dependency see [LICENSES_INVENTORY.md](LICENSES_INVENTORY.md). The default stack uses only components with
+permissive licenses according to our review (MIT, BSD, Apache-2.0, MPL-2.0, NCSA; DINOv3 under its
+own license). This is not legal advice: check for your own use case. Model weights are not included.
+
+## Limitations
+
+- Verified only on a Radeon 780M; other GPUs need a different `GPU_ARCH` and are untested.
+- `1536_cascade` untested. No preview/video rendering (nvdiffrec not included).
+
+## Acknowledgments
+
+- [TRELLIS.2](https://github.com/microsoft/TRELLIS.2) by Microsoft, and
+  [CuMesh](https://github.com/JeffreyXiang/CuMesh) / [FlexGEMM](https://github.com/JeffreyXiang/FlexGEMM)
+  by Jianfeng Xiang, which already include HIP build paths.
+- The CuMesh HIP fixes (`rocprim::tuple`, host-callable `Vec3f`, NVCC-only flags) follow
+  [egore/comfyui-trellis2-gguf-rocm](https://github.com/egore/comfyui-trellis2-gguf-rocm);
+  [toastmanAu/trellis-2-rocm-comfyui](https://github.com/toastmanAu/trellis-2-rocm-comfyui) documents
+  a ComfyUI-based ROCm setup for discrete RDNA3/RDNA4 GPUs.
+- The gfx1103 MES reset workaround comes from the reports in
+  [ROCm/TheRock#9253](https://github.com/ROCm/TheRock/issues/9253).
+- [BiRefNet](https://github.com/ZhengPeng7/BiRefNet) and [libigl](https://github.com/libigl/libigl).

@@ -1,0 +1,48 @@
+# License inventory — TRELLIS.2 on ROCm
+
+Compiled on 2026-11-28 from the metadata of the 62 packages in `.venv`, the LICENSE files of the
+sources built from source, the 69 license files shipped in the ROCm pip packages and the Hugging Face
+model cards. **This is not legal advice**: it is a list for whoever has to review it.
+
+## Points to be aware of
+
+| Component | License | Where it is used | Note |
+|---|---|---|---|
+| DINOv3 (`facebook/dinov3-vitl16-pretrain-lvd1689m`) | DINOv3 License (Meta) | image encoder | Commercial use allowed; redistribution only with a copy of the license and under the same terms; ITAR / sanctions restrictions. Check how it applies to generated outputs. |
+| BiRefNet (`ZhengPeng7/BiRefNet@e2bf8e4`) | MIT | background removal | MIT weights, trained on academic datasets (e.g. DIS5K) that have their own terms. |
+| TRELLIS.2-4B / TRELLIS-image-large | MIT | 3D models | Trained on data with mixed licenses (a general risk of generative models). |
+| CuMesh HIP build fixes (`patches/cumesh-01`: clean_up.cu, dtypes.cuh) | — | build | Small mechanical changes, first published in a ROCm install script that declares no license. |
+| `utils3d` | MIT | geometry utilities | Its metadata still requires `plyfile` (GPL); it imports it only inside PLY functions we do not use. `setup.sh` installs it with `--no-deps`. |
+
+## Excluded or removed (non-commercial or copyleft)
+
+| Component | License | Status |
+|---|---|---|
+| RMBG-2.0 | CC BY-NC 4.0 | only with `--rembg rmbg2`; BiRefNet is the default |
+| cubvh (inside CuMesh) | NVIDIA Source Code License (instant-ngp), research use only | removed from the build; `cumesh.cuBVH` uses libigl |
+| nvdiffrast | NVIDIA Source Code License-NC | not installed; replaced by `shims/nvdiffrast` (pure PyTorch) |
+| nvdiffrec | NVIDIA, non-commercial | not installed (only used for previews) |
+| plyfile | GPL-3.0-or-later | not installed; imports made lazy in `o_voxel/io/ply.py` and `trellis2/utils/mesh_utils.py` |
+| easydict | LGPL-3.0-only | not installed; replaced by `trellis2/utils/attrdict.py` and `o_voxel/_attrdict.py` (verified identical behavior) |
+
+## Permissive (keep the copyright notices)
+
+- **Built from source**: TRELLIS.2 + o-voxel (MIT; `o_voxel`'s metadata does not declare it, the repository
+  LICENSE applies), CuMesh (MIT), xatlas (MIT), FlexGEMM (MIT), utils3d (MIT), Eigen (MPL-2.0), libigl (MPL-2.0).
+- **PyTorch stack**: torch (BSD-3 plus Apache-2.0/MIT/Zlib/BSL for components), torchvision (BSD), triton (MIT).
+- **ROCm 10.2 pip** (licenses in `_rocm_sdk_*/share/doc`): HIP, hipBLAS, hipBLASLt, rocBLAS, rocPRIM, rocThrust,
+  MIOpen, rocFFT, rocRAND, rocSPARSE, rocSOLVER, hipCUB, ROCr, comgr, rocprofiler, amd-smi… all MIT, BSD,
+  Apache-2.0 or University of Illinois/NCSA. Only copyleft: `mpfr` (GPL/LGPL) in `_rocm_sdk_devel/lib/rocm_sysdeps`,
+  part of the compiler toolchain, not loaded at runtime. The `amd-torch-device-*` and `rocm-sdk-*` packages
+  declare no license in their metadata: they contain kernels and libraries covered by the files above.
+- **Python**: transformers, timm, kornia, kornia_rs, huggingface_hub, hf-xet, safetensors, tokenizers, requests,
+  opencv-python-headless, regex, ninja (Apache-2.0); numpy, scipy, sympy, mpmath, networkx, fsspec, idna, Jinja2,
+  MarkupSafe, imageio, imageio-ffmpeg, prompt_toolkit, zstandard (BSD); trimesh, einops, PyYAML, setuptools, wheel,
+  urllib3, filelock, charset-normalizer, moderngl, glcontext, inquirerpy, pfzy, wcwidth, rocm-bootstrap (MIT);
+  certifi, tqdm (MPL-2.0 / MIT); pillow (MIT-CMU); typing_extensions (PSF-2.0); packaging (Apache-2.0 or BSD-2).
+  `imageio-ffmpeg` can download an FFmpeg binary (LGPL/GPL) only when used for video: not used here.
+- **Firmware** (optional, Radeon 780M fix): AMD linux-firmware files, redistributable under AMD's firmware
+  license; not stored in this repository (`firmware-gc11.0.1/fetch-firmware.sh` downloads them).
+
+To regenerate the package list: `uv pip list -p .venv/bin/python` plus each package's `License` metadata
+(e.g. with `pip-licenses`).

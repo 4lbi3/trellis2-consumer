@@ -1,0 +1,286 @@
+diff --git a/o-voxel/o_voxel/_attrdict.py b/o-voxel/o_voxel/_attrdict.py
+new file mode 100644
+index 0000000..b4ae76f
+--- /dev/null
++++ b/o-voxel/o_voxel/_attrdict.py
+@@ -0,0 +1,49 @@
++"""Attribute-access dict (copy for o_voxel) replacing `easydict` (LGPL-3.0).
++
++Covers what TRELLIS.2 uses: edict(dict) / edict(**kw), reads and writes as attribute or key,
++recursive conversion of nested dicts (also inside lists and tuples).
++"""
++
++
++def _convert(value, cls):
++    if isinstance(value, dict) and not isinstance(value, cls):
++        return cls(value)
++    if isinstance(value, (list, tuple)):
++        return type(value)(_convert(v, cls) for v in value)
++    return value
++
++
++class EasyDict(dict):
++    def __init__(self, d=None, **kwargs):
++        super().__init__()
++        self.update(d, **kwargs)
++
++    def __getattr__(self, name):
++        try:
++            return self[name]
++        except KeyError:
++            raise AttributeError(name) from None
++
++    def __setattr__(self, name, value):
++        self[name] = value
++
++    def __delattr__(self, name):
++        try:
++            del self[name]
++        except KeyError:
++            raise AttributeError(name) from None
++
++    def __setitem__(self, key, value):
++        super().__setitem__(key, _convert(value, type(self)))
++
++    def update(self, d=None, **kwargs):
++        for k, v in dict(d or {}, **kwargs).items():
++            self[k] = v
++
++    def setdefault(self, key, default=None):
++        if key not in self:
++            self[key] = default
++        return self[key]
++
++    def copy(self):
++        return type(self)(self)
+diff --git a/o-voxel/o_voxel/io/ply.py b/o-voxel/o_voxel/io/ply.py
+index c8e7fb8..bdb0dae 100644
+--- a/o-voxel/o_voxel/io/ply.py
++++ b/o-voxel/o_voxel/io/ply.py
+@@ -2,7 +2,6 @@ from typing import *
+ import io
+ import torch
+ import numpy as np
+-import plyfile
+ 
+ 
+ __all__ = [
+@@ -34,6 +33,7 @@ def read_ply(file) -> Union[torch.Tensor, Dict[str, torch.Tensor]]:
+         torch.Tensor: the coordinates of the voxels.
+         Dict[str, torch.Tensor]: the attributes of the voxels.
+     """
++    import plyfile  # GPL-3.0+: imported only when reading PLY files
+     plydata = plyfile.PlyData.read(file)
+     xyz = np.stack([plydata.elements[0][k] for k in ['x', 'y', 'z']], axis=1)
+     coord = np.round(xyz).astype(int)
+@@ -68,5 +68,6 @@ def write_ply(file, coord: torch.Tensor, attr: Dict[str, torch.Tensor]):
+     data = np.empty(len(coord), dtype=dtypes)
+     all_chs = np.concatenate([coord.cpu().numpy().astype(np.float32)] + [v.cpu().numpy() for v in attr.values()], axis=1)
+     data[:] = list(map(tuple, all_chs))
++    import plyfile  # GPL-3.0+: imported only when writing PLY files
+     plyfile.PlyData([plyfile.PlyElement.describe(data, 'vertex')]).write(file)
+     
+\ No newline at end of file
+diff --git a/o-voxel/o_voxel/rasterize.py b/o-voxel/o_voxel/rasterize.py
+index c27134a..e4f052d 100644
+--- a/o-voxel/o_voxel/rasterize.py
++++ b/o-voxel/o_voxel/rasterize.py
+@@ -1,6 +1,6 @@
+ import torch
+ import torch.nn.functional as F
+-from easydict import EasyDict as edict
++from ._attrdict import EasyDict as edict
+ from . import _C
+ 
+ 
+diff --git a/trellis2/pipelines/samplers/flow_euler.py b/trellis2/pipelines/samplers/flow_euler.py
+index 5ff72b8..4434cbc 100644
+--- a/trellis2/pipelines/samplers/flow_euler.py
++++ b/trellis2/pipelines/samplers/flow_euler.py
+@@ -2,7 +2,7 @@ from typing import *
+ import torch
+ import numpy as np
+ from tqdm import tqdm
+-from easydict import EasyDict as edict
++from trellis2.utils.attrdict import EasyDict as edict
+ from .base import Sampler
+ from .classifier_free_guidance_mixin import ClassifierFreeGuidanceSamplerMixin
+ from .guidance_interval_mixin import GuidanceIntervalSamplerMixin
+diff --git a/trellis2/renderers/mesh_renderer.py b/trellis2/renderers/mesh_renderer.py
+index e20efc5..e5596ec 100644
+--- a/trellis2/renderers/mesh_renderer.py
++++ b/trellis2/renderers/mesh_renderer.py
+@@ -1,6 +1,6 @@
+ from typing import *
+ import torch
+-from easydict import EasyDict as edict
++from trellis2.utils.attrdict import EasyDict as edict
+ from ..representations.mesh import Mesh, MeshWithVoxel, MeshWithPbrMaterial, TextureFilterMode, AlphaMode, TextureWrapMode
+ import torch.nn.functional as F
+ 
+diff --git a/trellis2/renderers/pbr_mesh_renderer.py b/trellis2/renderers/pbr_mesh_renderer.py
+index b3b4655..5b060da 100644
+--- a/trellis2/renderers/pbr_mesh_renderer.py
++++ b/trellis2/renderers/pbr_mesh_renderer.py
+@@ -1,6 +1,6 @@
+ from typing import *
+ import torch
+-from easydict import EasyDict as edict
++from trellis2.utils.attrdict import EasyDict as edict
+ import numpy as np
+ import utils3d
+ from ..representations.mesh import Mesh, MeshWithVoxel, MeshWithPbrMaterial, TextureFilterMode, AlphaMode, TextureWrapMode
+diff --git a/trellis2/renderers/voxel_renderer.py b/trellis2/renderers/voxel_renderer.py
+index dfe28ad..c7926c2 100644
+--- a/trellis2/renderers/voxel_renderer.py
++++ b/trellis2/renderers/voxel_renderer.py
+@@ -1,7 +1,7 @@
+ import torch
+-from easydict import EasyDict as edict
++from trellis2.utils.attrdict import EasyDict as edict
+ from ..representations import Voxel
+-from easydict import EasyDict as edict
++from trellis2.utils.attrdict import EasyDict as edict
+ 
+ 
+ class VoxelRenderer:
+diff --git a/trellis2/trainers/flow_matching/flow_matching.py b/trellis2/trainers/flow_matching/flow_matching.py
+index 7b4390e..4bca9ed 100644
+--- a/trellis2/trainers/flow_matching/flow_matching.py
++++ b/trellis2/trainers/flow_matching/flow_matching.py
+@@ -4,7 +4,7 @@ import torch
+ import torch.nn.functional as F
+ from torch.utils.data import DataLoader
+ import numpy as np
+-from easydict import EasyDict as edict
++from trellis2.utils.attrdict import EasyDict as edict
+ 
+ from ..basic import BasicTrainer
+ from ...pipelines import samplers 
+diff --git a/trellis2/trainers/flow_matching/sparse_flow_matching.py b/trellis2/trainers/flow_matching/sparse_flow_matching.py
+index c6735d0..734047b 100644
+--- a/trellis2/trainers/flow_matching/sparse_flow_matching.py
++++ b/trellis2/trainers/flow_matching/sparse_flow_matching.py
+@@ -6,7 +6,7 @@ import torch
+ import torch.nn.functional as F
+ from torch.utils.data import DataLoader
+ import numpy as np
+-from easydict import EasyDict as edict
++from trellis2.utils.attrdict import EasyDict as edict
+ 
+ from ...modules import sparse as sp
+ from ...utils.general_utils import dict_reduce
+diff --git a/trellis2/trainers/vae/pbr_vae.py b/trellis2/trainers/vae/pbr_vae.py
+index 5527236..3ecc1f1 100644
+--- a/trellis2/trainers/vae/pbr_vae.py
++++ b/trellis2/trainers/vae/pbr_vae.py
+@@ -7,7 +7,7 @@ import torch
+ import torch.nn.functional as F
+ from torch.utils.data import DataLoader
+ import utils3d
+-from easydict import EasyDict as edict
++from trellis2.utils.attrdict import EasyDict as edict
+ 
+ from ..basic import BasicTrainer
+ from ...modules import sparse as sp
+diff --git a/trellis2/trainers/vae/shape_vae.py b/trellis2/trainers/vae/shape_vae.py
+index f9441fa..5e1f2e0 100644
+--- a/trellis2/trainers/vae/shape_vae.py
++++ b/trellis2/trainers/vae/shape_vae.py
+@@ -7,7 +7,7 @@ import torch
+ import torch.nn.functional as F
+ from torch.utils.data import DataLoader
+ import utils3d
+-from easydict import EasyDict as edict
++from trellis2.utils.attrdict import EasyDict as edict
+ 
+ from ..basic import BasicTrainer
+ from ...modules import sparse as sp
+diff --git a/trellis2/trainers/vae/sparse_structure_vae.py b/trellis2/trainers/vae/sparse_structure_vae.py
+index 5563641..cba6a63 100644
+--- a/trellis2/trainers/vae/sparse_structure_vae.py
++++ b/trellis2/trainers/vae/sparse_structure_vae.py
+@@ -3,7 +3,7 @@ import copy
+ import torch
+ import torch.nn.functional as F
+ from torch.utils.data import DataLoader
+-from easydict import EasyDict as edict
++from trellis2.utils.attrdict import EasyDict as edict
+ 
+ from ..basic import BasicTrainer
+ 
+diff --git a/trellis2/utils/attrdict.py b/trellis2/utils/attrdict.py
+new file mode 100644
+index 0000000..53f2b55
+--- /dev/null
++++ b/trellis2/utils/attrdict.py
+@@ -0,0 +1,49 @@
++"""Attribute-access dict replacing `easydict` (LGPL-3.0).
++
++Covers what TRELLIS.2 uses: edict(dict) / edict(**kw), reads and writes as attribute or key,
++recursive conversion of nested dicts (also inside lists and tuples).
++"""
++
++
++def _convert(value, cls):
++    if isinstance(value, dict) and not isinstance(value, cls):
++        return cls(value)
++    if isinstance(value, (list, tuple)):
++        return type(value)(_convert(v, cls) for v in value)
++    return value
++
++
++class EasyDict(dict):
++    def __init__(self, d=None, **kwargs):
++        super().__init__()
++        self.update(d, **kwargs)
++
++    def __getattr__(self, name):
++        try:
++            return self[name]
++        except KeyError:
++            raise AttributeError(name) from None
++
++    def __setattr__(self, name, value):
++        self[name] = value
++
++    def __delattr__(self, name):
++        try:
++            del self[name]
++        except KeyError:
++            raise AttributeError(name) from None
++
++    def __setitem__(self, key, value):
++        super().__setitem__(key, _convert(value, type(self)))
++
++    def update(self, d=None, **kwargs):
++        for k, v in dict(d or {}, **kwargs).items():
++            self[k] = v
++
++    def setdefault(self, key, default=None):
++        if key not in self:
++            self[key] = default
++        return self[key]
++
++    def copy(self):
++        return type(self)(self)
+diff --git a/trellis2/utils/mesh_utils.py b/trellis2/utils/mesh_utils.py
+index a9f1451..e9db029 100644
+--- a/trellis2/utils/mesh_utils.py
++++ b/trellis2/utils/mesh_utils.py
+@@ -3,7 +3,6 @@ import numpy as np
+ from trimesh import grouping, util, remesh
+ import struct
+ import re
+-from plyfile import PlyData, PlyElement
+ 
+ 
+ def read_ply(filename):
+@@ -261,6 +260,7 @@ def write_pbr_ply(
+     face_data = np.empty(len(faces), dtype=face_dtype)
+     face_data['vertex_indices'] = faces
+     
++    from plyfile import PlyData, PlyElement  # GPL-3.0+: imported only for PLY export
+     ply_data = PlyData([
+         PlyElement.describe(vertex_data,'vertex'),
+         PlyElement.describe(face_data, 'face'),

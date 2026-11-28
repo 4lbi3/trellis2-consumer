@@ -1,0 +1,18 @@
+diff --git a/trellis2/pipelines/rembg/BiRefNet.py b/trellis2/pipelines/rembg/BiRefNet.py
+index c71a992..98057d4 100644
+--- a/trellis2/pipelines/rembg/BiRefNet.py
++++ b/trellis2/pipelines/rembg/BiRefNet.py
+@@ -30,10 +30,11 @@ class BiRefNet:
+         
+     def __call__(self, image: Image.Image) -> Image.Image:
+         image_size = image.size
+-        input_images = self.transform_image(image).unsqueeze(0).to("cuda")
++        dtype = next(self.model.parameters()).dtype  # supports fp16 models
++        input_images = self.transform_image(image).unsqueeze(0).to("cuda", dtype)
+         # Prediction
+         with torch.no_grad():
+-            preds = self.model(input_images)[-1].sigmoid().cpu()
++            preds = self.model(input_images)[-1].sigmoid().float().cpu()
+         pred = preds[0].squeeze()
+         pred_pil = transforms.ToPILImage()(pred)
+         mask = pred_pil.resize(image_size)

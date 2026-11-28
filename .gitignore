@@ -1,0 +1,12 @@
+# Environment and external sources (recreated by setup.sh)
+.venv/
+third_party/
+# Generated data
+cache/
+outputs/
+runs/
+*.log
+__pycache__/
+*.pyc
+# Firmware binaries (downloaded by firmware-gc11.0.1/fetch-firmware.sh)
+firmware-gc11.0.1/amdgpu/

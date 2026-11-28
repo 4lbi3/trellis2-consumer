@@ -1,0 +1,59 @@
+diff --git a/o-voxel/o_voxel/postprocess.py b/o-voxel/o_voxel/postprocess.py
+index 1ce8227..20c8efe 100644
+--- a/o-voxel/o_voxel/postprocess.py
++++ b/o-voxel/o_voxel/postprocess.py
+@@ -167,8 +167,12 @@ def to_glb(
+         scale = (aabb[1] - aabb[0]).max().item()
+         resolution = grid_size.max().item()
+         
++        # The original mesh is already available in vertices/faces and BVH.
++        # Its native topology buffers must not overlap the new remeshed mesh.
++        del mesh
++        torch.cuda.empty_cache()
+         # Perform Dual Contouring remeshing (rebuilds topology)
+-        mesh.init(*cumesh.remeshing.remesh_narrow_band_dc(
++        remeshed_vertices, remeshed_faces = cumesh.remeshing.remesh_narrow_band_dc(
+             vertices, faces,
+             center = center,
+             scale = (resolution + 3 * remesh_band) / resolution * scale,
+@@ -177,7 +181,11 @@ def to_glb(
+             project_back = remesh_project, # Snaps vertices back to original surface
+             verbose = verbose,
+             bvh = bvh,
+-        ))
++        )
++        mesh = cumesh.CuMesh()
++        mesh.init(remeshed_vertices, remeshed_faces)
++        del remeshed_vertices, remeshed_faces
++        torch.cuda.empty_cache()
+         if verbose:
+             print(f"After remeshing: {mesh.num_vertices} vertices, {mesh.num_faces} faces")
+         
+diff --git a/trellis2/pipelines/trellis2_image_to_3d.py b/trellis2/pipelines/trellis2_image_to_3d.py
+index a7b84b9..4242e40 100644
+--- a/trellis2/pipelines/trellis2_image_to_3d.py
++++ b/trellis2/pipelines/trellis2_image_to_3d.py
+@@ -469,6 +469,14 @@ class Trellis2ImageTo3DPipeline(Pipeline):
+         """
+         meshes, subs = self.decode_shape_slat(shape_slat, resolution)
+         tex_voxels = self.decode_tex_slat(tex_slat, subs)
++        # Decoder subdivision tensors and sparse convolution maps are no longer
++        # needed. Keep latent features/coordinates for return_latent and clear
++        # shared caches before CuMesh allocates mesh topology structures.
++        del subs
++        shape_slat.clear_spatial_cache()
++        tex_slat.clear_spatial_cache()
++        tex_voxels.clear_spatial_cache()
++        torch.cuda.empty_cache()
+         out_mesh = []
+         for m, v in zip(meshes, tex_voxels):
+             m.fill_holes()
+@@ -587,6 +595,8 @@ class Trellis2ImageTo3DPipeline(Pipeline):
+                 cond_1024, self.models['tex_slat_flow_model_1024'],
+                 shape_slat, tex_slat_sampler_params
+             )
++        # Sampling conditioning is dead once both latent codes are complete.
++        del cond_512, cond_1024, coords
+         torch.cuda.empty_cache()
+         out_mesh = self.decode_latent(shape_slat, tex_slat, res)
+         if return_latent:
