@@ -115,6 +115,7 @@ python preview_glb.py OUT.glb OUT_preview.png      # 4 views, no OpenGL needed
 | `--decimation` | target face count (default 200000) | only affects the export (~20 s), not the generation |
 | `--normal-map` / `--no-normal-map` | default on | bake the full-resolution surface into a normal map (below) |
 | `--remove-hidden` / `--no-remove-hidden` | default on | drop the inner surface built by remeshing, never seen from outside (below) |
+| `--one-sided-remesh` / `--no-one-sided-remesh` | default off | remesh only the outer side of the band: no inner surface inside thick parts (below) |
 | `--bvh` | `gpu` (default), `cpu` | export closest-point queries: MIT cubvh on the GPU, or libigl on the CPU (previous behavior; also `TRELLIS_BVH=cpu`) (below) |
 | `--texture-fill` | `gpu` (default), `telea` | fill of the texels outside the UV charts; `telea` = OpenCV inpainting (previous behavior) (below) |
 | `--seed`, `--steps` | 42, 12 | |
@@ -160,6 +161,7 @@ Without `--auth`, anyone who can reach the port can generate: bind to `0.0.0.0` 
 | `patches/trellis2-08` | drop the hidden inner surface built by remeshing before the final simplification | face budget (below) |
 | `patches/cumesh-04`, `cubvh-01` | `cuBVH` on the GPU with the MIT cubvh (built separately, optional), libigl as fallback; MSVC include order | export time (below) |
 | `patches/trellis2-09` | texels outside the UV charts filled on the GPU instead of OpenCV's Telea inpainting | export time (below) |
+| `patches/cumesh-05`, `trellis2-10` | one-sided remesh (`--one-sided-remesh`): no inner surface inside thick parts | face budget (below) |
 | `shims/nvdiffrast` | `rasterize`/`interpolate` in pure PyTorch | no HIP port of nvdiffrast's rasterizer, its GL backend needs EGL; non-commercial license |
 | `shims/streaming_models.py` | weight streaming (below) | memory on integrated GPUs |
 | `engine.py` (used by `generate.py` and `app.py`) | per-pipeline model selection, frozen weights, chunked FP32 LayerNorm, `malloc_trim` | memory |
@@ -238,6 +240,42 @@ target, so faces are large enough for a reliable visibility test.
 differ by 3,613 ppm, so silhouettes are preserved. What remains invisible is mostly the inside of open
 cavities. The export takes 6–11 s more. Note: CuMesh's `remove_faces` keeps the flagged faces (its
 docstring says the opposite).
+
+### One-sided remesh
+
+`--one-sided-remesh` removes the inner surface where it is made instead of afterwards
+(`patches/cumesh-05`, `trellis2-10`). Dual contouring extracts the zero level of the unsigned distance
+minus one voxel; the inner surface is where that field turns positive again inside the material. The
+remesh now finds the grid vertices on that side and makes the field negative there, so only the outer
+side is extracted:
+
+1. connectivity: the narrow band's sparse grid is linked along lattice lines (two consecutive vertices
+   beyond the band are always joined by empty space, even across gaps); what does not reach the border
+   of the domain is inside. Exact for closed surfaces, at full resolution, without a dense grid;
+2. parity, for surfaces with holes (the meshes decoded from O-Voxel have thousands): crossings with the
+   surface are counted by ray casting along the lattice lines; a vertex is inside when at least 4 of its
+   6 axis half-lines cross the surface an odd number of times, none crosses it zero times and no ray
+   along the 26 lattice directions escapes (narrow open pockets stay); then a majority filter and a
+   second connectivity pass for what the parity left enclosed.
+
+The outer surface is unchanged: before simplification, 0–0.03% of the visible area of the two-sided
+remesh is farther than a quarter voxel from the one-sided one (at most 2.2 voxels; four objects, `512`).
+Needs the GPU BVH (cubvh) for the ray queries; with libigl only step 1 runs.
+
+Measured on the same pre-export states (A = previous default: two-sided + hidden-surface removal; C =
+one-sided only; D = both); visible faces from 26 orthographic directions; times on the Radeon 780M:
+
+| `512`, 20k / 200k faces | visible faces A | C | D | export A | C | D |
+|---|---|---|---|---|---|---|
+| bust (example image) | 96% / 97% | 98% / 97% | 98% / 98% | 13 / 19 s | 9 / 13 s | 13 / 20 s |
+| bowl (CC0 photo, open cavity) | 100% / 100% | 100% / 100% | 100% / 100% | 17 / 24 s | 9 / 12 s | 15 / 21 s |
+| boots | 68% / 68% | 74% / 47% | 85% / 77% | 19 / 23 s | 14 / 16 s | 21 / 26 s |
+
+On objects with closed walls one-sided alone is enough and the export is faster (no hidden-surface pass).
+On the boots, hidden-surface removal still takes 26–30% of the faces after the one-sided remesh (narrow
+open pockets of the folded cuffs, the inside of the shafts, small leftovers where holes join the inside
+of a part to the outside), so it stays on. At `1024_cascade` the classification is slow (36 s on an RTX
+3060) and removes little (11% of the remesh), so the option is off by default and meant for `512`.
 
 For low-poly assets `512` is usually enough: the extra detail of `1024` is mostly lost in the
 simplification. Generation time depends on the object: objects that fill more of the volume produce
@@ -332,6 +370,8 @@ own license). This is not legal advice: check for your own use case. Model weigh
 - `1536_cascade` untested. No preview/video rendering (nvdiffrec not included).
 - Hidden-surface removal is verified on views from outside (orthographic, 162 directions) on four
   objects; a camera placed inside an object can see the holes it leaves.
+- `--one-sided-remesh` is tuned and verified at `512`; at `1024_cascade` it is slow and gains little.
+  Without the GPU BVH (cubvh) only its exact step runs, which leaves meshes with holes unchanged.
 
 ## Acknowledgments
 

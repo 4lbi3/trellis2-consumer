@@ -24,7 +24,7 @@ index 7539dbe..a559332 100644
      def signed_distance(self, *args, **kwargs):
          raise NotImplementedError("GpuBVH: signed_distance is not used by TRELLIS.2")
 diff --git a/cumesh/remeshing.py b/cumesh/remeshing.py
-index 965da06..a2c41cd 100644
+index 965da06..99cf5eb 100644
 --- a/cumesh/remeshing.py
 +++ b/cumesh/remeshing.py
 @@ -1,4 +1,6 @@
@@ -34,7 +34,7 @@ index 965da06..a2c41cd 100644
  import torch
  from tqdm import tqdm
  from . import _C
-@@ -17,10 +19,193 @@ def _init_hashmap(resolution, capacity, device):
+@@ -17,10 +19,194 @@ def _init_hashmap(resolution, capacity, device):
          raise ValueError(f"The spatial size is too large to fit in a hashmap. Get volumn {VOL} > 2^64.")
  
      hashmap_vals = torch.empty((capacity,), dtype=torch.uint32, device=device)
@@ -74,9 +74,9 @@ index 965da06..a2c41cd 100644
 +    decrease: L[x] <= x); an extra node N joined to the seeds stands for the space outside the domain.
 +    Returns ((N,) bool joined to a seed, or None when it did not converge, rounds)."""
 +    device = u.device
-+    uu = torch.cat([u, seed_idx])
-+    vv = torch.cat([v, torch.full_like(seed_idx, N)])
-+    L = torch.arange(N + 1, device=device)
++    uu = torch.cat([u, seed_idx.int()])
++    vv = torch.cat([v, torch.full_like(seed_idx, N, dtype=torch.int32)])
++    L = torch.arange(N + 1, dtype=torch.int32, device=device)
 +    rounds = 0
 +    while rounds < max_rounds:
 +        lu, lv = L[uu], L[vv]
@@ -84,7 +84,7 @@ index 965da06..a2c41cd 100644
 +        if not bool(diff.any()):
 +            return L[:N] == L[N], rounds
 +        lu, lv = lu[diff], lv[diff]
-+        L.scatter_reduce_(0, torch.maximum(lu, lv), torch.minimum(lu, lv), reduce='amin')
++        L.scatter_reduce_(0, torch.maximum(lu, lv).long(), torch.minimum(lu, lv), reduce='amin')
 +        del lu, lv, diff
 +        while True:
 +            L2 = L[L]
@@ -134,6 +134,7 @@ index 965da06..a2c41cd 100644
 +        a, b = [i for i in range(3) if i != axis]
 +        key = (grid_verts[:, a].long() * R1 + grid_verts[:, b]) * R1 + grid_verts[:, axis]
 +        key, order = torch.sort(key)
++        order = order.int()  # int32 indices throughout: memory at 1024 (tens of millions of vertices)
 +        same = (key[1:] // R1) == (key[:-1] // R1)  # consecutive vertices on the same lattice line
 +        p = pos[order]
 +        link = same & p[1:] & p[:-1]
@@ -149,18 +150,18 @@ index 965da06..a2c41cd 100644
 +            seg = same & ~(p[1:] & p[:-1])  # only segments touching the band can contain the surface
 +            i0 = order[:-1][seg]
 +            o = (grid_verts[i0].float() / resolution - 0.5) * scale + center
-+            c = torch.zeros(N, dtype=torch.int64, device=device)
-+            c[:-1][seg] = _count_crossings(ray_trace, o, axis, (key[1:][seg] - key[:-1][seg]).float() * cell, cell).long()
++            c = torch.zeros(N, dtype=torch.int32, device=device)
++            c[:-1][seg] = _count_crossings(ray_trace, o, axis, (key[1:][seg] - key[:-1][seg]).float() * cell, cell)
 +            n_rays += int(i0.shape[0])
 +            del o, i0, seg
-+            pre = torch.cumsum(c, 0) - c          # crossings before each sorted vertex
-+            line_id = torch.cumsum(first.long(), 0) - 1
++            pre = torch.cumsum(c, 0, dtype=torch.int32) - c  # crossings before each sorted vertex
++            line_id = torch.cumsum(first, 0, dtype=torch.int32) - 1
 +            base = pre[first][line_id]
 +            before = pre - base                   # from the start of its line
 +            after = (pre + c)[last][line_id] - base - before
 +            del pre, line_id, base, c
 +            o_b = torch.empty_like(order)
-+            o_b[order] = torch.arange(N, device=device)
++            o_b[order.long()] = torch.arange(N, dtype=torch.int32, device=device)
 +            before, after = before[o_b], after[o_b]
 +            del o_b
 +            odd += (before % 2).to(torch.int8) + (after % 2).to(torch.int8)
@@ -229,7 +230,7 @@ index 965da06..a2c41cd 100644
  def remesh_narrow_band_dc(
      vertices: torch.Tensor,
      faces: torch.Tensor,
-@@ -30,7 +215,8 @@ def remesh_narrow_band_dc(
+@@ -30,7 +216,8 @@ def remesh_narrow_band_dc(
      band: float = 1,
      project_back: float = 0,
      verbose: bool = False,
@@ -239,7 +240,7 @@ index 965da06..a2c41cd 100644
  ) -> Tuple[torch.Tensor, torch.Tensor]:
      """
      Remesh the mesh using the narrow band UDF and dual contouring.
-@@ -49,6 +235,14 @@ def remesh_narrow_band_dc(
+@@ -49,6 +236,14 @@ def remesh_narrow_band_dc(
          band: width of the narrow band in voxel units.
          project_back: float ratio to project the vertices back to the original mesh
          verbose: print progress.
@@ -254,7 +255,7 @@ index 965da06..a2c41cd 100644
  
      Returns:
          (V_new, F_new): Tuple of vertices and faces of the new mesh.
-@@ -163,9 +357,34 @@ def remesh_narrow_band_dc(
+@@ -163,9 +358,44 @@ def remesh_narrow_band_dc(
      # Note: We shift the surface by `eps` so the isosurface is at 0.
      pts_vert = (grid_verts.float() / resolution - 0.5) * scale + center
      distances_vert = bvh.unsigned_distance(pts_vert)[0]
@@ -275,8 +276,18 @@ index 965da06..a2c41cd 100644
 +            ray_trace = None
 +            warnings.warn("one_sided remesh: the BVH has no ray queries (cubvh missing?); inner surfaces "
 +                          "are removed only where the surface is closed")
-+        inside, stats = _inner_side(grid_verts, distances_vert, resolution, scale, center, ray_trace=ray_trace)
-+        if inside is None:
++        pts_vert = None  # not needed any more: room for the classification
++        torch.cuda.empty_cache()
++        try:
++            inside, stats = _inner_side(grid_verts, distances_vert, resolution, scale, center, ray_trace=ray_trace)
++        except (torch.cuda.OutOfMemoryError, RuntimeError) as e:  # cubvh reports its own OOM as RuntimeError
++            if "out of memory" not in str(e).lower():
++                raise
++            inside, stats = None, {"rounds": 0, "error": "out of memory"}
++            torch.cuda.empty_cache()
++        if inside is None and stats.get("error"):
++            warnings.warn("one_sided remesh: out of GPU memory while classifying, keeping both sides")
++        elif inside is None:
 +            warnings.warn(f"one_sided remesh: labelling did not converge in {stats['rounds']} rounds, "
 +                          "keeping both sides")
 +        else:
