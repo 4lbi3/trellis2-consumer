@@ -88,7 +88,10 @@ python download_models.py --pipelines 512
 python generate.py IMAGE.png OUT.glb
 ```
 
-`env.local.ps1` plays the role of `env.local.sh`.
+`env.local.ps1` plays the role of `env.local.sh`. The repository keeps LF line endings on every
+platform (`.gitattributes`), whatever `core.autocrlf` says; before that file existed, a clone with
+the Git for Windows default (`autocrlf=true`) got CRLF patches and `setup.ps1` stopped at the first
+one. `setup.ps1` now applies an LF copy of each patch, so such an older clone also works after `git pull`.
 
 **WSL2**: keep the repository and the models inside the Linux filesystem (e.g. `~/trellis2-rocm`), not
 under `/mnt/c`: weight streaming reads the checkpoints at every generation, and Windows drives are
