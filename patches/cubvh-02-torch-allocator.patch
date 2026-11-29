@@ -1,0 +1,33 @@
+diff --git a/include/gpu/gpu_memory.h b/include/gpu/gpu_memory.h
+index 8510da5..dd84555 100644
+--- a/include/gpu/gpu_memory.h
++++ b/include/gpu/gpu_memory.h
+@@ -37,6 +37,7 @@
+ #include <stdint.h>
+ #include <string>
+ #include <vector>
++#include <c10/cuda/CUDACachingAllocator.h>
+ 
+ /// Checks the result of a cudaXXXXXX call and throws an error on failure
+ #define CUDA_CHECK_THROW(x)                                                                                               \
+@@ -107,8 +108,9 @@ public:
+         std::cout << "GPUMemory: Allocating " << bytes_to_string(n_bytes) << "." << std::endl;
+ #endif
+ 
+-        uint8_t *rawptr = nullptr;
+-        CUDA_CHECK_THROW(cudaMalloc(&rawptr, n_bytes+DEBUG_GUARD_SIZE*2));
++        // through PyTorch's caching allocator (cubvh-02): the BVH counts against the same pool and
++        // limit as the tensors around it; throws c10::OutOfMemoryError when the pool is exhausted
++        uint8_t *rawptr = static_cast<uint8_t*>(c10::cuda::CUDACachingAllocator::raw_alloc(n_bytes+DEBUG_GUARD_SIZE*2));
+ #if DEBUG_GUARD_SIZE > 0
+         CUDA_CHECK_THROW(cudaMemset(rawptr , 0xff, DEBUG_GUARD_SIZE));
+         CUDA_CHECK_THROW(cudaMemset(rawptr+n_bytes+DEBUG_GUARD_SIZE , 0xfe, DEBUG_GUARD_SIZE));
+@@ -125,7 +127,7 @@ public:
+ 
+         uint8_t *rawptr = (uint8_t*)m_data;
+         if (rawptr) rawptr-=DEBUG_GUARD_SIZE;
+-        CUDA_CHECK_THROW(cudaFree(rawptr));
++        c10::cuda::CUDACachingAllocator::raw_delete(rawptr);
+ 
+         total_n_bytes_allocated() -= get_bytes();
+ 

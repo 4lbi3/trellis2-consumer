@@ -1,0 +1,53 @@
+diff --git a/src/utils.h b/src/utils.h
+index aeaf2d8..317c91b 100644
+--- a/src/utils.h
++++ b/src/utils.h
+@@ -5,6 +5,7 @@
+ #include <cuda_runtime.h>
+ #include <torch/extension.h>
+ #include <c10/cuda/CUDAStream.h>
++#include <c10/cuda/CUDACachingAllocator.h>
+ 
+ #define CUDA_CHECK(call)                                \
+ do {                                                    \
+@@ -23,6 +24,35 @@ do {                                                    \
+ namespace cumesh {
+ 
+ 
++/**
++ * Device memory through PyTorch's caching allocator instead of cudaMalloc/cudaFree, so that every
++ * buffer of CuMesh counts against the same pool and the same limit (torch.cuda memory fraction) as the
++ * tensors around it, and freed blocks are reused instead of returned to the driver. Allocation only:
++ * the buffers hold the same data. raw_alloc throws c10::OutOfMemoryError (torch.OutOfMemoryError in
++ * Python) when the pool is exhausted. Blocks are tied to the current stream, where CuMesh runs.
++ */
++inline cudaError_t torch_device_malloc(void** ptr, size_t bytes) {
++    *ptr = bytes == 0 ? nullptr : c10::cuda::CUDACachingAllocator::raw_alloc(bytes);
++    return cudaSuccess;
++}
++
++template <typename T>
++inline cudaError_t torch_device_malloc(T** ptr, size_t bytes) {
++    return torch_device_malloc(reinterpret_cast<void**>(ptr), bytes);
++}
++
++inline cudaError_t torch_device_free(void* ptr) {
++    if (ptr != nullptr) c10::cuda::CUDACachingAllocator::raw_delete(ptr);
++    return cudaSuccess;
++}
++
++// Every cudaMalloc/cudaFree after this point, here and in the files that include this header (all of
++// CuMesh's device buffers, cub temporary storage included), goes through PyTorch's allocator.
++#define cudaMalloc(ptr, bytes) ::cumesh::torch_device_malloc(ptr, bytes)
++#define cudaFree(ptr) ::cumesh::torch_device_free(ptr)
++
++
++
+ /**
+  * A GPU buffer class that manages device memory.
+  */
+@@ -113,3 +143,4 @@ void swap_buffers(Buffer<T1>& b1, Buffer<T2>& b2) {
+ 
+ 
+ } // namespace cumesh
++
