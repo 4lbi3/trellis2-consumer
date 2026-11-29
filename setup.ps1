@@ -83,14 +83,13 @@ foreach ($s in $Sources) {
     # no CRLF conversion: the patches expect the files as they are in the repositories
     if (-not (Test-Path (Join-Path $dir ".git"))) { Run git -c core.autocrlf=false clone -q $s.Url $dir }
     Run git -C $dir config core.autocrlf false
-    if ((& git -C $dir rev-parse HEAD) -ne $s.Commit) { Run git -C $dir checkout -q $s.Commit }
-    Run git -C $dir submodule update -q --init --recursive
+    # back to the pristine pinned commit, then every patch from scratch: re-running setup after an
+    # update works even when patches changed (local edits under third_party are discarded)
+    Run git -C $dir checkout -q -f --detach $s.Commit
+    Run git -C $dir clean -q -fd
+    Run git -C $dir submodule update -q --init --recursive --force
     foreach ($p in Get-ChildItem (Join-Path $Root "patches") -Filter "$($s.Prefix)*.patch" | Sort-Object Name) {
-        $ErrorActionPreference = "Continue"
-        & git -C $dir apply --reverse --check $p.FullName 2>&1 | Out-Null
-        $ErrorActionPreference = "Stop"
-        if ($LASTEXITCODE -eq 0) { Write-Host "   already applied: $($p.Name)" }
-        else { Run git -C $dir apply $p.FullName; Write-Host "   applied: $($p.Name)" }
+        Run git -C $dir apply $p.FullName; Write-Host "   applied: $($p.Name)"
     }
 }
 

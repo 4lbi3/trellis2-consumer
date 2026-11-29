@@ -67,9 +67,11 @@ python download_models.py --pipelines 512      # add 1024 and/or 1024_cascade if
 ```
 
 The backend is detected (NVIDIA if `nvidia-smi` works, otherwise ROCm) or forced with
-`BACKEND=rocm|cuda`; it is recorded in the venv and `env.sh` picks it up. `setup.sh` is idempotent
-(~4 minutes on the 780M, ~10–20 minutes on a 4-core laptop; use `MAX_JOBS=4` with little RAM) and
-ends with a check: extensions import, `cubvh` is absent, no copyleft module is loaded.
+`BACKEND=rocm|cuda`; it is recorded in the venv and `env.sh` picks it up. `setup.sh` takes
+~4 minutes on the 780M, ~10–20 minutes on a 4-core laptop (use `MAX_JOBS=4` with little RAM), and
+ends with a check: extensions import, `cubvh` is absent, no copyleft module is loaded. After updating
+this repository, run it again: it resets the sources in `third_party/` to their pinned commits and
+applies every patch from scratch (edits made by hand there are discarded).
 
 On native Windows, from PowerShell in a short path (for example `C:\trellis2`; the builds create long
 file names):

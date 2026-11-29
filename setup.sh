@@ -89,16 +89,13 @@ for spec in "${SOURCES[@]}"; do
   if [ ! -d "$dir/.git" ]; then
     git clone -q "$url" "$dir"
   fi
-  if [ "$(git -C "$dir" rev-parse HEAD)" != "$commit" ]; then
-    git -C "$dir" checkout -q "$commit"
-  fi
-  git -C "$dir" submodule update -q --init --recursive
+  # Back to the pristine pinned commit, then every patch from scratch: re-running setup after an
+  # update works even when patches changed (local edits under third_party are discarded)
+  git -C "$dir" checkout -q -f --detach "$commit"
+  git -C "$dir" clean -q -fd
+  git -C "$dir" submodule update -q --init --recursive --force
   for p in "$ROOT"/patches/"$prefix"*.patch; do
-    if git -C "$dir" apply --reverse --check "$p" 2>/dev/null; then
-      echo "   already applied: $(basename "$p")"
-    else
-      git -C "$dir" apply "$p" && echo "   applied: $(basename "$p")"
-    fi
+    git -C "$dir" apply "$p" && echo "   applied: $(basename "$p")"
   done
 done
 
