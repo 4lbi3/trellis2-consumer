@@ -91,7 +91,10 @@ foreach ($s in $Sources) {
     Run git -C $dir clean -q -fd
     Run git -C $dir submodule update -q --init --recursive --force
     foreach ($p in Get-ChildItem (Join-Path $Root "patches") -Filter "$($s.Prefix)*.patch" | Sort-Object Name) {
-        Run git -C $dir apply $p.FullName; Write-Host "   applied: $($p.Name)"
+        # LF copy of the patch: a checkout made before .gitattributes existed may have CRLF patches
+        $lf = Join-Path $env:TEMP "trellis2-$($p.Name)"
+        [IO.File]::WriteAllText($lf, ([IO.File]::ReadAllText($p.FullName) -replace "`r`n", "`n"), (New-Object Text.UTF8Encoding $false))
+        Run git -C $dir apply $lf; Remove-Item $lf; Write-Host "   applied: $($p.Name)"
     }
 }
 
