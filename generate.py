@@ -5,6 +5,7 @@ Usage: source env.sh && python generate.py IMAGE.png OUT.glb [--pipeline 512|102
 """
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -48,6 +49,13 @@ def main():
     ap.add_argument("--texture-fill", default="gpu", choices=["gpu", "telea"],
                     help="fill of the texels outside the UV charts: gpu (default) or telea = cv2.inpaint "
                          "(the previous behavior); the texels on the surface are the same with both")
+    ap.add_argument("--decode-tiles", default=None, choices=["auto", "off", "force"],
+                    help="decode the last VAE levels region by region (same output, lower GPU peak on large "
+                         "objects): auto (default) tiles when the object is large, off = whole object (the "
+                         "previous behavior); sets TRELLIS_DECODE_TILES")
+    ap.add_argument("--decode-tile-voxels", type=float, default=None, metavar="N",
+                    help="estimated last-level voxels per decoder tile (default 1e6); sets "
+                         "TRELLIS_DECODE_TILE_VOXELS")
     ap.add_argument("--no-chunk-norm", action="store_true")
     ap.add_argument("--rembg", default="birefnet", choices=sorted(REMBG),
                     help="birefnet = MIT (default); rmbg2 = RMBG-2.0, non-commercial use only")
@@ -57,6 +65,10 @@ def main():
     if args.stream and args.profile != "low-vram":
         raise SystemExit("--stream requires --profile low-vram (use --no-stream with all-gpu)")
 
+    if args.decode_tiles is not None:
+        os.environ["TRELLIS_DECODE_TILES"] = args.decode_tiles
+    if args.decode_tile_voxels is not None:
+        os.environ["TRELLIS_DECODE_TILE_VOXELS"] = str(int(args.decode_tile_voxels))
     session = ROOT / "runs" / time.strftime("%Y%m%d-%H%M%S")
     engine = Engine(pipelines=[args.pipeline], stream=args.stream, profile=args.profile, rembg=args.rembg,
                     rembg_dtype=args.rembg_dtype, chunk_norm=not args.no_chunk_norm, session=session)

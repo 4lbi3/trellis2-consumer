@@ -14,6 +14,9 @@ Memory optimizations (all lossless):
 - lean VAE decoders (shims/lean_decoder.py): row-blocked MLP and output head, in-place activations
   and residuals, inputs and weights released as soon as they are dead; same values, the texture
   decoders' peak on a large object at 1024 drops from 8.5 to 4.6 GiB, with bitwise-equal output;
+- tiled VAE decoders (shims/tiled_decoder.py): on large objects the last decoder levels run region by
+  region with a border as wide as the convolutions' reach; same output, the decoders' peak follows
+  the tile size (bonsai at 1024: 4.6 -> 1.4 GiB). TRELLIS_DECODE_TILES=off restores whole-object decoding;
 - release_memory() (gc + empty_cache + malloc_trim) after loading and after every stage;
 - on native Windows and WSL2, the caching allocator is capped below the VRAM (limit_gpu_memory);
 - patches that free decoder, export and CuMesh remeshing intermediates (patches/);
@@ -185,6 +188,36 @@ class Timer:
     def __init__(self, verbose=True):
         self.rows = []
         self.verbose = verbose
+        self.phases = []                      # sub-stages (phase()), e.g. the decoders and the remesh
+        self._carry = (0, 0)                  # peaks of the current stage before its last phase reset
+
+    def phase(self, name, fn):
+        """Wrap `fn` so that each call is recorded as a sub-stage (time and GPU peaks). The allocator
+        peak is reset for the call; the enclosing stage keeps the larger of its peaks."""
+        timer = self
+
+        def wrapped(*args, **kwargs):
+            gpu = torch.cuda.is_initialized()
+            if gpu:
+                torch.cuda.synchronize()
+                timer._carry = (max(timer._carry[0], torch.cuda.max_memory_allocated()),
+                                max(timer._carry[1], torch.cuda.max_memory_reserved()))
+                torch.cuda.reset_peak_memory_stats()
+            t = time.perf_counter()
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                if gpu:
+                    torch.cuda.synchronize()
+                    pa, pr = torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved()
+                    timer._carry = (max(timer._carry[0], pa), max(timer._carry[1], pr))
+                    free, total = torch.cuda.mem_get_info()
+                    timer.phases.append({"phase": name, "seconds": round(time.perf_counter() - t, 2),
+                                         "peak_alloc_gib": round(pa / 2**30, 2),
+                                         "peak_reserved_gib": round(pr / 2**30, 2),
+                                         # device memory in use at the end of the call, PyTorch or not
+                                         "device_used_end_gib": round((total - free) / 2**30, 2)})
+        return wrapped
 
     def __call__(self, name):
         timer = self
@@ -194,6 +227,7 @@ class Timer:
                 if torch.cuda.is_initialized():
                     torch.cuda.synchronize()
                     torch.cuda.reset_peak_memory_stats()
+                timer._carry = (0, 0)
                 self.t = time.perf_counter()
                 if timer.verbose:
                     print(f"[stage] {name} ...", flush=True)
@@ -202,9 +236,11 @@ class Timer:
                 gpu = torch.cuda.is_initialized()
                 if gpu:
                     torch.cuda.synchronize()
+                pa = max(torch.cuda.max_memory_allocated(), timer._carry[0]) if gpu else 0
+                pr = max(torch.cuda.max_memory_reserved(), timer._carry[1]) if gpu else 0
                 row = {"stage": name, "seconds": round(time.perf_counter() - self.t, 2),
-                       "peak_alloc_gib": round(torch.cuda.max_memory_allocated() / 2**30, 2) if gpu else 0.0,
-                       "peak_reserved_gib": round(torch.cuda.max_memory_reserved() / 2**30, 2) if gpu else 0.0,
+                       "peak_alloc_gib": round(pa / 2**30, 2) if gpu else 0.0,
+                       "peak_reserved_gib": round(pr / 2**30, 2) if gpu else 0.0,
                        "max_rss_gib": round(rss_peak_gib(), 2), "rss_now_gib": round(rss_now_gib(), 2),
                        "ok": exc[0] is None}
                 timer.rows.append(row)
@@ -387,15 +423,35 @@ class Engine:
         if pipeline not in self.pipelines:
             raise ValueError(f"pipeline {pipeline} not loaded (available: {self.pipelines})")
         import cumesh.bvh
-        import o_voxel
         timer = Timer(self.verbose)
         if self.stream:
             self._streaming.STATS.clear()
         bvh_stats = getattr(cumesh.bvh, "STATS", [])
         bvh_stats.clear()
+        import tiled_decoder
+        tiled_decoder.STATS.clear()
         if isinstance(image, (str, Path)):
             image = Image.open(image)
         sampler = {"steps": steps}
+        # sub-stages with their own GPU peaks: the two VAE decoders and the remesh of the export
+        import cumesh.remeshing
+        saved = (self.pipe.decode_shape_slat, self.pipe.decode_tex_slat, cumesh.remeshing.remesh_narrow_band_dc)
+        self.pipe.decode_shape_slat = timer.phase("decode_shape", saved[0])
+        self.pipe.decode_tex_slat = timer.phase("decode_tex", saved[1])
+        cumesh.remeshing.remesh_narrow_band_dc = timer.phase("remesh", saved[2])
+        try:
+            return self._generate(timer, image, output, pipeline, seed, steps, texture_size, decimation,
+                                  preprocessed, max_chart_faces, normal_map, remove_hidden, bvh, texture_fill,
+                                  one_sided, remesh_project, sampler, bvh_stats)
+        finally:
+            self.pipe.decode_shape_slat, self.pipe.decode_tex_slat, cumesh.remeshing.remesh_narrow_band_dc = saved
+
+    def _generate(self, timer, image, output, pipeline, seed, steps, texture_size, decimation, preprocessed,
+                  max_chart_faces, normal_map, remove_hidden, bvh, texture_fill, one_sided, remesh_project,
+                  sampler, bvh_stats):
+        import cumesh.bvh
+        import o_voxel
+        import tiled_decoder
         with torch.no_grad():
             if not preprocessed:
                 with timer("preprocess"):
@@ -460,9 +516,13 @@ class Engine:
                        "rembg": self.rembg, "rembg_dtype": self.rembg_dtype},
             "device": torch.cuda.get_device_name(0), "torch": torch.__version__, "gpu_limit_gib": self.gpu_limit_gib,
             "stages": timer.rows, "total_seconds": round(sum(r["seconds"] for r in timer.rows), 1),
+            "phases": timer.phases,
             "stream_loads": [{"model": n, "seconds": s, "gib": g}
                              for n, s, g in (self._streaming.STATS if self.stream else [])],
             "bvh_calls": [{"verts": v, "faces": f, "queries": q, "seconds": round(s, 2)}
                           for v, f, q, s in bvh_stats],
             "glb_bytes": Path(output).stat().st_size,
+            # shims/tiled_decoder.py: one entry per decoder that ran tile by tile (empty: whole object)
+            "decode_tiles": {"mode": tiled_decoder.mode(), "tile_voxels": tiled_decoder.tile_voxels(),
+                             "decoders": list(tiled_decoder.STATS)},
         }

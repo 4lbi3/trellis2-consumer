@@ -184,18 +184,76 @@ def _without_caches(t):
     return t
 
 
+PROFILE_MARKS = []   # with TRELLIS_DECODE_PROFILE=1: (mark, GPU peak since the previous mark, GiB)
+
+
+def _profile_mark(name):
+    import os
+    if os.environ.get("TRELLIS_DECODE_PROFILE") == "1":
+        PROFILE_MARKS.append((name, round(torch.cuda.max_memory_allocated() / 2**30, 3)))
+        torch.cuda.reset_peak_memory_stats()
+
+
+MIN_GEMM_ROWS = 16384
+
+
+def _linear_min_rows(input, weight, bias=None):
+    """F.linear with at least MIN_GEMM_ROWS rows (zero-padded, then sliced back). Used inside the
+    decoder tiles (tiled_decoder.py): cuBLAS picks another kernel below ~8k rows for some of the
+    decoder's shapes (on the RTX 3060: 1024->256 and 2048->512 at 4096 rows, 512->8 at 4097), which
+    changes the last bits of a row; padded, a tile's rows get the bits of the large row counts that
+    the whole-object decoder uses at these levels (tests/tiling/gemm_pad_sweep.py). The whole-object
+    code is not padded, so its output stays as before."""
+    m = input.shape[0] if input.ndim == 2 else 0
+    if 0 < m < MIN_GEMM_ROWS:
+        padded = input.new_zeros((MIN_GEMM_ROWS, input.shape[1]))
+        padded[:m] = input
+        return _ORIG["linear"](padded, weight, bias)[:m]
+    return _ORIG["linear"](input, weight, bias)
+
+
+class _RowInvariantLinear:
+    def __enter__(self):
+        F.linear = _linear_min_rows
+
+    def __exit__(self, *exc):
+        F.linear = _ORIG["linear"]
+
+
 def decoder_forward(self, x, guide_subs=None, return_subs=False):
     """SparseUnetVaeDecoder.forward for inference."""
     if not _inference(self):
         return _ORIG["decoder"](self, x, guide_subs=guide_subs, return_subs=return_subs)
+    return _decoder_forward(self, x, guide_subs, return_subs)
+
+
+def _decoder_forward(self, x, guide_subs, return_subs):
     assert guide_subs is None or self.pred_subdiv == False, "Only decoders with pred_subdiv=False can be used with guide_subs"
     assert return_subs == False or self.pred_subdiv == True, "Only decoders with pred_subdiv=True can be used with return_subs"
     streamed = getattr(self, "_streamed_module", None)
     h = self.from_latent(x)
     h = h.type(self.dtype)
     subs = []
+    import tiled_decoder
+    L = len(self.blocks)
+    T, j0 = tiled_decoder.tile_start(self)  # from there on, decoded tile by tile when the object is large
     for i, res in enumerate(self.blocks):
         for j, block in enumerate(res):
+            if i == T and j == j0:
+                _profile_mark(f"level{i}_block{j}")
+                hold = [h]
+                del h
+                tiled = _tiled_rest(self, hold, x, T, j0, guide_subs)
+                if tiled is None:
+                    h = hold.pop()
+                else:
+                    out, tsubs = tiled
+                    if streamed is not None:
+                        for k in range(T, L):
+                            streamed.release(f"blocks.{k}.")
+                    if return_subs:
+                        return out, subs + tsubs
+                    return out
             if i < len(self.blocks) - 1 and j == len(res) - 1:
                 hold = [h]
                 del h
@@ -209,6 +267,7 @@ def decoder_forward(self, x, guide_subs=None, return_subs=False):
                 h = block(h)
         if streamed is not None:
             streamed.release(f"blocks.{i}.")
+        _profile_mark(f"level{i}")
     # no convolution follows: the neighbour maps of the last level (1.2 GiB at 11M voxels) are dead,
     # and the pipeline clears the output's caches anyway
     h._spatial_cache = {}
@@ -216,6 +275,30 @@ def decoder_forward(self, x, guide_subs=None, return_subs=False):
     if return_subs:
         return h, subs
     return h
+
+
+def _tiled_rest(self, hold, x, T, j0, guide_subs):
+    """Decode from block j0 of level T on, tile by tile (shims/tiled_decoder.py), when the object is
+    large. `hold` is a one-element list with the level-T tensor, so that the tiled decoder can free it
+    once the tiles are done. Returns (output, subdivisions of levels T..) or None to go on with the
+    whole object."""
+    import tiled_decoder as td
+    mode = td.mode()
+    if T < 0 or mode == "off" or (not self.pred_subdiv and guide_subs is None):
+        return None
+    h = hold[0]
+    budget = td.tile_voxels()
+    est = h.coords.shape[0] * 4 ** (len(self.blocks) - 1 - T)
+    if mode != "force" and est <= budget:
+        return None
+    subs_T = None
+    if self.pred_subdiv and j0 == len(self.blocks[T]) - 1:
+        # on the whole level, as in c2s_forward
+        subs_T = _without_caches(self.blocks[T][-1].to_subdiv(h))
+    # the level-T neighbour maps are dead: each tile builds its own
+    h._spatial_cache = {}
+    del h
+    return td.decode_tiles(self, hold, T, j0, guide_subs, subs_T, x.dtype, budget)
 
 
 def decoder_upsample(self, x, upsample_times):
@@ -247,15 +330,17 @@ def decoder_upsample(self, x, upsample_times):
     return _ORIG["upsample"](self, x, upsample_times)  # unreachable for upsample_times < len(blocks)
 
 
-MESH_CHUNK_QUADS = 1 << 21
+MESH_CHUNK_VOXELS = 1 << 19   # voxels per block of mesh extraction (up to 3 quads each)
 
 
 def fdg_to_mesh(coords, dual_vertices, intersected_flag, split_weight, aabb, voxel_size=None, grid_size=None,
                 train=False):
     """o_voxel flexible_dual_grid_to_mesh, inference path (split weights given): the per-edge neighbour
-    voxels are built only for the intersected edges, and the quads are looked up and split in blocks of
-    MESH_CHUNK_QUADS, in the original order. The original builds N x 3 x 4 x 3 int32 neighbour
-    coordinates for every voxel (1.6 GiB at 11M voxels) and keeps every temporary alive to the end."""
+    voxels are built only for the intersected edges, which are taken MESH_CHUNK_VOXELS voxels at a
+    time, in the original order; the triangles are counted in a first pass and written into their final
+    tensor in a second one (no concatenation of blocks). The original builds N x 3 x 4 x 3 int32
+    neighbour coordinates for every voxel (1.6 GiB at 11M voxels) and keeps every temporary alive to
+    the end."""
     import numpy as np
     from o_voxel.convert import flexible_dual_grid as fdg
     if (train or split_weight is None or voxel_size is not None or not isinstance(grid_size, int)
@@ -282,28 +367,70 @@ def fdg_to_mesh(coords, dual_vertices, intersected_flag, split_weight, aabb, vox
     hashmap = fdg._init_hashmap(grid_size, 2 * N, device=dev)
     fdg._C.hashmap_insert_3d_idx_as_val_cuda(*hashmap, torch.cat([torch.zeros_like(coords[:, :1]), coords], dim=-1),
                                              *grid_size.tolist())
-    edges = intersected_flag.nonzero()                    # (M, 2): voxel, axis; the order of the mask
-    triangles = []
-    for s in range(0, edges.shape[0], MESH_CHUNK_QUADS):
-        voxel, axis = edges[s:s + MESH_CHUNK_QUADS].unbind(1)
-        connected_voxel = coords[voxel].reshape(-1, 1, 3) + offset[axis]               # (m, 4, 3)
-        m = connected_voxel.shape[0]
-        key = torch.cat([torch.zeros((m * 4, 1), dtype=torch.int, device=dev), connected_voxel.reshape(-1, 3)], dim=1)
-        del voxel, axis, connected_voxel
-        idx = fdg._C.hashmap_lookup_3d_cuda(*hashmap, key, *grid_size.tolist()).reshape(m, 4).int()
-        del key
-        quad_indices = idx[(idx != 0xffffffff).all(dim=1)].int()
-        del idx
+    lookup_size = grid_size.tolist()
+
+    def quads():
+        """Quads of the intersected edges, in blocks, in the order of intersected_flag.nonzero()."""
+        for v0 in range(0, intersected_flag.shape[0], MESH_CHUNK_VOXELS):
+            edges = intersected_flag[v0:v0 + MESH_CHUNK_VOXELS].nonzero()      # (m, 2): voxel, axis
+            edges[:, 0] += v0
+            voxel, axis = edges.unbind(1)
+            connected_voxel = coords[voxel].reshape(-1, 1, 3) + offset[axis]  # (m, 4, 3)
+            m = connected_voxel.shape[0]
+            key = torch.cat([torch.zeros((m * 4, 1), dtype=torch.int, device=dev), connected_voxel.reshape(-1, 3)], dim=1)
+            del edges, voxel, axis, connected_voxel
+            idx = fdg._C.hashmap_lookup_3d_cuda(*hashmap, key, *lookup_size).reshape(m, 4).int()
+            del key
+            yield idx[(idx != 0xffffffff).all(dim=1)].int()
+            del idx
+
+    # two passes (count, then fill) so that the triangles are written into their final tensor
+    n_quads = sum(q.shape[0] for q in quads())
+    triangles = torch.empty((2 * n_quads, 3), dtype=torch.int32, device=dev)
+    t0 = 0
+    for quad_indices in quads():
         w = split_weight[quad_indices]
-        triangles.append(torch.where(w[:, 0] * w[:, 2] > w[:, 1] * w[:, 3],
-                                     quad_indices[:, orig.quad_split_1],
-                                     quad_indices[:, orig.quad_split_2]).reshape(-1, 3))
+        n = 2 * quad_indices.shape[0]
+        triangles[t0:t0 + n] = torch.where(w[:, 0] * w[:, 2] > w[:, 1] * w[:, 3],
+                                           quad_indices[:, orig.quad_split_1],
+                                           quad_indices[:, orig.quad_split_2]).reshape(-1, 3)
+        t0 += n
         del w, quad_indices
-    del edges, hashmap
+    assert t0 == triangles.shape[0]
+    hashmap = None
     mesh_vertices = (coords.float() + dual_vertices) * voxel_size + aabb[0].reshape(1, 3)
-    if not triangles:
-        return mesh_vertices, torch.empty((0, 3), dtype=torch.int32, device=dev)
-    return mesh_vertices, torch.cat(triangles) if len(triangles) > 1 else triangles[0]
+    return mesh_vertices, triangles
+
+
+def fdg_decoder_forward(self, x, gt_intersected=None, **kwargs):
+    """FlexiDualGridVaeDecoder.forward, inference with one object: as the original, but the decoder
+    output is released once the vertex offsets, intersection flags and split weights are taken from it
+    (the same expressions), before the mesh is extracted."""
+    if not _inference(self) or x.shape[0] != 1:
+        return _ORIG["fdg_forward"](self, x, gt_intersected=gt_intersected, **kwargs)
+    from trellis2.models.sc_vaes import sparse_unet_vae as m
+    from trellis2.models.sc_vaes import fdg_vae
+    from trellis2.representations import Mesh
+    decoded = m.SparseUnetVaeDecoder.forward(self, x, **kwargs)
+    out_list = list(decoded) if isinstance(decoded, tuple) else [decoded]
+    del decoded
+    h = out_list[0]
+    out_list[0] = None
+    vertices = h.replace((1 + 2 * self.voxel_margin) * F.sigmoid(h.feats[..., 0:3]) - self.voxel_margin)
+    intersected = h.replace(h.feats[..., 3:6] > 0)
+    quad_lerp = h.replace(F.softplus(h.feats[..., 6:7]))
+    del h
+    coords = vertices.coords[:, 1:]
+    v, i, q = vertices.feats, intersected.feats, quad_lerp.feats
+    del vertices, intersected, quad_lerp
+    mesh = [Mesh(*fdg_vae.flexible_dual_grid_to_mesh(
+        coords, v, i, q,
+        aabb=[[-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]],
+        grid_size=self.resolution,
+        train=False
+    ))]
+    out_list[0] = mesh
+    return out_list[0] if len(out_list) == 1 else tuple(out_list)
 
 
 def install_pipeline(pipe):
@@ -351,6 +478,9 @@ def install():
     _ORIG["decoder"] = m.SparseUnetVaeDecoder.forward
     _ORIG["upsample"] = m.SparseUnetVaeDecoder.upsample
     _ORIG["fdg"] = fdg_vae.flexible_dual_grid_to_mesh
+    _ORIG["linear"] = F.linear
+    _ORIG["fdg_forward"] = fdg_vae.FlexiDualGridVaeDecoder.forward
+    fdg_vae.FlexiDualGridVaeDecoder.forward = fdg_decoder_forward
     m.SparseConvNeXtBlock3d._forward = convnext_forward
     m.SparseUnetVaeDecoder.forward = decoder_forward
     m.SparseUnetVaeDecoder.upsample = decoder_upsample
@@ -365,3 +495,5 @@ def uninstall():
         m.SparseUnetVaeDecoder.upsample = _ORIG.pop("upsample")
         from trellis2.models.sc_vaes import fdg_vae
         fdg_vae.flexible_dual_grid_to_mesh = _ORIG.pop("fdg")
+        F.linear = _ORIG.pop("linear")
+        fdg_vae.FlexiDualGridVaeDecoder.forward = _ORIG.pop("fdg_forward")
