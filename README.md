@@ -231,6 +231,9 @@ regression suite. "Peak" is the PyTorch allocator peak over generation and expor
 - `1024_cascade`, capped at 5.5 GiB: bonsai and bowl ran out of memory (bonsai also uncapped); now 7:02
   (peak 4.4) and 4:22 (3.3). The cascade's upsampling pass stops once its output coordinates are known
   (bonsai, decode-only on the 780M: 7.7 → 2.6 GiB, coordinates bitwise identical).
+- On the laptop the old code does not always fail visibly: under WSL2, birdcage with 090985c took 5:37
+  (5:31 now) while reserving 8.7 GiB on the 6 GB card, i.e. paged to RAM without a large slowdown on
+  this object; on complex objects that paging has taken 50+ minutes.
 - The laptop runs are slower than the 12 GB desktop card (power and thermal limits; the README's other
   laptop times vary by up to 2× for the same reason). Bonsai, by far the largest object (22M faces before
   remeshing, 39M after), still exceeds the laptop's VRAM during the export, where the BVH and CuMesh
