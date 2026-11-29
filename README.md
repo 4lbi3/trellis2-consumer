@@ -11,7 +11,9 @@ Python environment, and on NVIDIA GPUs with CUDA, on Linux, WSL2 or native Windo
 
 Main result: with weight streaming a full generation uses **~4–5 GiB of process RAM** (plus ~3 GiB of
 GPU memory), with no loss of quality compared with the original pipeline. All three pipelines,
-including `1024`, run on a 6 GB laptop GPU.
+including `1024`, run on a 6 GB laptop GPU: the ten hardest `1024` objects of the regression suite all
+complete on the RTX 3060 Laptop (WSL2 and Windows), with a GPU peak of 2.7–3.3 GiB and 4.8 GiB for the
+largest; before, five of them did not fit in 6 GB ([1024 on 6 GB](#1024-on-6-gb)).
 
 | Pipeline (texture 2048, 500k faces, simple object) | Radeon 780M | RTX 3060 Laptop, WSL2 | RTX 3060 Laptop, Windows | Process RAM | GPU peak (allocated) |
 |---|---|---|---|---|---|
@@ -168,7 +170,8 @@ Without `--auth`, anyone who can reach the port can generate: bind to `0.0.0.0` 
 | `patches/cumesh-07`, `trellis2-11` | deterministic export: the same state gives the same GLB, byte for byte | reproducibility (below) |
 | `shims/nvdiffrast` | `rasterize`/`interpolate` in pure PyTorch | no HIP port of nvdiffrast's rasterizer, its GL backend needs EGL; non-commercial license |
 | `shims/streaming_models.py` | weight streaming (below) | memory on integrated GPUs |
-| `engine.py` (used by `generate.py` and `app.py`) | per-pipeline model selection, frozen weights, chunked FP32 LayerNorm, `malloc_trim` | memory |
+| `shims/lean_decoder.py`, `patches/cumesh-08` | same decoder and remeshing outputs with lower peaks (below) | `1024` on 6 GB |
+| `engine.py` (used by `generate.py` and `app.py`) | per-pipeline model selection, frozen weights, chunked FP32 LayerNorm, `malloc_trim`, allocator settings | memory |
 
 ### Weight streaming
 
@@ -178,6 +181,74 @@ and without weights ("meta" tensors, zero memory); when the pipeline calls `.to(
 read from the `.safetensors` file straight into GPU memory (≈0.5 s for 2.4 GiB from the page cache) and
 `.cpu()` frees them. Buffers computed at construction stay resident; if a parameter were missing from
 the file, the original loader is used instead.
+
+### 1024 on 6 GB
+
+The earlier claim that `1024` runs on 6 GB was measured on a simple object. The regression suite's ten
+hardest `1024` cases, run on an RTX 3060 12 GB with the PyTorch allocator capped at 5.5 GiB to emulate
+the laptop, showed otherwise at 090985c: five of them (bowl, tubular chair, birdcage, bonsai, glass
+goblet) ran out of memory in the VAE decoders, asking for 0.9–2.5 GiB while 1.1–3.2 GiB was reserved
+but free. Without the cap the largest object (bonsai: 10.8M voxels at the last decoder level, 22M
+faces) peaked at 8.5 GiB in the texture decoder. On the real laptop the driver does not fail: under
+WSL2 and Windows it pages GPU memory to system RAM, and such a run takes many times longer.
+
+What changed (none of it changes what is computed):
+
+- `shims/lean_decoder.py`: the shape and texture decoders free and chunk their temporaries. The
+  ConvNeXt MLP (4× wide) and the output head run in row blocks; SiLU and residuals in place; the
+  upsampling blocks release their input once the skip branch is upsampled and run the 8×-wide conv1
+  once per child slot; the weights of finished levels (streamed) and dead neighbour maps are released;
+  mesh extraction builds neighbour voxels only for the flagged edges; the shape meshes wait in RAM
+  while the texture decoder runs. Bonsai at `1024`: decoder peak **8.47 → 4.60 GiB**, outputs
+  (vertices, faces, voxel attributes) bitwise identical on the RTX 3060 and on the 780M.
+- `patches/cumesh-08`: remeshing builds the dual-contouring neighbour voxels only for the flagged
+  edges, in blocks, and frees its sample points early: bonsai's remesh peak 6.0 → 4.1 GiB, output
+  bitwise identical. The decoder mesh waits in RAM during the export, which makes its own GPU copy.
+- Allocator: on Linux with CUDA, `env.sh` sets `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`
+  (freed memory is not stranded in fixed segments). Where the driver pages to RAM (WSL2, native
+  Windows), `engine.py` caps the PyTorch allocator 1 GiB below the VRAM (`TRELLIS_GPU_RESERVE_GIB`,
+  `-1` disables), so that it returns its cached blocks instead of growing past the VRAM. WSL2 answers
+  a failed growth of an expandable segment with "device not ready" instead of out-of-memory, so the
+  export (which also allocates outside PyTorch: CuMesh, the BVH) switches to plain segments there.
+  Windows has no expandable segments; `env.ps1` sets `garbage_collection_threshold:0.8,max_split_size_mb:256`
+  instead (with the cap, bonsai fails at 5.0 GiB without them and fits with them). ROCm keeps the
+  default allocator: with expandable segments CuMesh's HIP copies fail ("invalid argument").
+
+Results at `1024` (seed 42, defaults: texture 1024, 200k faces), the ten hardest objects of the
+regression suite. "Peak" is the PyTorch allocator peak over generation and export, in GiB.
+
+| Object | RTX 3060 12 GB capped at 5.5 GiB: 090985c → now (peak) | RTX 3060 Laptop 6 GB, WSL2 (peak) | RTX 3060 Laptop 6 GB, Windows (peak) |
+|---|---|---|---|
+| bonsai | out of memory (also uncapped on 12 GB) → 6:43 (4.7) | 11:43 (4.7) | 18:56 (4.8) |
+| bowl | out of memory → 4:08 (3.6) | 6:48 (3.3) | 6:50 (3.3) |
+| birdcage | out of memory → 3:30 (3.5) | 5:31 (3.2) | 5:25 (3.2) |
+| tubular chair | out of memory → 2:42 (3.0) | 4:05 (3.0) | 3:55 (3.0) |
+| glass goblet | out of memory → 3:25 (3.2) | 5:14 (3.2) | 5:10 (3.2) |
+| office chair | 2:35 (3.0) | 3:56 (3.0) | 3:44 (3.0) |
+| laced shoe | 2:03 (2.9) | 3:02 (2.9) | 2:54 (2.9) |
+| tripod stool | 1:57 (2.8) | 2:37 (2.8) | 2:19 (2.8) |
+| brass spectacles | 1:13 (2.7) | 1:34 (2.7) | 1:38 (2.7) |
+| serpent horn | 1:37 (2.8) | 2:07 (2.8) | 2:20 (2.8) |
+
+- Speed is unchanged where the old code fitted: uncapped on the 12 GB card, 090985c → now, bowl 4:00 →
+  4:08, birdcage 3:31 → 3:30, goblet 3:23 → 3:25 (single runs). Uncapped, 090985c reserved up to 9.6
+  GiB for these objects (allocated 3.9–4.9), and bonsai failed on 12 GB asking for 2.5 GiB with 5.9 GiB
+  reserved but free; it now completes uncapped in 6:44.
+- `1024_cascade`, capped at 5.5 GiB: bonsai and bowl ran out of memory (bonsai also uncapped); now 7:02
+  (peak 4.4) and 4:22 (3.3). The cascade's upsampling pass stops once its output coordinates are known
+  (bonsai, decode-only on the 780M: 7.7 → 2.6 GiB, coordinates bitwise identical).
+- On the laptop the old code does not always fail visibly: under WSL2, birdcage with 090985c took 5:37
+  (5:31 now) while reserving 8.7 GiB on the 6 GB card, i.e. paged to RAM without a large slowdown on
+  this object; on complex objects that paging has taken 50+ minutes.
+- The laptop runs are slower than the 12 GB desktop card (power and thermal limits; the README's other
+  laptop times vary by up to 2× for the same reason). Bonsai, by far the largest object (22M faces before
+  remeshing, 39M after), still exceeds the laptop's VRAM during the export, where the BVH and CuMesh
+  allocate outside PyTorch: there the driver pages to RAM (export 166 s instead of 35 s; on Windows the
+  generation of bonsai also slows down, 16 min instead of 9).
+- Radeon 780M: no change in speed (`512` bowl 4:32 → 4:34, `1024` serpent horn 7:33 → 7:36), less shared
+  memory reserved at `1024` (4.6 → 3.1 GiB). Decoding bonsai's `1024` latents alone took 9:03 at 8.5
+  GiB with 090985c (and ran out of 13 GiB of GTT on a second try, with 5.1 GiB reserved but free); now
+  1:02–1:56 at 4.6 GiB.
 
 ### UV unwrapping time
 
@@ -399,6 +470,10 @@ more at `1024_cascade` (about 2% of the export); same GPU memory peak.
 - `shims/nvdiffrast`: coverage and triangle ids identical to a brute-force reference rasterizer.
 - libigl BVH vs cubvh on ~8M real queries (`compare_bvh.py`): distances identical within 6e-8.
 - GPU export vs the previous CPU path on 3 objects (4 cases) × 3 systems: see [Export on the GPU](#export-on-the-gpu).
+- Lean decoders (`shims/lean_decoder.py`): decoder outputs on bonsai's `1024` latents (10.8M voxels:
+  mesh vertices and faces, voxel attributes and coordinates) and the `1024_cascade` upsampled
+  coordinates bitwise identical to the original, on the RTX 3060 (CUDA) and the 780M (ROCm);
+  `patches/cumesh-08`: remeshed vertices and faces bitwise identical on the same mesh.
 - BiRefNet vs RMBG-2.0 on 16 images (`compare_rembg.py`): mean IoU 0.988.
 - GLBs from identical runs differ slightly with the original code too (non-deterministic GPU operations).
 
@@ -433,6 +508,8 @@ own license). This is not legal advice: check for your own use case. Model weigh
 
 - Verified only on a Radeon 780M and an RTX 3060 Laptop GPU (WSL2 and native Windows); other AMD GPUs
   need a different `GPU_ARCH`. AMD on Windows is not supported.
+- On 6 GB, objects as large as the largest one tested (bonsai, 22M faces) still page GPU memory to RAM
+  during the export on WSL2 and Windows (slower, but it completes); larger ones may not fit.
 - `1536_cascade` untested. No preview/video rendering (nvdiffrec not included).
 - `--remesh-project` is verified on three objects at `512` on an RTX 3060 (CUDA) only.
 - The deterministic export is verified with the CUDA build; the ROCm and MSVC builds of `cumesh-07` are

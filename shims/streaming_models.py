@@ -51,6 +51,7 @@ class StreamedModule:
                                   for k, t in list(params.items()) + list(buffers.items()) if k in self.keys)
         self.loaded_on = None
         self._offload()
+        module._streamed_module = self
         self._orig_to = module.to
         module.to = self._to
         module.cuda = lambda device=None: self._to(torch.device("cuda" if device is None else device))
@@ -62,6 +63,17 @@ class StreamedModule:
             cur = (owner._parameters if is_param else owner._buffers)[attr]
             _set(owner, attr, torch.empty(cur.shape, dtype=dtype, device="meta"), is_param)
         self.loaded_on = None
+
+    def release(self, prefix):
+        """Free the streamed weights under `prefix` (e.g. "blocks.0.") while the module is in use, once
+        a forward pass no longer needs them; the next `.to(device)` reads every weight again."""
+        for key, (is_param, dtype) in self.keys.items():
+            if key.startswith(prefix):
+                owner, attr = _owner(self.module, key)
+                cur = (owner._parameters if is_param else owner._buffers)[attr]
+                if not cur.is_meta:
+                    _set(owner, attr, torch.empty(cur.shape, dtype=dtype, device="meta"), is_param)
+                    self.loaded_on = None
 
     def _materialize(self, device):
         t0 = time.perf_counter()

@@ -33,6 +33,12 @@ else
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 export PATH="$CUDA_HOME/bin:$PATH"
 export TRELLIS_SDPA_CHUNK_ELEMS=1099511627776
+# Caching allocator: grow one virtual segment instead of carving fixed blocks, so freed memory is not
+# stranded as reserved-but-free (1-2.7 GiB in the 1024 decoders before the lean decoders, and slower
+# sampling on WSL2 where reserved memory beyond the VRAM is paged to RAM). Allocation only, no change
+# to the math. Under WSL2 engine.py caps the allocator below the VRAM and uses plain segments for the
+# export (see limit_gpu_memory, plain_segments_where_paged).
+export PYTORCH_CUDA_ALLOC_CONF="${PYTORCH_CUDA_ALLOC_CONF:-expandable_segments:True}"
 fi
 
 export HF_HOME="${HF_HOME:-$HOME/.cache/huggingface}"
