@@ -41,6 +41,8 @@ model cards. **This is not legal advice**: it is a list for whoever has to revie
   commercial use, under its own terms (e.g. no reverse engineering). The CUDA toolkit (`nvcc`) is only used
   to build CuMesh, FlexGEMM and o-voxel. triton 3.2 (MIT), sympy 1.13.1 (BSD). No non-commercial NVIDIA
   research code is used on this backend either (no nvdiffrast, no cubvh).
+- **Native Windows** (`setup.ps1`): `triton-windows` 3.2 (MIT, community build of Triton for FlexGEMM's kernels);
+  the CUDA Toolkit and Visual Studio Build Tools are only used to compile the extensions.
 - **Python**: transformers, timm, kornia, kornia_rs, huggingface_hub, hf-xet, safetensors, tokenizers, requests,
   opencv-python-headless, regex, ninja (Apache-2.0); numpy, scipy, sympy, mpmath, networkx, fsspec, idna, Jinja2,
   MarkupSafe, imageio, imageio-ffmpeg, prompt_toolkit, zstandard (BSD); trimesh, einops, PyYAML, setuptools, wheel,

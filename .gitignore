@@ -12,3 +12,4 @@ __pycache__/
 firmware-gc11.0.1/amdgpu/
 # Site-specific overrides sourced by env.sh
 env.local.sh
+env.local.ps1

@@ -193,31 +193,10 @@ index e7ff574..be5d3ec 100644
 +    "libigl>=2.6",
  ]
 diff --git a/setup.py b/setup.py
-index 8849b10..a0c1e32 100644
+index 8849b10..be4b2ee 100644
 --- a/setup.py
 +++ b/setup.py
-@@ -29,17 +29,16 @@ if IS_WINDOWS:
-     # Required for MSVC + nvcc + torch headers
-     cxx_flags += [
-         "/O2",
--        "/std:c++17",
-+        "/std:c++20",
-         "/EHsc", 
-         "/permissive-", 
-         "/Zc:__cplusplus"
-     ]
-     nvcc_flags += [
-         "-O3",
--        "-std=c++17",
-+        "-std=c++20",
-         "--expt-relaxed-constexpr",
--        "--extended-lambda",
--        "-Xcompiler=/std:c++17",
-+        "-Xcompiler=/std:c++20",
-         "-Xcompiler=/EHsc", 
-         "-Xcompiler=/permissive-", 
-         "-Xcompiler=/Zc:__cplusplus"
-@@ -47,11 +46,11 @@ if IS_WINDOWS:
+@@ -47,11 +47,11 @@ if IS_WINDOWS:
  else:
      cxx_flags += [
          "-O3", 
@@ -231,7 +210,7 @@ index 8849b10..a0c1e32 100644
      ]
  
  # -------------------------------------------------
-@@ -99,33 +98,8 @@ ext_modules = [
+@@ -99,33 +99,8 @@ ext_modules = [
          },
      ),
  
@@ -268,23 +247,28 @@ index 8849b10..a0c1e32 100644
      # xatlas (CPU only)
      # ===============================
 diff --git a/src/clean_up.cu b/src/clean_up.cu
-index a72b1d0..b1c07da 100644
+index a72b1d0..10ed510 100644
 --- a/src/clean_up.cu
 +++ b/src/clean_up.cu
-@@ -2,6 +2,12 @@
+@@ -2,6 +2,17 @@
  #include "dtypes.cuh"
  #include "shared.h"
  #include <cub/cub.cuh>
 +#ifdef __HIP_PLATFORM_AMD__
 +#include <rocprim/types/tuple.hpp>
 +#define CUMESH_TUPLE rocprim::tuple
++#elif defined(_MSC_VER)
++// MSVC: PyTorch's global `using namespace at` makes `cuda` ambiguous with c10::cuda;
++// thrust::tuple is an alias of ::cuda::std::tuple (CCCL >= 2.3, CUDA >= 12.4)
++#include <thrust/tuple.h>
++#define CUMESH_TUPLE thrust::tuple
 +#else
 +#define CUMESH_TUPLE ::cuda::std::tuple
 +#endif
  #include <c10/cuda/CUDAStream.h>
  
  
-@@ -239,9 +245,9 @@ static __global__ void select_first_in_each_group_kernel(
+@@ -239,9 +250,9 @@ static __global__ void select_first_in_each_group_kernel(
  
  struct int3_decomposer
  {

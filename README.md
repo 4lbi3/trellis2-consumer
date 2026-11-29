@@ -2,8 +2,9 @@
 
 Patches, shims and scripts to run [TRELLIS.2](https://github.com/microsoft/TRELLIS.2) (image → 3D
 GLB with PBR textures) on AMD GPUs through ROCm installed from pip, with no sudo needed for the
-Python environment, and on NVIDIA GPUs with CUDA. Verified on a **Radeon 780M integrated GPU
-(gfx1103)** with 32 GB of shared RAM and on an **RTX 3060 Laptop GPU with 6 GB of VRAM** (WSL2).
+Python environment, and on NVIDIA GPUs with CUDA, on Linux, WSL2 or native Windows. Verified on a
+**Radeon 780M integrated GPU (gfx1103)** with 32 GB of shared RAM and on an **RTX 3060 Laptop GPU with
+6 GB of VRAM** (WSL2 and native Windows 11).
 
 > Community project, not affiliated with or endorsed by Microsoft or AMD. TRELLIS.2 is a Microsoft
 > project; ROCm and Radeon are trademarks of Advanced Micro Devices, Inc.
@@ -12,16 +13,18 @@ Main result: with weight streaming a full generation uses **~4–5 GiB of proces
 GPU memory), with no loss of quality compared with the original pipeline. All three pipelines,
 including `1024`, run on a 6 GB laptop GPU.
 
-| Pipeline (texture 2048, 500k faces, simple object) | Radeon 780M: time | RTX 3060 Laptop 6 GB: time | Process RAM | GPU peak (allocated) |
-|---|---|---|---|---|
-| `512` | 3:17 | 1:41 | 4.0–4.5 GiB | 2.6 GiB |
-| `1024` (direct, no 512 models) | 10:58 | 4:14 | 5.1–5.4 GiB | 2.9 GiB |
-| `1024_cascade` | 11:10 | 4:49 | 4.6–5.0 GiB | 2.9 GiB |
+| Pipeline (texture 2048, 500k faces, simple object) | Radeon 780M | RTX 3060 Laptop, WSL2 | RTX 3060 Laptop, Windows | Process RAM | GPU peak (allocated) |
+|---|---|---|---|---|---|
+| `512` | 3:17 | 1:36 | 1:56 | 4.0–4.5 GiB | 2.6 GiB |
+| `1024` (direct, no 512 models) | 10:58 | 4:01 | 4:13 | 5.1–5.4 GiB | 2.9 GiB |
+| `1024_cascade` | 11:10 | 4:07 | 4:33 | 4.6–5.0 GiB | 2.9 GiB |
 
 The 780M `1024` times were measured before the UV unwrapping fix (below), which took the `512` run
-from 3:47 to 3:17. Time depends heavily on the object: a complex object took 8:49 at 512 on the 780M. On the laptop the
-sampling time varies by up to 2× between identical runs because of thermal throttling (GPU at
-88–93 °C). Without streaming the same 512 generation used 17.4 GB of RAM and 40 s of loading (now 6 s).
+from 3:47 to 3:17. The WSL2 and Windows runs alternated on the same machine: sampling takes the same time, the export
+(CPU-bound) is 30–50% slower on Windows. Time depends heavily on the object: a complex object took 8:49
+at 512 on the 780M, and a large one (a pair of tall boots) 41 minutes at 1024 with a GPU peak of
+6.7 GiB. On the laptop the sampling time varies by up to 2× between runs because of thermal throttling
+(GPU at 88–93 °C) and other programs using the GPU. Without streaming the same 512 generation used 17.4 GB of RAM and 40 s of loading (now 6 s).
 
 ## Requirements
 
@@ -35,11 +38,19 @@ AMD (`BACKEND=rocm`):
   upstream GC 11.0.1 firmware + kernel parameter `amdgpu.cwsr_enable=0` (needs sudo and a reboot;
   rollback included).
 
-NVIDIA (`BACKEND=cuda`):
+NVIDIA on Linux or WSL2 (`setup.sh`, `BACKEND=cuda`):
 
-- Linux or WSL2 with the NVIDIA driver, a CUDA 12.x toolkit with `nvcc` (12.4 matches the pinned
-  PyTorch 2.6.0+cu124; set `CUDA_HOME` if it is not `/usr/local/cuda`), `git`, `gcc`/`g++`, `uv`.
+- NVIDIA driver, a CUDA 12.x toolkit with `nvcc` (12.4 matches the pinned PyTorch 2.6.0+cu124; set
+  `CUDA_HOME` if it is not `/usr/local/cuda`), `git`, `gcc`/`g++`, `uv`.
 - Verified: RTX 3060 Laptop GPU (6 GB, sm_86) under WSL2 with Ubuntu 24.04 and CUDA 12.4.
+
+NVIDIA on native Windows (`setup.ps1`):
+
+- NVIDIA driver; CUDA Toolkit 12.4 (the components `nvcc`, `cudart`, `thrust` and the
+  cuBLAS/cuSPARSE/cuSOLVER/cuRAND/cuFFT development headers are enough, ~1 GB); Visual Studio Build
+  Tools **2019 or 2022** with "Desktop development with C++" (CUDA 12.4 rejects newer MSVC versions);
+  `git`; `uv`.
+- Verified: the same RTX 3060 Laptop GPU on Windows 11 with Build Tools 2019 (MSVC 14.29).
 
 Both:
 
@@ -59,6 +70,18 @@ The backend is detected (NVIDIA if `nvidia-smi` works, otherwise ROCm) or forced
 `BACKEND=rocm|cuda`; it is recorded in the venv and `env.sh` picks it up. `setup.sh` is idempotent
 (~4 minutes on the 780M, ~10–20 minutes on a 4-core laptop; use `MAX_JOBS=4` with little RAM) and
 ends with a check: extensions import, `cubvh` is absent, no copyleft module is loaded.
+
+On native Windows, from PowerShell in a short path (for example `C:\trellis2`; the builds create long
+file names):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File setup.ps1     # venv, CUDA PyTorch, triton-windows, MSVC builds (~10 min)
+. .\env.ps1
+python download_models.py --pipelines 512
+python generate.py IMAGE.png OUT.glb
+```
+
+`env.local.ps1` plays the role of `env.local.sh`.
 
 **WSL2**: keep the repository and the models inside the Linux filesystem (e.g. `~/trellis2-rocm`), not
 under `/mnt/c`: weight streaming reads the checkpoints at every generation, and Windows drives are
@@ -118,8 +141,8 @@ Without `--auth`, anyone who can reach the port can generate: bind to `0.0.0.0` 
 | `patches/trellis2-02` | free decoder and export intermediates | memory peaks |
 | `patches/trellis2-03` | BiRefNet in fp16 | 4× faster, half the memory, equivalent masks |
 | `patches/trellis2-04` | no `easydict` (LGPL) and `plyfile` (GPL) at runtime | licensing |
-| `patches/trellis2-05`, `flexgemm-01` | ROCm build, C++20 (required by PyTorch 2.15) | build |
-| `patches/cumesh-01` | HIP build; **cubvh removed**, `cuBVH` on libigl (MPL-2.0) | cubvh derives from instant-ngp (NVIDIA research-only license) |
+| `patches/trellis2-05`, `flexgemm-01` | C++20 on Linux (required by PyTorch 2.15), C++17 on Windows; MSVC fixes (`.template` in a generic lambda, no GCC-only `1e-6d` literals, explicit `int64_t` tensor sizes) | build |
+| `patches/cumesh-01` | HIP build; MSVC build (`thrust::tuple`); **cubvh removed**, `cuBVH` on libigl (MPL-2.0) | cubvh derives from instant-ngp (NVIDIA research-only license) |
 | `patches/cumesh-02` | free remeshing intermediates | memory peaks |
 | `patches/cumesh-03`, `trellis2-06` | split oversized UV clusters before xatlas (`max_chart_faces`) | export time (below) |
 | `shims/nvdiffrast` | `rasterize`/`interpolate` in pure PyTorch | no HIP port of nvdiffrast's rasterizer, its GL backend needs EGL; non-commercial license |
@@ -168,6 +191,16 @@ the original behavior.
 - Sampling is compute-bound: the 780M runs at ~2.4–2.5 GHz of 2.6 max, ~47 W, up to 90 °C. The RTX
   3060 Laptop draws 52–76 W and throttles at 88–93 °C (mean SM clock 0.7–1.5 GHz): cooling matters.
 - On NVIDIA, SDPA uses PyTorch's own flash/memory-efficient kernels; no flash-attn build is needed.
+  PyTorch's Windows wheels have no FlashAttention kernel: SDPA uses the memory-efficient or cuDNN
+  kernels instead, at the same overall speed here.
+- Native Windows build notes (handled by `setup.ps1`): nvcc 12.4's `cudafe++` crashes on these sources
+  with C++20, so Windows builds use C++17; CUB is pre-included (`NVCC_APPEND_FLAGS=--pre-include
+  cub/cub.cuh`) because after PyTorch's headers (global `using namespace at`) MSVC finds `cuda::`
+  ambiguous with `c10::cuda`; the venv is created from the real interpreter directory because uv's
+  junctions are refused by elevated shells (os error 448). FlexGEMM's Triton kernels use
+  `triton-windows` (MIT) and are compiled on first use, so the very first generation is slower.
+- On Windows the reported "process RAM" is the working set, which also counts the memory-mapped
+  checkpoint pages (~6 GiB peak at load instead of ~3 GiB on Linux); it is not extra allocated memory.
 - PyTorch TunableOp: ~10% on the sparse-structure stage (fixed shapes), no net gain on the sparse
   stages of new objects; off by default.
 - hipBLAS is preferred over hipBLASLt (`TORCH_BLAS_PREFER_HIPBLASLT=0`).
@@ -182,8 +215,8 @@ own license). This is not legal advice: check for your own use case. Model weigh
 
 ## Limitations
 
-- Verified only on a Radeon 780M and an RTX 3060 Laptop GPU (WSL2); other AMD GPUs need a different
-  `GPU_ARCH`. Native Windows is not supported by `setup.sh` (use WSL2).
+- Verified only on a Radeon 780M and an RTX 3060 Laptop GPU (WSL2 and native Windows); other AMD GPUs
+  need a different `GPU_ARCH`. AMD on Windows is not supported.
 - `1536_cascade` untested. No preview/video rendering (nvdiffrec not included).
 
 ## Acknowledgments

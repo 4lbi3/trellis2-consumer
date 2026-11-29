@@ -1,4 +1,5 @@
-"""Reusable TRELLIS.2 generation engine for AMD GPUs (ROCm), shared by generate.py and app.py.
+"""Reusable TRELLIS.2 generation engine (AMD/ROCm and NVIDIA/CUDA; Linux, WSL2 and Windows), shared by
+generate.py and app.py.
 
 The engine loads the pipeline once and can then run any of the pipeline types it was built for.
 With weight streaming (default) idle models take no RAM, so one engine can serve 512, 1024 and
@@ -19,7 +20,7 @@ import gc
 import inspect
 import json
 import os
-import resource
+import sys
 import time
 from pathlib import Path
 
@@ -42,14 +43,24 @@ MAIN_REPO = "microsoft/TRELLIS.2-4B"
 MAX_CHART_FACES = int(os.environ.get("TRELLIS_MAX_CHART_FACES", "10000"))
 
 
+def _malloc_trim():
+    if sys.platform != "linux":
+        return None
+    trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
+    if trim is not None:
+        trim.argtypes = [ctypes.c_size_t]
+    return trim
+
+
+_MALLOC_TRIM = _malloc_trim()
+
+
 def release_memory():
     gc.collect()
     if torch.cuda.is_initialized():
         torch.cuda.empty_cache()
-    trim = getattr(ctypes.CDLL(None), "malloc_trim", None)
-    if trim is not None:
-        trim.argtypes = [ctypes.c_size_t]
-        trim(0)
+    if _MALLOC_TRIM is not None:
+        _MALLOC_TRIM(0)
 
 
 def chunked_layer_norm(module, x, original, max_elements=8 * 1024 * 1024):
@@ -67,16 +78,45 @@ def chunked_layer_norm(module, x, original, max_elements=8 * 1024 * 1024):
     return out
 
 
-def rss_now_gib():
-    with open("/proc/self/status") as f:
-        for line in f:
-            if line.startswith("VmRSS:"):
-                return int(line.split()[1]) / 2**20
-    return 0.0
+if sys.platform == "win32":
+    from ctypes import wintypes
 
+    class _ProcessMemoryCounters(ctypes.Structure):
+        _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t)]
 
-def rss_peak_gib():
-    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
+    _kernel32 = ctypes.WinDLL("kernel32")
+    _kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    _kernel32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessMemoryCounters),
+                                                  wintypes.DWORD]
+    _kernel32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
+
+    def _working_set():
+        counters = _ProcessMemoryCounters()
+        counters.cb = ctypes.sizeof(counters)
+        _kernel32.K32GetProcessMemoryInfo(_kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb)
+        return counters
+
+    def rss_now_gib():
+        return _working_set().WorkingSetSize / 2**30
+
+    def rss_peak_gib():
+        return _working_set().PeakWorkingSetSize / 2**30
+else:
+    import resource
+
+    def rss_now_gib():
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 2**20
+        return 0.0
+
+    def rss_peak_gib():
+        return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
 
 
 class Timer:
