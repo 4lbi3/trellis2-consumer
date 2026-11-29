@@ -1,0 +1,78 @@
+diff --git a/o-voxel/o_voxel/postprocess.py b/o-voxel/o_voxel/postprocess.py
+index 625a470..872dace 100644
+--- a/o-voxel/o_voxel/postprocess.py
++++ b/o-voxel/o_voxel/postprocess.py
+@@ -1,4 +1,5 @@
+ from typing import *
++import math
+ from tqdm import tqdm
+ import numpy as np
+ import torch
+@@ -12,13 +13,51 @@ import cumesh
+ import scipy.ndimage
+ 
+ 
++def _sum_at(n, indices, values):
++    """out[i] = sum of values[j] over every index tensor `idx` in `indices` with idx[j] == i.
++
++    Accumulated in 64-bit fixed point: integer additions give the same result in any order, while
++    index_add_ on the GPU adds floats with atomics, in an order (and so with a rounding) that changes from
++    run to run. The scale is a power of two chosen so that no sum can overflow; the precision is better
++    than float32's.
++    """
++    out = torch.zeros((n,) + values.shape[1:], dtype=torch.int64, device=values.device)
++    if values.numel() == 0:
++        return out.to(values.dtype)
++    count = torch.zeros(n, dtype=torch.int64, device=values.device)
++    for idx in indices:
++        count += torch.bincount(idx, minlength=n)
++    bound = float(values.abs().max()) * float(count.max())
++    if bound == 0:
++        return out.to(values.dtype)
++    scale = 2.0 ** (61 - math.ceil(math.log2(bound)))
++    q = torch.round(values.double() * scale).long()
++    for idx in indices:
++        out.index_add_(0, idx, q)
++    return (out.double() / scale).to(values.dtype)
++
++
++def _sum_at_ordered(n, indices, values):
++    """Like _sum_at, in float: the values of each output row are added one after the other in the order of
++    `indices` (then of the rows), one rank at a time, so the order and the rounding never change. For
++    inputs with a large dynamic range (tangents of degenerate UV triangles) and moderate size."""
++    idx = torch.cat(indices)
++    val = torch.cat([values] * len(indices))
++    order = torch.argsort(idx, stable=True)
++    sorted_idx = idx[order]
++    rank = torch.arange(idx.numel(), device=idx.device) - torch.searchsorted(sorted_idx, sorted_idx)
++    out = torch.zeros((n,) + values.shape[1:], dtype=values.dtype, device=values.device)
++    for r in range(int(rank.max()) + 1 if rank.numel() else 0):
++        sel = order[rank == r]  # at most one value per output row
++        out[idx[sel]] += val[sel]
++    return out
++
++
+ def _vertex_normals(vertices, faces):
+     """Area-weighted vertex normals."""
+     f = faces.long()
+     fn = torch.linalg.cross(vertices[f[:, 1]] - vertices[f[:, 0]], vertices[f[:, 2]] - vertices[f[:, 0]], dim=-1)
+-    vn = torch.zeros_like(vertices)
+-    for k in range(3):
+-        vn.index_add_(0, f[:, k], fn)
++    vn = _sum_at(vertices.shape[0], [f[:, 0], f[:, 1], f[:, 2]], fn)
+     return torch.nn.functional.normalize(vn, dim=-1)
+ 
+ 
+@@ -157,10 +196,8 @@ def _vertex_tangents(vertices, faces, uvs, normals):
+     r = torch.where(det.abs() > 1e-20, 1 / det.where(det != 0, torch.ones_like(det)), torch.zeros_like(det))[:, None]
+     t = (e1 * d2[:, 1:2] - e2 * d1[:, 1:2]) * r
+     b = (e2 * d1[:, 0:1] - e1 * d2[:, 0:1]) * r
+-    vt, vb = torch.zeros_like(vertices), torch.zeros_like(vertices)
+-    for k in range(3):
+-        vt.index_add_(0, f[:, k], t)
+-        vb.index_add_(0, f[:, k], b)
++    vtb = _sum_at_ordered(vertices.shape[0], [f[:, 0], f[:, 1], f[:, 2]], torch.cat([t, b], dim=-1))
++    vt, vb = vtb[:, :3], vtb[:, 3:]
+     vt = vt - normals * (vt * normals).sum(-1, keepdim=True)
+     # degenerate UVs: any direction perpendicular to the normal
+     fallback = torch.linalg.cross(normals, torch.where(normals[:, :1].abs() < 0.9,
