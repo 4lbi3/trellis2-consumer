@@ -164,7 +164,7 @@ Without `--auth`, anyone who can reach the port can generate: bind to `0.0.0.0` 
 | `patches/trellis2-09` | texels outside the UV charts filled on the GPU instead of OpenCV's Telea inpainting | export time (below) |
 | `shims/nvdiffrast` | `rasterize`/`interpolate` in pure PyTorch | no HIP port of nvdiffrast's rasterizer, its GL backend needs EGL; non-commercial license |
 | `shims/streaming_models.py` | weight streaming (below) | memory on integrated GPUs |
-| `shims/lean_decoder.py`, `patches/cumesh-06` | same decoder and remeshing outputs with lower peaks (below) | `1024` on 6 GB |
+| `shims/lean_decoder.py`, `patches/cumesh-08` | same decoder and remeshing outputs with lower peaks (below) | `1024` on 6 GB |
 | `engine.py` (used by `generate.py` and `app.py`) | per-pipeline model selection, frozen weights, chunked FP32 LayerNorm, `malloc_trim`, allocator settings | memory |
 
 ### Weight streaming
@@ -195,7 +195,7 @@ What changed (none of it changes what is computed):
   mesh extraction builds neighbour voxels only for the flagged edges; the shape meshes wait in RAM
   while the texture decoder runs. Bonsai at `1024`: decoder peak **8.47 → 4.60 GiB**, outputs
   (vertices, faces, voxel attributes) bitwise identical on the RTX 3060 and on the 780M.
-- `patches/cumesh-06`: remeshing builds the dual-contouring neighbour voxels only for the flagged
+- `patches/cumesh-08`: remeshing builds the dual-contouring neighbour voxels only for the flagged
   edges, in blocks, and frees its sample points early: bonsai's remesh peak 6.0 → 4.1 GiB, output
   bitwise identical. The decoder mesh waits in RAM during the export, which makes its own GPU copy.
 - Allocator: on Linux with CUDA, `env.sh` sets `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`
@@ -366,7 +366,7 @@ the same `cuda::` ambiguity as in CuMesh).
 - Lean decoders (`shims/lean_decoder.py`): decoder outputs on bonsai's `1024` latents (10.8M voxels:
   mesh vertices and faces, voxel attributes and coordinates) and the `1024_cascade` upsampled
   coordinates bitwise identical to the original, on the RTX 3060 (CUDA) and the 780M (ROCm);
-  `patches/cumesh-06`: remeshed vertices and faces bitwise identical on the same mesh.
+  `patches/cumesh-08`: remeshed vertices and faces bitwise identical on the same mesh.
 - BiRefNet vs RMBG-2.0 on 16 images (`compare_rembg.py`): mean IoU 0.988.
 - GLBs from identical runs differ slightly with the original code too (non-deterministic GPU operations).
 
