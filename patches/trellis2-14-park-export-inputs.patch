@@ -1,0 +1,88 @@
+diff --git a/o-voxel/o_voxel/postprocess.py b/o-voxel/o_voxel/postprocess.py
+index 16c2f90..dca4e43 100644
+--- a/o-voxel/o_voxel/postprocess.py
++++ b/o-voxel/o_voxel/postprocess.py
+@@ -234,6 +234,7 @@ def to_glb(
+     remove_hidden: bool = False,
+     texture_fill: str = "gpu",
+     remesh_one_sided: bool = False,
++    park_inputs: bool = False,
+ ):
+     """
+     Convert an extracted mesh to a GLB file.
+@@ -266,6 +267,9 @@ def to_glb(
+         normal_map: also bake a tangent-space normal map of the original (full-resolution) surface and
+             export vertex tangents, so a strongly decimated mesh keeps the fine geometric detail
+         use_tqdm: whether to use tqdm to display progress bar
++        park_inputs: attr_volume and coords may be passed in RAM (moved to the GPU for the bake), and, with
++            remesh, the GPU copies of the original mesh and of its BVH are released while the remeshed
++            mesh is simplified (exact copies, back on the GPU when needed): a lower GPU peak, same output
+         remesh_one_sided: with remesh, extract only the outer side of the remeshing band
+             (cumesh.remeshing.remesh_narrow_band_dc one_sided): no inner offset surface inside thick parts
+             and closed cavities, so the face budget goes to the visible surface; remove_hidden then only
+@@ -277,7 +281,7 @@ def to_glb(
+     if isinstance(aabb, (list, tuple)):
+         aabb = np.array(aabb)
+     if isinstance(aabb, np.ndarray):
+-        aabb = torch.tensor(aabb, dtype=torch.float32, device=coords.device)
++        aabb = torch.tensor(aabb, dtype=torch.float32, device='cuda')
+     assert isinstance(aabb, torch.Tensor), f"aabb must be a list, tuple, np.ndarray, or torch.Tensor, but got {type(aabb)}"
+     assert aabb.dim() == 2, f"aabb must be a 2D tensor, but got {aabb.shape}"
+     assert aabb.size(0) == 2, f"aabb must have 2 rows, but got {aabb.size(0)}"
+@@ -290,7 +294,7 @@ def to_glb(
+         if isinstance(voxel_size, (list, tuple)):
+             voxel_size = np.array(voxel_size)
+         if isinstance(voxel_size, np.ndarray):
+-            voxel_size = torch.tensor(voxel_size, dtype=torch.float32, device=coords.device)
++            voxel_size = torch.tensor(voxel_size, dtype=torch.float32, device='cuda')
+         grid_size = ((aabb[1] - aabb[0]) / voxel_size).round().int()
+     else:
+         assert grid_size is not None, "Either voxel_size or grid_size must be provided"
+@@ -299,7 +303,7 @@ def to_glb(
+         if isinstance(grid_size, (list, tuple)):
+             grid_size = np.array(grid_size)
+         if isinstance(grid_size, np.ndarray):
+-            grid_size = torch.tensor(grid_size, dtype=torch.int32, device=coords.device)
++            grid_size = torch.tensor(grid_size, dtype=torch.int32, device='cuda')
+         voxel_size = (aabb[1] - aabb[0]) / grid_size
+     
+     # Assertions for dimensions
+@@ -399,6 +403,13 @@ def to_glb(
+             bvh = bvh,
+             **({"one_sided": True} if remesh_one_sided else {}),
+         )
++        # park_inputs: until the texture bake the BVH of the original mesh is not queried, and the original
++        # mesh is only needed by the visibility test, so their GPU copies make way for the remeshed mesh's
++        # topology (exact copies; the BVH uploads itself again on its next query; needs patches/cubvh-02)
++        if park_inputs:
++            if hasattr(bvh, "release_gpu"):
++                bvh.release_gpu()
++            vertices, faces = vertices.cpu(), faces.cpu()
+         mesh = cumesh.CuMesh()
+         mesh.init(remeshed_vertices, remeshed_faces)
+         del remeshed_vertices, remeshed_faces
+@@ -413,6 +424,7 @@ def to_glb(
+         if remove_hidden:
+             # simplify first (faces large enough for the visibility test), drop hidden faces, simplify again
+             mesh.simplify(decimation_target * 3, verbose=verbose)
++            vertices, faces = vertices.cuda(), faces.cuda()
+             hidden = _hidden_faces(*mesh.read(), vertices, faces, grid=min(resolution, 512))
+             if verbose:
+                 print(f"Removing {int(hidden.sum())} hidden faces of {mesh.num_faces}")
+@@ -423,6 +435,7 @@ def to_glb(
+         mesh.simplify(decimation_target, verbose=verbose)
+         if verbose:
+             print(f"After simplifying: {mesh.num_vertices} vertices, {mesh.num_faces} faces")
++        vertices, faces = vertices.cuda(), faces.cuda()
+     
+     if use_tqdm:
+         pbar.update(1)
+@@ -495,6 +508,8 @@ def to_glb(
+     valid_pos = (orig_tri_verts * uvw.unsqueeze(-1)).sum(dim=1)
+     
+     # Trilinear sampling from the attribute volume (Color, Material props)
++    # park_inputs: the caller may keep the attribute volume in RAM until here
++    attr_volume, coords = attr_volume.cuda(), coords.cuda()
+     attrs = torch.zeros(texture_size, texture_size, attr_volume.shape[1], device='cuda')
+     attrs[mask] = grid_sample_3d(
+         attr_volume,

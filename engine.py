@@ -511,6 +511,11 @@ class Engine:
         one_sided = one_sided and "remesh_one_sided" in glb_params
         if one_sided:
             chart_kwargs["remesh_one_sided"] = True
+        # needs patches/trellis2-14: the attribute volume waits in RAM until the bake, and the original
+        # mesh and its BVH leave the GPU while the remeshed mesh is simplified (same output)
+        park = "park_inputs" in glb_params
+        if park:
+            chart_kwargs["park_inputs"] = True
         # needs patches/trellis2-09; without it the original cv2.inpaint (Telea) is used
         texture_fill = texture_fill if "texture_fill" in glb_params else "telea"
         if "texture_fill" in glb_params:
@@ -526,8 +531,11 @@ class Engine:
             # there on: the decoder output can wait in RAM (an exact copy; 0.4 GiB at 22M faces)
             vertices, faces = mesh.vertices.cpu(), mesh.faces.cpu()
             mesh.vertices = mesh.faces = None
+            attrs, coords = (mesh.attrs.cpu(), mesh.coords.cpu()) if park else (mesh.attrs, mesh.coords)
+            if park:
+                mesh.attrs = mesh.coords = None
             glb = o_voxel.postprocess.to_glb(
-                vertices=vertices, faces=faces, attr_volume=mesh.attrs, coords=mesh.coords,
+                vertices=vertices, faces=faces, attr_volume=attrs, coords=coords,
                 attr_layout=self.pipe.pbr_attr_layout, grid_size=round(1 / mesh.voxel_size),
                 aabb=[[-0.5] * 3, [0.5] * 3], decimation_target=decimation,
                 texture_size=texture_size, remesh=True, remesh_band=1, remesh_project=remesh_project,

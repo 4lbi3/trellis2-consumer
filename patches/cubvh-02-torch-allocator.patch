@@ -1,3 +1,45 @@
+diff --git a/cubvh/api.py b/cubvh/api.py
+index fec1e35..f15b123 100644
+--- a/cubvh/api.py
++++ b/cubvh/api.py
+@@ -26,6 +26,10 @@ class cuBVH():
+     def state_dict(self):
+         # return: dict of str -> torch.Tensor
+         return self.impl.state_dict()
++
++    def release_gpu(self):
++        # free the GPU copies of the triangles and nodes until the next query (which uploads them again)
++        self.impl.release_gpu()
+     
+     @staticmethod
+     def from_state_dict(state_dict):
+diff --git a/include/gpu/api_gpu.h b/include/gpu/api_gpu.h
+index 7dee8a2..0f13360 100644
+--- a/include/gpu/api_gpu.h
++++ b/include/gpu/api_gpu.h
+@@ -25,6 +25,8 @@ public:
+     virtual void unsigned_distance(at::Tensor positions, at::Tensor distances, at::Tensor face_id, at::optional<at::Tensor> uvw) = 0;
+     virtual void signed_distance(at::Tensor positions, at::Tensor distances, at::Tensor face_id, at::optional<at::Tensor> uvw, uint32_t mode) = 0;
+     virtual std::unordered_map<std::string, at::Tensor> state_dict() const = 0;
++    // free the GPU copies of the triangles and nodes; the next query uploads them again (cubvh-02)
++    virtual void release_gpu() = 0;
+ };
+ 
+ // function to create an implementation of cuBVH
+diff --git a/include/gpu/bvh.cuh b/include/gpu/bvh.cuh
+index bafa5b1..331a3a9 100644
+--- a/include/gpu/bvh.cuh
++++ b/include/gpu/bvh.cuh
+@@ -107,6 +107,9 @@ public:
+         // m_nodes_gpu.resize_and_copy_from_host(m_nodes);
+     }
+ 
++    // Free the GPU copy of the nodes; the next query uploads it again from m_nodes (cubvh-02)
++    void release_gpu() { m_nodes_gpu.resize(0); }
++
+ protected:
+     TriangleBvh() {}
+ 
 diff --git a/include/gpu/gpu_memory.h b/include/gpu/gpu_memory.h
 index 8510da5..dd84555 100644
 --- a/include/gpu/gpu_memory.h
@@ -31,3 +73,34 @@ index 8510da5..dd84555 100644
  
          total_n_bytes_allocated() -= get_bytes();
  
+diff --git a/src/api_gpu.cu b/src/api_gpu.cu
+index 82f8fc8..13f3b00 100644
+--- a/src/api_gpu.cu
++++ b/src/api_gpu.cu
+@@ -118,6 +118,12 @@ public:
+         triangle_bvh->signed_distance_gpu(n_elements, mode, positions.data_ptr<float>(), distances.data_ptr<float>(), face_id.data_ptr<int64_t>(), uvw.has_value() ? uvw.value().data_ptr<float>() : nullptr, triangles_gpu.data(), stream);
+     }
+ 
++    void release_gpu() override {
++        CUDA_CHECK_THROW(cudaStreamSynchronize(at::cuda::getCurrentCUDAStream()));
++        triangles_gpu.resize(0);
++        triangle_bvh->release_gpu();
++    }
++
+     std::unordered_map<std::string, at::Tensor> state_dict() const {
+         // get state_dict from triangle_bvh
+         auto state_dict = triangle_bvh->state_dict();
+diff --git a/src/bindings.cpp b/src/bindings.cpp
+index fb82446..a55686b 100644
+--- a/src/bindings.cpp
++++ b/src/bindings.cpp
+@@ -18,7 +18,8 @@ py::class_<cuBVH>(m, "cuBVH")
+     .def("ray_trace", &cuBVH::ray_trace)
+     .def("unsigned_distance", &cuBVH::unsigned_distance)
+     .def("signed_distance", &cuBVH::signed_distance)
+-    .def("state_dict", &cuBVH::state_dict);
++    .def("state_dict", &cuBVH::state_dict)
++    .def("release_gpu", &cuBVH::release_gpu);
+ 
+ m.def("create_cuBVH", &create_cuBVH);
+ m.def("from_state_dict", &from_state_dict);

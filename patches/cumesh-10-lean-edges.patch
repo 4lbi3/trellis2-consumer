@@ -1,0 +1,98 @@
+diff --git a/src/connectivity.cu b/src/connectivity.cu
+index 0c9c9b6..fe5452c 100644
+--- a/src/connectivity.cu
++++ b/src/connectivity.cu
+@@ -122,49 +122,78 @@ static __global__ void expand_edges_kernel(
+ }
+ 
+ 
++/**
++ * Number of distinct values in a sorted array (one atomicAdd per block).
++ */
++static __global__ void count_unique_sorted_kernel(
++    const uint64_t* sorted,
++    const size_t N,
++    int* count
++) {
++    const size_t tid = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
++    const int flag = tid < N && (tid == 0 || sorted[tid] != sorted[tid - 1]);
++    const int c = __syncthreads_count(flag);
++    if (threadIdx.x == 0 && c > 0) atomicAdd(count, c);
++}
++
++
+ void CuMesh::get_edges() {
+     cudaStream_t stream = current_stream();
+     size_t F = this->faces.size;
+-    this->edges.resize(F * 3);
++    size_t N = F * 3;
++    this->edges.resize(N);
+     expand_edges_kernel<<<(F+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(this->faces.ptr, F, this->edges.ptr);
+     CUDA_CHECK(cudaGetLastError());
+ 
+-    // sort edges
+-    this->temp_storage.resize(F * 3 * sizeof(uint64_t));
++    // sort edges. Same keys and order as before (cumesh-09): the double-buffer sort needs no extra copy of
++    // the keys in cub's temporary storage, and the buffer that does not hold the result is freed
++    this->temp_storage.resize(N * sizeof(uint64_t));
++    cub::DoubleBuffer<uint64_t> keys(this->edges.ptr, reinterpret_cast<uint64_t*>(this->temp_storage.ptr));
+     size_t temp_storage_bytes = 0;
+     CUDA_CHECK(cub::DeviceRadixSort::SortKeys(
+         nullptr, temp_storage_bytes,
+-        this->edges.ptr,
+-        reinterpret_cast<uint64_t*>(this->temp_storage.ptr),
+-        F * 3, 0, sizeof(uint64_t) * 8, stream
++        keys, N, 0, sizeof(uint64_t) * 8, stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+     CUDA_CHECK(cub::DeviceRadixSort::SortKeys(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+-        this->edges.ptr,
+-        reinterpret_cast<uint64_t*>(this->temp_storage.ptr),
+-        F * 3, 0, sizeof(uint64_t) * 8, stream
++        keys, N, 0, sizeof(uint64_t) * 8, stream
+     ));
++    if (keys.Current() == this->edges.ptr) {
++        swap_buffers(this->edges, this->temp_storage);   // sorted keys in temp_storage
++    }
++    this->edges.free();
++    const uint64_t* sorted = reinterpret_cast<const uint64_t*>(this->temp_storage.ptr);
+ 
+-    // unique edges
++    // unique edges, into buffers of the exact size
+     int* num_edges;
+     CUDA_CHECK(cudaMalloc(&num_edges, sizeof(int)));
+-    this->edge2face_cnt.resize(F * 3);
++    CUDA_CHECK(cudaMemsetAsync(num_edges, 0, sizeof(int), stream));
++    if (N > 0) {
++        count_unique_sorted_kernel<<<(N+BLOCK_SIZE-1)/BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(sorted, N, num_edges);
++        CUDA_CHECK(cudaGetLastError());
++    }
++    int E = 0;
++    CUDA_CHECK(cudaMemcpyAsync(&E, num_edges, sizeof(int), cudaMemcpyDeviceToHost, stream));
++    CUDA_CHECK(cudaStreamSynchronize(stream));
++    this->edges.resize(E);
++    this->edge2face_cnt.resize(E);
+     CUDA_CHECK(cub::DeviceRunLengthEncode::Encode(
+         nullptr, temp_storage_bytes,
+-        reinterpret_cast<uint64_t*>(this->temp_storage.ptr), this->edges.ptr, this->edge2face_cnt.ptr, num_edges,
+-        F * 3, stream
++        sorted, this->edges.ptr, this->edge2face_cnt.ptr, num_edges,
++        N, stream
+     ));
+     this->cub_temp_storage.resize(temp_storage_bytes);
+     CUDA_CHECK(cub::DeviceRunLengthEncode::Encode(
+         this->cub_temp_storage.ptr, temp_storage_bytes,
+-        reinterpret_cast<uint64_t*>(this->temp_storage.ptr), this->edges.ptr, this->edge2face_cnt.ptr, num_edges,
+-        F * 3, stream
++        sorted, this->edges.ptr, this->edge2face_cnt.ptr, num_edges,
++        N, stream
+     ));
+     CUDA_CHECK(cudaMemcpyAsync(&this->edges.size, num_edges, sizeof(int), cudaMemcpyDeviceToHost, stream));
+     CUDA_CHECK(cudaStreamSynchronize(stream));
+     this->edge2face_cnt.size = this->edges.size;
+     CUDA_CHECK(cudaFree(num_edges));
++    this->temp_storage.free();
+ }
+ 
+ 

@@ -42,6 +42,44 @@ def decoded_mesh(eng, lat_path):
     return mesh
 
 
+def _site(frames, cpp=False):
+    """First frame of the export code (o_voxel, cumesh, engine) that led to an allocation; with cpp,
+    the innermost CuMesh C++ function."""
+    if cpp:
+        for f in frames:
+            if "cumesh::" in f.get("name", ""):
+                return f.get("name", "")[:120]
+    for f in frames:
+        fn = f.get("filename", "")
+        if any(k in fn for k in ("o_voxel", "cumesh", "engine.py", "nvdiffrast")):
+            return f"{fn.split('/')[-1]}:{f.get('line')} {f.get('name')}"
+    return "other"
+
+
+def peak_report(snap, top=25, cpp=False):
+    """Replay the allocator trace, find the moment of the largest allocated total and print the live
+    allocations at that moment grouped by call site."""
+    live, total, peak, peak_live = {}, 0, 0, None
+    for ev in snap["device_traces"][0]:
+        a = ev["action"]
+        if a == "alloc":
+            live[ev["addr"]] = ev
+            total += ev["size"]
+            if total > peak:
+                peak, peak_live = total, dict(live)
+        elif a in ("free_completed",):
+            e = live.pop(ev["addr"], None)
+            if e is not None:
+                total -= e["size"]
+    groups = {}
+    for e in (peak_live or {}).values():
+        k = _site(e.get("frames", []), cpp)
+        groups[k] = groups.get(k, 0) + e["size"]
+    print(f"peak allocated {peak / 2**30:.2f} GiB; live at the peak by call site:")
+    for k, v in sorted(groups.items(), key=lambda kv: -kv[1])[:top]:
+        print(f"  {v / 2**30:6.2f} GiB  {k}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("latents")
@@ -50,6 +88,9 @@ def main():
     ap.add_argument("--label", default="export")
     ap.add_argument("--texture-size", type=int, default=1024)
     ap.add_argument("--decimation", type=int, default=200000)
+    ap.add_argument("--snapshot", action="store_true", help="record allocations; print what is live at the peak")
+    ap.add_argument("--snapshot-simplify", action="store_true",
+                    help="record only the first CuMesh.simplify call, with C++ frames (slow to symbolize)")
     a = ap.parse_args()
     import torch
     if a.cap:
@@ -63,8 +104,27 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     glb = out / f"{a.label}.glb"
     timer = Timer()
+    if a.snapshot:
+        torch.cuda.memory._record_memory_history(max_entries=2_000_000, stacks="python")
     saved = cumesh.remeshing.remesh_narrow_band_dc
     cumesh.remeshing.remesh_narrow_band_dc = timer.phase("remesh", saved)
+    if a.snapshot_simplify:
+        import cumesh as cm
+        orig_simplify, done = cm.CuMesh.simplify, []
+
+        def simplify(self, *args, **kwargs):
+            if done:
+                return orig_simplify(self, *args, **kwargs)
+            done.append(1)
+            torch.cuda.memory._record_memory_history(max_entries=500_000, stacks="all")
+            base = torch.cuda.memory_allocated()
+            try:
+                return orig_simplify(self, *args, **kwargs)
+            finally:
+                print(f"first simplify: {self.num_faces} faces after; allocated before {base / 2**30:.2f} GiB")
+                peak_report(torch.cuda.memory._snapshot(), cpp=True)
+                torch.cuda.memory._record_memory_history(enabled=None)
+        cm.CuMesh.simplify = simplify
     t = time.time()
     try:
         with torch.no_grad(), timer("export_glb"), plain_segments_where_paged():
@@ -77,6 +137,9 @@ def main():
         print(f"OUT OF MEMORY: {str(e)[:300]}")
     finally:
         cumesh.remeshing.remesh_narrow_band_dc = saved
+    if a.snapshot:
+        peak_report(torch.cuda.memory._snapshot())
+        torch.cuda.memory._record_memory_history(enabled=None)
     rep = {"label": a.label, "ok": ok, "seconds": round(time.time() - t, 1), "cap": a.cap,
            "stages": timer.rows, "phases": timer.phases,
            "glb_md5": hashlib.md5(glb.read_bytes()).hexdigest() if ok else None,
