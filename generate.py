@@ -36,6 +36,9 @@ def main():
     ap.add_argument("--remove-hidden", action=argparse.BooleanOptionalAction, default=True,
                     help="drop the inner surface that remeshing builds inside thick parts, never seen from "
                          "outside, before the final simplification (default)")
+    ap.add_argument("--remesh-project", type=float, default=0.0, metavar="F",
+                    help="move the remeshed surface the fraction F (0-1) of the way back from its one-voxel "
+                         "offset onto the extracted surface (default 0: keep the offset, previous behavior)")
     ap.add_argument("--bvh", default=None, choices=["gpu", "cpu"],
                     help="closest-point queries of the export: gpu = MIT cubvh (default), cpu = libigl "
                          "(the previous behavior; also used when cubvh is not installed)")
@@ -58,7 +61,7 @@ def main():
           f"| models: {sorted(engine.pipe.models)}")
     report = engine.generate(args.image, args.output, pipeline=args.pipeline, seed=args.seed, steps=args.steps,
                              texture_size=args.texture_size, decimation=args.decimation, normal_map=args.normal_map,
-                             remove_hidden=args.remove_hidden, bvh=args.bvh, texture_fill=args.texture_fill,
+                             remove_hidden=args.remove_hidden, remesh_project=args.remesh_project, bvh=args.bvh, texture_fill=args.texture_fill,
                              **({} if args.max_chart_faces is None else {"max_chart_faces": args.max_chart_faces}))
     report = {"image": args.image, **report, "args": vars(args)}
     report["stages"] = [engine.load_row] + report["stages"]
