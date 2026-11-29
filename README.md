@@ -160,6 +160,7 @@ Without `--auth`, anyone who can reach the port can generate: bind to `0.0.0.0` 
 | `patches/trellis2-08` | drop the hidden inner surface built by remeshing before the final simplification | face budget (below) |
 | `patches/cumesh-04`, `cubvh-01` | `cuBVH` on the GPU with the MIT cubvh (built separately, optional), libigl as fallback; MSVC include order | export time (below) |
 | `patches/trellis2-09` | texels outside the UV charts filled on the GPU instead of OpenCV's Telea inpainting | export time (below) |
+| `patches/cumesh-07`, `trellis2-11` | deterministic export: the same state gives the same GLB, byte for byte | reproducibility (below) |
 | `shims/nvdiffrast` | `rasterize`/`interpolate` in pure PyTorch | no HIP port of nvdiffrast's rasterizer, its GL backend needs EGL; non-commercial license |
 | `shims/streaming_models.py` | weight streaming (below) | memory on integrated GPUs |
 | `engine.py` (used by `generate.py` and `app.py`) | per-pipeline model selection, frozen weights, chunked FP32 LayerNorm, `malloc_trim` | memory |
@@ -288,6 +289,26 @@ optional: if it does not build, `setup.sh`/`setup.ps1` print a warning and the e
 On Windows it builds after one change (`patches/cubvh-01`: Thrust included before PyTorch's headers,
 the same `cuda::` ambiguity as in CuMesh).
 
+### Deterministic export
+
+The export used to give a slightly different GLB at every run of the same generated mesh (two runs:
+191,254 and 192,567 faces). CuMesh fills its adjacency lists (vertex → faces, edges, boundary edges;
+chart → edges) through atomic slot counters, so their order changed from run to run, and so did every
+float sum taken over them: the quadrics of the simplification, hence which edges collapse, the vertex
+normals and the chart perimeters of the UV clustering. `to_glb`'s own vertex normals and tangents were
+summed with float atomics (`index_add_`) too.
+
+- `patches/cumesh-07`: every adjacency list is sorted (one radix sort of `vertex << 32 | id` keys) and
+  the chart perimeters are summed in that order;
+- `patches/trellis2-11`: the normals of the full-resolution mesh are summed in 64-bit fixed point
+  (integer sums do not depend on the order) and the tangents in a fixed order.
+
+Two exports of the same state now give byte-identical GLBs (bust, boots and bowl at `512`, boots at
+`1024_cascade`, RTX 3060). The result is one of the meshes the export could already produce: against the
+previous export it differs as much as two previous runs differed from each other (mean surface distance
+0.012–0.05 voxel, same 99th percentile). Cost: the simplification takes 0.1–0.4 s more at `512` and ~1 s
+more at `1024_cascade` (about 2% of the export); same GPU memory peak.
+
 ## Verification
 
 - Streaming: every tensor of all 8 checkpoints identical to the original loader; a flow model's output
@@ -330,6 +351,8 @@ own license). This is not legal advice: check for your own use case. Model weigh
 - Verified only on a Radeon 780M and an RTX 3060 Laptop GPU (WSL2 and native Windows); other AMD GPUs
   need a different `GPU_ARCH`. AMD on Windows is not supported.
 - `1536_cascade` untested. No preview/video rendering (nvdiffrec not included).
+- The deterministic export is verified with the CUDA build; the ROCm and MSVC builds of `cumesh-07` are
+  not yet.
 - Hidden-surface removal is verified on views from outside (orthographic, 162 directions) on four
   objects; a camera placed inside an object can see the holes it leaves.
 

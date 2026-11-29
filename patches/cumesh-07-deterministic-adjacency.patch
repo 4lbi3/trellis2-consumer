@@ -1,0 +1,172 @@
+diff --git a/src/atlas.cu b/src/atlas.cu
+index d48031f..eb4ed85 100644
+--- a/src/atlas.cu
++++ b/src/atlas.cu
+@@ -119,15 +119,30 @@ static __global__ void get_chart_edge_cnt_kernel(
+ 
+     // get edge
+     uint64_t c = chart_adj[tid];
+-    float l = chart_adj_length[tid];
+     int c0 = int(c >> 32);
+     int c1 = int(c & 0xFFFFFFFF);
+ 
+     // count vertex adjacent edge number
+     atomicAdd(&chart2edge_cnt[c0], 1);
+     atomicAdd(&chart2edge_cnt[c1], 1);
+-    atomicAdd(&chart_perim[c0], l);
+-    atomicAdd(&chart_perim[c1], l);
++    // the perimeters are summed in get_chart_perims_kernel, in a fixed order (float atomics are not)
++}
++
++
++static __global__ void get_chart_perims_kernel(
++    const int* chart2edge,
++    const int* chart2edge_offset,
++    const float* chart_adj_length,
++    const int C,
++    float* chart_perim
++) {
++    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
++    if (tid >= C) return;
++    float perim = 0.0f;
++    for (int e = chart2edge_offset[tid]; e < chart2edge_offset[tid + 1]; e++) {
++        perim += chart_adj_length[chart2edge[e]];
++    }
++    chart_perim[tid] = perim;
+ }
+ 
+ 
+@@ -420,6 +435,16 @@ static void get_chart_connectivity(
+         mesh.atlas_chart2edge_cnt.ptr
+     );
+     CUDA_CHECK(cudaGetLastError());
++    // same order at every run, then the perimeters summed in that order
++    sort_adjacency(mesh.atlas_chart2edge.ptr, 2 * E, mesh.atlas_chart2edge_offset.ptr, C, mesh.cub_temp_storage, stream);
++    get_chart_perims_kernel<<<(C + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
++        mesh.atlas_chart2edge.ptr,
++        mesh.atlas_chart2edge_offset.ptr,
++        mesh.atlas_chart_adj_length.ptr,
++        C,
++        mesh.atlas_chart_perims.ptr
++    );
++    CUDA_CHECK(cudaGetLastError());
+ }
+ 
+ 
+diff --git a/src/connectivity.cu b/src/connectivity.cu
+index de0471e..0c9c9b6 100644
+--- a/src/connectivity.cu
++++ b/src/connectivity.cu
+@@ -92,6 +92,8 @@ void CuMesh::get_vertex_face_adjacency() {
+         this->vert2face_cnt.ptr
+     );
+     CUDA_CHECK(cudaGetLastError());
++    // same order at every run (the slots above are taken in arbitrary order)
++    sort_adjacency(this->vert2face.ptr, F * 3, this->vert2face_offset.ptr, V, this->cub_temp_storage, stream);
+ }
+ 
+ 
+@@ -368,6 +370,7 @@ void CuMesh::get_vertex_edge_adjacency() {
+         this->vert2edge_cnt.ptr
+     );
+     CUDA_CHECK(cudaGetLastError());
++    sort_adjacency(this->vert2edge.ptr, 2 * E, this->vert2edge_offset.ptr, V, this->cub_temp_storage, stream);
+ }
+ 
+ 
+@@ -571,6 +574,7 @@ void CuMesh::get_vertex_boundary_adjacency() {
+         this->vert2bound_cnt.ptr
+     );
+     CUDA_CHECK(cudaGetLastError());
++    sort_adjacency(this->vert2bound.ptr, 2 * B, this->vert2bound_offset.ptr, V, this->cub_temp_storage, stream);
+ }
+ 
+ 
+diff --git a/src/shared.cu b/src/shared.cu
+index 39ec761..8e1952e 100644
+--- a/src/shared.cu
++++ b/src/shared.cu
+@@ -64,4 +64,60 @@ __global__ void compress_components_kernel(
+ }
+ 
+ 
++static __global__ void adjacency_keys_kernel(
++    const int* adj,
++    const int* offsets,
++    const int num_segments,
++    uint64_t* keys
++) {
++    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
++    if (tid >= num_segments) return;
++    for (int i = offsets[tid]; i < offsets[tid + 1]; i++) {
++        keys[i] = (static_cast<uint64_t>(tid) << 32) | static_cast<uint32_t>(adj[i]);
++    }
++}
++
++
++static __global__ void adjacency_from_keys_kernel(
++    const uint64_t* keys,
++    const int N,
++    int* adj
++) {
++    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
++    if (tid >= N) return;
++    adj[tid] = static_cast<int>(keys[tid] & 0xFFFFFFFFull);
++}
++
++
++void sort_adjacency(int* adj, size_t N, const int* offsets, size_t num_segments, Buffer<char>& cub_temp_storage, cudaStream_t stream) {
++    if (N == 0 || num_segments == 0) return;
++    // keys (segment << 32 | id): one radix sort orders the ids inside their segments
++    Buffer<uint64_t> keys;
++    keys.resize(2 * N);
++    adjacency_keys_kernel<<<(num_segments + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
++        adj, offsets, static_cast<int>(num_segments), keys.ptr
++    );
++    CUDA_CHECK(cudaGetLastError());
++    int end_bit = 32;
++    while (end_bit < 64 && (static_cast<uint64_t>(num_segments) >> (end_bit - 32)) > 0) end_bit++;
++    size_t temp_storage_bytes = 0;
++    CUDA_CHECK(cub::DeviceRadixSort::SortKeys(
++        nullptr, temp_storage_bytes,
++        keys.ptr, keys.ptr + N,
++        static_cast<int>(N), 0, end_bit, stream
++    ));
++    cub_temp_storage.resize(temp_storage_bytes);
++    CUDA_CHECK(cub::DeviceRadixSort::SortKeys(
++        cub_temp_storage.ptr, temp_storage_bytes,
++        keys.ptr, keys.ptr + N,
++        static_cast<int>(N), 0, end_bit, stream
++    ));
++    adjacency_from_keys_kernel<<<(N + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
++        keys.ptr + N, static_cast<int>(N), adj
++    );
++    CUDA_CHECK(cudaGetLastError());
++    keys.free();
++}
++
++
+ } // namespace cumesh
+\ No newline at end of file
+diff --git a/src/shared.h b/src/shared.h
+index 70eda3e..c868340 100644
+--- a/src/shared.h
++++ b/src/shared.h
+@@ -294,4 +294,17 @@ void print_val(T* ptr, size_t size) {
+ }
+ 
+ 
++/**
++ * Sort the ids inside every segment of a CSR adjacency (segment s = adj[offsets[s] .. offsets[s+1]))
++ * in increasing order. Lists filled through atomic slot counters come out in a different order at
++ * every run, and so did the float sums taken over them (QEMs in simplify, vertex normals): sorted,
++ * they are the same at every run.
++ *
++ * @param adj: the adjacency ids, shape (N)
++ * @param N: the number of ids (offsets[num_segments])
++ * @param offsets: the segment offsets, shape (num_segments + 1)
++ */
++void sort_adjacency(int* adj, size_t N, const int* offsets, size_t num_segments, Buffer<char>& cub_temp_storage, cudaStream_t stream);
++
++
+ } // namespace cumesh
