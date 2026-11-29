@@ -265,12 +265,14 @@ class Engine:
 
     def generate(self, image, output, pipeline="512", seed=42, steps=12, texture_size=1024,
                  decimation=200000, preprocessed=False, max_chart_faces=MAX_CHART_FACES, normal_map=True,
-                 remove_hidden=True, bvh=None, texture_fill="gpu"):
+                 remove_hidden=True, bvh=None, texture_fill="gpu", one_sided=False):
         """Image (path or PIL) -> GLB at `output`. Returns a report dict with per-stage stats.
 
         bvh: "gpu" (MIT cubvh) or "cpu" (libigl) for the closest-point queries of the export; None keeps
         TRELLIS_BVH (default gpu; cpu when cubvh is not installed). texture_fill: "gpu" or "telea"
-        (cv2.inpaint, the original) for the texels outside the UV charts."""
+        (cv2.inpaint, the original) for the texels outside the UV charts. one_sided: remesh only the outer
+        side of the band, without the inner surface built inside thick parts (needs patches/cumesh-05 and
+        trellis2-10)."""
         if pipeline not in self.pipelines:
             raise ValueError(f"pipeline {pipeline} not loaded (available: {self.pipelines})")
         import cumesh.bvh
@@ -303,6 +305,10 @@ class Engine:
                 remove_hidden = remove_hidden and "remove_hidden" in glb_params
                 if remove_hidden:
                     chart_kwargs["remove_hidden"] = True
+                # needs patches/trellis2-10 + cumesh-05; without them the remesh keeps both sides
+                one_sided = one_sided and "remesh_one_sided" in glb_params
+                if one_sided:
+                    chart_kwargs["remesh_one_sided"] = True
                 # needs patches/trellis2-09; without it the original cv2.inpaint (Telea) is used
                 texture_fill = texture_fill if "texture_fill" in glb_params else "telea"
                 if "texture_fill" in glb_params:
@@ -333,7 +339,7 @@ class Engine:
         return {
             "output": str(output),
             "params": {"pipeline": pipeline, "seed": seed, "steps": steps, "texture_size": texture_size,
-                       "decimation": decimation, "max_chart_faces": max_chart_faces, "normal_map": normal_map, "remove_hidden": remove_hidden,
+                       "decimation": decimation, "max_chart_faces": max_chart_faces, "normal_map": normal_map, "remove_hidden": remove_hidden, "one_sided": one_sided,
                        "bvh": bvh_used, "texture_fill": texture_fill,
                        "stream": self.stream, "profile": self.profile,
                        "rembg": self.rembg, "rembg_dtype": self.rembg_dtype},

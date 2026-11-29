@@ -1,0 +1,293 @@
+diff --git a/cumesh/bvh.py b/cumesh/bvh.py
+index 7539dbe..a559332 100644
+--- a/cumesh/bvh.py
++++ b/cumesh/bvh.py
+@@ -1,6 +1,7 @@
+ """cuBVH without the cubvh bundled in CuMesh (derived from instant-ngp, NVIDIA research-only license).
+ 
+-Two implementations of unsigned_distance(positions, return_uvw), the single query TRELLIS.2 uses:
++Two implementations of unsigned_distance(positions, return_uvw), the query TRELLIS.2 uses (the
++one-sided remesh also casts rays, GpuBVH only):
+ - GpuBVH (default): the MIT cubvh (github.com/ashawkey/cubvh, whose NVIDIA research code was
+   replaced in PR #34), built as a separate package, on the GPU;
+ - IglBVH: libigl (MPL-2.0) on the CPU, same semantics (verified on ~8M real queries: distances
+@@ -106,8 +107,9 @@ class GpuBVH:
+             uvw = uvw.float().to(device)
+         return distances, face_id, uvw
+ 
+-    def ray_trace(self, *args, **kwargs):
+-        raise NotImplementedError("GpuBVH: ray_trace is not used by TRELLIS.2")
++    def ray_trace(self, rays_o, rays_d):
++        """First hit along each ray: (positions, face_id (-1 on a miss), depth), on the GPU."""
++        return self.impl.ray_trace(rays_o, rays_d)
+ 
+     def signed_distance(self, *args, **kwargs):
+         raise NotImplementedError("GpuBVH: signed_distance is not used by TRELLIS.2")
+diff --git a/cumesh/remeshing.py b/cumesh/remeshing.py
+index 965da06..a2c41cd 100644
+--- a/cumesh/remeshing.py
++++ b/cumesh/remeshing.py
+@@ -1,4 +1,6 @@
+ from typing import *
++import time
++import warnings
+ import torch
+ from tqdm import tqdm
+ from . import _C
+@@ -17,10 +19,193 @@ def _init_hashmap(resolution, capacity, device):
+         raise ValueError(f"The spatial size is too large to fit in a hashmap. Get volumn {VOL} > 2^64.")
+ 
+     hashmap_vals = torch.empty((capacity,), dtype=torch.uint32, device=device)
+-    
++
+     return hashmap_keys, hashmap_vals
+ 
+ 
++def _count_crossings(ray_trace, origins, axis, lengths, cell, max_hits=64):
++    """Number of surface crossings on axis-aligned segments (origin, +axis, length): repeated first-hit
++    queries, each restarted just past the previous hit, so coincident faces and hits on shared edges
++    count once."""
++    n = origins.shape[0]
++    cnt = torch.zeros(n, dtype=torch.int32, device=origins.device)
++    if n == 0:
++        return cnt
++    o = origins.clone()
++    rem = lengths.clone()
++    d = torch.zeros(1, 3, device=origins.device)
++    d[0, axis] = 1
++    idx = torch.arange(n, device=origins.device)
++    delta = 1e-4 * cell
++    for _ in range(max_hits):
++        if idx.numel() == 0:
++            break
++        _, fid, depth = ray_trace(o[idx], d.expand(idx.numel(), 3).contiguous())
++        hit = (fid >= 0) & (depth < rem[idx])
++        idx, depth = idx[hit], depth[hit]
++        cnt[idx] += 1
++        o[idx] += d * (depth + delta)[:, None]
++        rem[idx] -= depth + delta
++    return cnt
++
++
++def _reaches_border(N, u, v, seed_idx, max_rounds=64):
++    """Union-find over the links (u, v) by min-label hooking with full pointer jumping (labels only
++    decrease: L[x] <= x); an extra node N joined to the seeds stands for the space outside the domain.
++    Returns ((N,) bool joined to a seed, or None when it did not converge, rounds)."""
++    device = u.device
++    uu = torch.cat([u, seed_idx])
++    vv = torch.cat([v, torch.full_like(seed_idx, N)])
++    L = torch.arange(N + 1, device=device)
++    rounds = 0
++    while rounds < max_rounds:
++        lu, lv = L[uu], L[vv]
++        diff = lu != lv
++        if not bool(diff.any()):
++            return L[:N] == L[N], rounds
++        lu, lv = lu[diff], lv[diff]
++        L.scatter_reduce_(0, torch.maximum(lu, lv), torch.minimum(lu, lv), reduce='amin')
++        del lu, lv, diff
++        while True:
++            L2 = L[L]
++            if torch.equal(L2, L):
++                break
++            L = L2
++        rounds += 1
++    return None, rounds
++
++
++def _inner_side(grid_verts: torch.Tensor, values: torch.Tensor, resolution: int, scale: float, center: torch.Tensor,
++                ray_trace=None, max_rounds: int = 64, smooth: int = 3, min_odd: int = 4, escape_veto: bool = True):
++    """Grid vertices of the narrow band that lie beyond the band on the inner side of the surface (inside
++    thick parts or in closed cavities), where dual contouring would otherwise build an inner surface.
++
++    `values` is UDF - eps at the grid vertices (the field dual contouring extracts). The kept voxels cover
++    every point of the level set {UDF = eps} (a voxel that touches it has |UDF(center) - eps| <= sqrt(3)/2
++    of its size, below the 0.87 refinement threshold, at every level). So along a lattice line, two
++    consecutive grid vertices that are both >= 0 are joined by a segment where UDF > eps, even across
++    stretches without grid vertices, and the first and last vertex of a line, if >= 0, are joined to the
++    domain border.
++
++    1. Connectivity (exact): components over these links that do not reach the border are inside.
++    2. Parity (needs ray_trace; for surfaces with holes, which join the inside of a part to the outside):
++       crossings with the surface are counted on every segment between consecutive vertices of a line
++       that touches the band, and summed along the line; a vertex is a candidate when at least 4 of its
++       6 axis half-lines to the border cross the surface an odd number of times and none crosses it
++       zero times. A hole flips the parity of the half-lines through it only. Candidates in the
++       component that reaches the border are smoothed by majority over the links (`smooth` iterations);
++       with escape_veto, a vertex from which a ray along one of the 26 lattice directions meets nothing
++       (it sees open space, as in a narrow open pocket) is dropped; the rest are added.
++
++    Every voxel edge joins two consecutive vertices of a line, so dual contouring sees the same values.
++    Returns (inside (Nvert,) bool or None when the labelling did not converge, stats dict).
++    """
++    device = grid_verts.device
++    N = grid_verts.shape[0]
++    R1 = resolution + 1
++    cell = scale / resolution
++    pos = values >= 0  # the predicate of the dual contouring kernel
++    src, dst = [], []
++    seeds = torch.zeros(N, dtype=torch.bool, device=device)
++    odd = torch.zeros(N, dtype=torch.int8, device=device) if ray_trace is not None else None
++    free = torch.zeros(N, dtype=torch.bool, device=device) if ray_trace is not None else None
++    n_rays = 0
++    for axis in range(3):
++        a, b = [i for i in range(3) if i != axis]
++        key = (grid_verts[:, a].long() * R1 + grid_verts[:, b]) * R1 + grid_verts[:, axis]
++        key, order = torch.sort(key)
++        same = (key[1:] // R1) == (key[:-1] // R1)  # consecutive vertices on the same lattice line
++        p = pos[order]
++        link = same & p[1:] & p[:-1]
++        src.append(order[:-1][link])
++        dst.append(order[1:][link])
++        del link
++        first = torch.ones(N, dtype=torch.bool, device=device)
++        first[1:] = ~same
++        last = torch.ones(N, dtype=torch.bool, device=device)
++        last[:-1] = ~same
++        seeds[order[(first | last) & p]] = True
++        if ray_trace is not None:
++            seg = same & ~(p[1:] & p[:-1])  # only segments touching the band can contain the surface
++            i0 = order[:-1][seg]
++            o = (grid_verts[i0].float() / resolution - 0.5) * scale + center
++            c = torch.zeros(N, dtype=torch.int64, device=device)
++            c[:-1][seg] = _count_crossings(ray_trace, o, axis, (key[1:][seg] - key[:-1][seg]).float() * cell, cell).long()
++            n_rays += int(i0.shape[0])
++            del o, i0, seg
++            pre = torch.cumsum(c, 0) - c          # crossings before each sorted vertex
++            line_id = torch.cumsum(first.long(), 0) - 1
++            base = pre[first][line_id]
++            before = pre - base                   # from the start of its line
++            after = (pre + c)[last][line_id] - base - before
++            del pre, line_id, base, c
++            o_b = torch.empty_like(order)
++            o_b[order] = torch.arange(N, device=device)
++            before, after = before[o_b], after[o_b]
++            del o_b
++            odd += (before % 2).to(torch.int8) + (after % 2).to(torch.int8)
++            free |= (before == 0) | (after == 0)
++            del before, after
++        del key, order, same, p, first, last
++    u = torch.cat(src)
++    v = torch.cat(dst)
++    del src, dst
++    seed_idx = seeds.nonzero().squeeze(1)
++    del seeds
++    reached, rounds = _reaches_border(N, u, v, seed_idx, max_rounds)
++    stats = {"vertices": N, "positive": int(pos.sum()), "links": int(u.shape[0]), "rounds": rounds}
++    if reached is None:
++        return None, stats
++    inside = pos & ~reached
++    stats["inside_closed"] = int(inside.sum())
++    if ray_trace is not None:
++        cand = pos & reached & (odd >= min_odd) & ~free
++        del odd, free
++        stats["rays"] = n_rays
++        stats["parity_candidates"] = int(cand.sum())
++        if escape_veto:  # a vertex that sees open space along one of the 26 lattice directions is outside
++            idx = cand.nonzero().squeeze(1)
++            o = (grid_verts[idx].float() / resolution - 0.5) * scale + center
++            for dvec in [(x, y, z) for x in (-1, 0, 1) for y in (-1, 0, 1) for z in (-1, 0, 1) if (x, y, z) != (0, 0, 0)]:
++                if idx.numel() == 0:
++                    break
++                d = torch.nn.functional.normalize(torch.tensor([dvec], dtype=torch.float32, device=device), dim=1)
++                _, fid, _ = ray_trace(o, d.expand(o.shape[0], 3).contiguous())
++                n_rays += int(o.shape[0])
++                keep = fid >= 0
++                cand[idx[~keep]] = False
++                idx, o = idx[keep], o[keep]
++            del idx, o
++            stats["rays"] = n_rays
++            stats["after_escape_veto"] = int(cand.sum())
++        # majority over the links: removes speckle, so flipped and kept regions meet along few links
++        deg = torch.ones(N, dtype=torch.int32, device=device)
++        deg.index_add_(0, u, torch.ones_like(u, dtype=torch.int32))
++        deg.index_add_(0, v, torch.ones_like(v, dtype=torch.int32))
++        for _ in range(smooth):
++            s = cand.int()
++            s.index_add_(0, u, cand[v].int())
++            s.index_add_(0, v, cand[u].int())
++            cand = pos & reached & (2 * s > deg)
++        del deg, s
++        stats["parity_inside"] = int(cand.sum())
++        inside |= cand
++        del cand
++        # kept vertices no longer joined to the border once the others are flipped are enclosed too
++        keep = pos & ~inside
++        k = keep[u] & keep[v]
++        reached2, _ = _reaches_border(N, u[k], v[k], seed_idx[keep[seed_idx]], max_rounds)
++        del k, keep
++        if reached2 is not None:
++            enclosed = pos & ~inside & ~reached2
++            stats["enclosed_after_parity"] = int(enclosed.sum())
++            inside |= enclosed
++            del enclosed, reached2
++    del u, v, seed_idx
++    stats["inside"] = int(inside.sum())
++    return inside, stats
++
++
+ def remesh_narrow_band_dc(
+     vertices: torch.Tensor,
+     faces: torch.Tensor,
+@@ -30,7 +215,8 @@ def remesh_narrow_band_dc(
+     band: float = 1,
+     project_back: float = 0,
+     verbose: bool = False,
+-    bvh = None
++    bvh = None,
++    one_sided: bool = False,
+ ) -> Tuple[torch.Tensor, torch.Tensor]:
+     """
+     Remesh the mesh using the narrow band UDF and dual contouring.
+@@ -49,6 +235,14 @@ def remesh_narrow_band_dc(
+         band: width of the narrow band in voxel units.
+         project_back: float ratio to project the vertices back to the original mesh
+         verbose: print progress.
++        bvh: BVH of (vertices, faces) to reuse; built here when None.
++        one_sided: extract only the outer side of the band. The UDF band offsets the surface to both
++            sides, so wherever a part is thicker than about 2 * band voxels a second, inner surface is
++            built inside the material (and closed cavities get one too). With one_sided, grid vertices
++            beyond the band on the inner side of the surface (not connected to the domain border, or, where
++            holes join the inside to the outside, by crossing parity; see _inner_side) are treated as
++            inside: the inner surfaces vanish, the outer one is the same. Thin parts keep both sides and
++            open cavities stay. Needs a BVH with ray queries for the parity (cubvh); requires band >= 1.
+ 
+     Returns:
+         (V_new, F_new): Tuple of vertices and faces of the new mesh.
+@@ -163,9 +357,34 @@ def remesh_narrow_band_dc(
+     # Note: We shift the surface by `eps` so the isosurface is at 0.
+     pts_vert = (grid_verts.float() / resolution - 0.5) * scale + center
+     distances_vert = bvh.unsigned_distance(pts_vert)[0]
+-    distances_vert -= eps 
++    distances_vert -= eps
+     # distances_vert is now "Signed" Distance where < 0 is inside the band, > 0 is outside.
+-    
++
++    if one_sided:
++        # Make the field negative beyond the band on the inner side of the surface too, so dual contouring
++        # extracts only the outer side of the band (see _inner_side).
++        assert band >= 1, "one_sided needs band >= 1: a thinner band can let a lattice line cross a thin sheet"
++        t0 = time.perf_counter()
++        ray_trace = getattr(bvh, "ray_trace", None)
++        try:  # the CPU BVH (libigl) has no ray queries: connectivity only
++            ray_trace(torch.zeros(1, 3, device=device), torch.ones(1, 3, device=device))
++        except Exception:
++            ray_trace = None
++            warnings.warn("one_sided remesh: the BVH has no ray queries (cubvh missing?); inner surfaces "
++                          "are removed only where the surface is closed")
++        inside, stats = _inner_side(grid_verts, distances_vert, resolution, scale, center, ray_trace=ray_trace)
++        if inside is None:
++            warnings.warn(f"one_sided remesh: labelling did not converge in {stats['rounds']} rounds, "
++                          "keeping both sides")
++        else:
++            distances_vert = torch.where(inside, -distances_vert.clamp_min(1e-6 * scale / resolution),
++                                         distances_vert)
++        del inside
++        stats["seconds"] = round(time.perf_counter() - t0, 3)
++        if verbose:
++            print(f"One-sided: {stats}")
++        remesh_narrow_band_dc.last_one_sided_stats = stats
++
+     pbar.update(1)
+     pbar.close()
+     

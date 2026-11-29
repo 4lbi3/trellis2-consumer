@@ -1,0 +1,39 @@
+diff --git a/o-voxel/o_voxel/postprocess.py b/o-voxel/o_voxel/postprocess.py
+index 625a470..85278fb 100644
+--- a/o-voxel/o_voxel/postprocess.py
++++ b/o-voxel/o_voxel/postprocess.py
+@@ -196,6 +196,7 @@ def to_glb(
+     normal_map: bool = False,
+     remove_hidden: bool = False,
+     texture_fill: str = "gpu",
++    remesh_one_sided: bool = False,
+ ):
+     """
+     Convert an extracted mesh to a GLB file.
+@@ -228,6 +229,10 @@ def to_glb(
+         normal_map: also bake a tangent-space normal map of the original (full-resolution) surface and
+             export vertex tangents, so a strongly decimated mesh keeps the fine geometric detail
+         use_tqdm: whether to use tqdm to display progress bar
++        remesh_one_sided: with remesh, extract only the outer side of the remeshing band
++            (cumesh.remeshing.remesh_narrow_band_dc one_sided): no inner offset surface inside thick parts
++            and closed cavities, so the face budget goes to the visible surface; remove_hidden then only
++            acts where a hole joins the inside of a part to the outside
+         texture_fill: how the texels outside the UV charts are filled: "gpu" (fill_texture_gpu) or
+             "telea" (cv2.inpaint, the original); the texels inside the charts are the same with both
+     """
+@@ -355,10 +360,15 @@ def to_glb(
+             project_back = remesh_project, # Snaps vertices back to original surface
+             verbose = verbose,
+             bvh = bvh,
++            **({"one_sided": True} if remesh_one_sided else {}),
+         )
+         mesh = cumesh.CuMesh()
+         mesh.init(remeshed_vertices, remeshed_faces)
+         del remeshed_vertices, remeshed_faces
++        if remesh_one_sided:
++            # where the inside of a part is open to the outside through a hole, the one-sided field leaves
++            # small open rims inside the material: close them so the simplifier can collapse them
++            mesh.fill_holes(max_hole_perimeter=3e-2)
+         torch.cuda.empty_cache()
+         if verbose:
+             print(f"After remeshing: {mesh.num_vertices} vertices, {mesh.num_faces} faces")
