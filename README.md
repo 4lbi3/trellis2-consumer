@@ -168,6 +168,7 @@ Without `--auth`, anyone who can reach the port can generate: bind to `0.0.0.0` 
 | `patches/cumesh-06` | remesh projection (`--remesh-project`) that never flips or collapses a face | accuracy (below) |
 | `patches/flexgemm-02`, `engine.write_glb` | fixed launch configuration of the texture-bake kernel; textures encoded in parallel | export time, identical output (below) |
 | `patches/cumesh-07`, `trellis2-11` | deterministic export: the same state gives the same GLB, byte for byte | reproducibility (below) |
+| `patches/trellis2-13` | contiguous q/k/v before SDPA on ROCm | AOTriton is 2.4× slower on strided views (Performance notes) |
 | `shims/nvdiffrast` | `rasterize`/`interpolate` in pure PyTorch | no HIP port of nvdiffrast's rasterizer, its GL backend needs EGL; non-commercial license |
 | `shims/streaming_models.py` | weight streaming (below) | memory on integrated GPUs |
 | `shims/lean_decoder.py`, `patches/cumesh-08` | same decoder and remeshing outputs with lower peaks (below) | `1024` on 6 GB |
@@ -495,6 +496,12 @@ more at `1024_cascade` (about 2% of the export); same GPU memory peak.
 - PyTorch TunableOp: ~10% on the sparse-structure stage (fixed shapes), no net gain on the sparse
   stages of new objects; off by default.
 - hipBLAS is preferred over hipBLASLt (`TORCH_BLAS_PREFER_HIPBLASLT=0`).
+- On ROCm, attention copies q/k/v to contiguous tensors before SDPA (`patches/trellis2-13`, sparse and
+  dense paths): they are strided views of the stacked qkv, on which AOTriton is 2.4× slower at 8–16k
+  tokens (one call at 10k tokens on the 780M: 421 → 172 ms, bit-identical output). Radeon 780M:
+  `1024` serpent horn 7:33 → 6:49 (shape sampling −16%, texture −11%), `512` bowl 4:32 → 4:21. CUDA's
+  kernels run at the same speed either way (RTX 3060: 0.94–1.00×), so CUDA keeps the views;
+  `TRELLIS_SDPA_CONTIGUOUS=1`/`0` forces either.
 
 ## Licensing
 
