@@ -182,6 +182,42 @@ else:
         return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 2**20
 
 
+class DevicePeak:
+    """Peak of the device memory in use (cudaMemGetInfo: PyTorch's pool plus everything else on the
+    GPU, other processes included), sampled from a thread every `interval` seconds while active."""
+
+    def __init__(self, interval=0.02):
+        self.interval, self.peak, self._stop = interval, 0, None
+
+    def __enter__(self):
+        import threading
+        self.peak = 0
+        if not torch.cuda.is_initialized():
+            return self
+        self._stop = threading.Event()
+
+        def run():
+            while not self._stop.is_set():
+                free, total = torch.cuda.mem_get_info()
+                self.peak = max(self.peak, total - free)
+                self._stop.wait(self.interval)
+        self._thread = threading.Thread(target=run, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        if self._stop is not None:
+            self._stop.set()
+            self._thread.join()
+            free, total = torch.cuda.mem_get_info()
+            self.peak = max(self.peak, total - free)
+            self._stop = None
+
+    @property
+    def gib(self):
+        return round(self.peak / 2**30, 2)
+
+
 class Timer:
     """Per-stage wall time, GPU memory peaks and process RSS."""
 
@@ -204,9 +240,11 @@ class Timer:
                                 max(timer._carry[1], torch.cuda.max_memory_reserved()))
                 torch.cuda.reset_peak_memory_stats()
             t = time.perf_counter()
+            dev = DevicePeak().__enter__()
             try:
                 return fn(*args, **kwargs)
             finally:
+                dev.__exit__()
                 if gpu:
                     torch.cuda.synchronize()
                     pa, pr = torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved()
@@ -215,7 +253,8 @@ class Timer:
                     timer.phases.append({"phase": name, "seconds": round(time.perf_counter() - t, 2),
                                          "peak_alloc_gib": round(pa / 2**30, 2),
                                          "peak_reserved_gib": round(pr / 2**30, 2),
-                                         # device memory in use at the end of the call, PyTorch or not
+                                         # device memory in use, PyTorch or not: peak and at the end
+                                         "device_peak_gib": dev.gib,
                                          "device_used_end_gib": round((total - free) / 2**30, 2)})
         return wrapped
 
@@ -228,6 +267,7 @@ class Timer:
                     torch.cuda.synchronize()
                     torch.cuda.reset_peak_memory_stats()
                 timer._carry = (0, 0)
+                self.dev = DevicePeak().__enter__()
                 self.t = time.perf_counter()
                 if timer.verbose:
                     print(f"[stage] {name} ...", flush=True)
@@ -236,11 +276,13 @@ class Timer:
                 gpu = torch.cuda.is_initialized()
                 if gpu:
                     torch.cuda.synchronize()
+                self.dev.__exit__()
                 pa = max(torch.cuda.max_memory_allocated(), timer._carry[0]) if gpu else 0
                 pr = max(torch.cuda.max_memory_reserved(), timer._carry[1]) if gpu else 0
                 row = {"stage": name, "seconds": round(time.perf_counter() - self.t, 2),
                        "peak_alloc_gib": round(pa / 2**30, 2) if gpu else 0.0,
                        "peak_reserved_gib": round(pr / 2**30, 2) if gpu else 0.0,
+                       "device_peak_gib": self.dev.gib,
                        "max_rss_gib": round(rss_peak_gib(), 2), "rss_now_gib": round(rss_now_gib(), 2),
                        "ok": exc[0] is None}
                 timer.rows.append(row)
@@ -446,11 +488,65 @@ class Engine:
         finally:
             self.pipe.decode_shape_slat, self.pipe.decode_tex_slat, cumesh.remeshing.remesh_narrow_band_dc = saved
 
+    def export_glb(self, hold, output, texture_size, decimation, max_chart_faces=MAX_CHART_FACES,
+                   normal_map=True, remove_hidden=True, bvh=None, texture_fill="gpu", one_sided=False,
+                   remesh_project=0.0):
+        """Decoded mesh (MeshWithVoxel, in a one-element list so that it can be released here) -> GLB
+        at `output`. Returns the options actually used (normal_map, remove_hidden, one_sided,
+        texture_fill, bvh backend)."""
+        import cumesh.bvh
+        import o_voxel
+        mesh = hold.pop()
+        # needs patches/trellis2-06 + cumesh-03; older builds keep the original unwrapping
+        glb_params = inspect.signature(o_voxel.postprocess.to_glb).parameters
+        chart_kwargs = {"mesh_cluster_max_faces": max_chart_faces} if "mesh_cluster_max_faces" in glb_params else {}
+        # needs patches/trellis2-07; without it the GLB has no normal map
+        normal_map = normal_map and "normal_map" in glb_params
+        if normal_map:
+            chart_kwargs["normal_map"] = True
+        remove_hidden = remove_hidden and "remove_hidden" in glb_params
+        if remove_hidden:
+            chart_kwargs["remove_hidden"] = True
+        # needs patches/trellis2-10 + cumesh-05; without them the remesh keeps both sides
+        one_sided = one_sided and "remesh_one_sided" in glb_params
+        if one_sided:
+            chart_kwargs["remesh_one_sided"] = True
+        # needs patches/trellis2-09; without it the original cv2.inpaint (Telea) is used
+        texture_fill = texture_fill if "texture_fill" in glb_params else "telea"
+        if "texture_fill" in glb_params:
+            chart_kwargs["texture_fill"] = texture_fill
+        # needs patches/cumesh-04: the BVH is built inside to_glb and cumesh.remeshing, so the
+        # choice goes through the environment
+        bvh_env = os.environ.get("TRELLIS_BVH")
+        if bvh is not None:
+            os.environ["TRELLIS_BVH"] = bvh
+        try:
+            bvh_used = cumesh.bvh.backend() if hasattr(cumesh.bvh, "backend") else "cpu"
+            # to_glb copies the mesh to the GPU itself and keeps its own cleaned copy from
+            # there on: the decoder output can wait in RAM (an exact copy; 0.4 GiB at 22M faces)
+            vertices, faces = mesh.vertices.cpu(), mesh.faces.cpu()
+            mesh.vertices = mesh.faces = None
+            glb = o_voxel.postprocess.to_glb(
+                vertices=vertices, faces=faces, attr_volume=mesh.attrs, coords=mesh.coords,
+                attr_layout=self.pipe.pbr_attr_layout, grid_size=round(1 / mesh.voxel_size),
+                aabb=[[-0.5] * 3, [0.5] * 3], decimation_target=decimation,
+                texture_size=texture_size, remesh=True, remesh_band=1, remesh_project=remesh_project,
+                use_tqdm=False, **chart_kwargs)
+        finally:
+            if bvh_env is None:
+                os.environ.pop("TRELLIS_BVH", None)
+            else:
+                os.environ["TRELLIS_BVH"] = bvh_env
+        del mesh
+        Path(output).parent.mkdir(parents=True, exist_ok=True)
+        write_glb(glb, output)
+        if normal_map:
+            o_voxel.postprocess.glb_promote_tangents(str(output))
+        return normal_map, remove_hidden, one_sided, texture_fill, bvh_used
+
     def _generate(self, timer, image, output, pipeline, seed, steps, texture_size, decimation, preprocessed,
                   max_chart_faces, normal_map, remove_hidden, bvh, texture_fill, one_sided, remesh_project,
                   sampler, bvh_stats):
-        import cumesh.bvh
-        import o_voxel
         import tiled_decoder
         with torch.no_grad():
             if not preprocessed:
@@ -462,51 +558,12 @@ class Engine:
                                      tex_slat_sampler_params=sampler)[0]
             del image
             with timer("export_glb"), plain_segments_where_paged():
-                # needs patches/trellis2-06 + cumesh-03; older builds keep the original unwrapping
-                glb_params = inspect.signature(o_voxel.postprocess.to_glb).parameters
-                chart_kwargs = {"mesh_cluster_max_faces": max_chart_faces} if "mesh_cluster_max_faces" in glb_params else {}
-                # needs patches/trellis2-07; without it the GLB has no normal map
-                normal_map = normal_map and "normal_map" in glb_params
-                if normal_map:
-                    chart_kwargs["normal_map"] = True
-                remove_hidden = remove_hidden and "remove_hidden" in glb_params
-                if remove_hidden:
-                    chart_kwargs["remove_hidden"] = True
-                # needs patches/trellis2-10 + cumesh-05; without them the remesh keeps both sides
-                one_sided = one_sided and "remesh_one_sided" in glb_params
-                if one_sided:
-                    chart_kwargs["remesh_one_sided"] = True
-                # needs patches/trellis2-09; without it the original cv2.inpaint (Telea) is used
-                texture_fill = texture_fill if "texture_fill" in glb_params else "telea"
-                if "texture_fill" in glb_params:
-                    chart_kwargs["texture_fill"] = texture_fill
-                # needs patches/cumesh-04: the BVH is built inside to_glb and cumesh.remeshing, so the
-                # choice goes through the environment
-                bvh_env = os.environ.get("TRELLIS_BVH")
-                if bvh is not None:
-                    os.environ["TRELLIS_BVH"] = bvh
-                try:
-                    bvh_used = cumesh.bvh.backend() if hasattr(cumesh.bvh, "backend") else "cpu"
-                    # to_glb copies the mesh to the GPU itself and keeps its own cleaned copy from
-                    # there on: the decoder output can wait in RAM (an exact copy; 0.4 GiB at 22M faces)
-                    vertices, faces = mesh.vertices.cpu(), mesh.faces.cpu()
-                    mesh.vertices = mesh.faces = None
-                    glb = o_voxel.postprocess.to_glb(
-                        vertices=vertices, faces=faces, attr_volume=mesh.attrs, coords=mesh.coords,
-                        attr_layout=self.pipe.pbr_attr_layout, grid_size=round(1 / mesh.voxel_size),
-                        aabb=[[-0.5] * 3, [0.5] * 3], decimation_target=decimation,
-                        texture_size=texture_size, remesh=True, remesh_band=1, remesh_project=remesh_project,
-                        use_tqdm=False, **chart_kwargs)
-                finally:
-                    if bvh_env is None:
-                        os.environ.pop("TRELLIS_BVH", None)
-                    else:
-                        os.environ["TRELLIS_BVH"] = bvh_env
+                hold = [mesh]
                 del mesh
-                Path(output).parent.mkdir(parents=True, exist_ok=True)
-                write_glb(glb, output)
-                if normal_map:
-                    o_voxel.postprocess.glb_promote_tangents(str(output))
+                normal_map, remove_hidden, one_sided, texture_fill, bvh_used = self.export_glb(
+                    hold, output, texture_size=texture_size, decimation=decimation, max_chart_faces=max_chart_faces,
+                    normal_map=normal_map, remove_hidden=remove_hidden, bvh=bvh, texture_fill=texture_fill,
+                    one_sided=one_sided, remesh_project=remesh_project)
         return {
             "output": str(output),
             "params": {"pipeline": pipeline, "seed": seed, "steps": steps, "texture_size": texture_size,
