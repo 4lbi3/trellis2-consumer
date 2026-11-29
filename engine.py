@@ -265,14 +265,17 @@ class Engine:
 
     def generate(self, image, output, pipeline="512", seed=42, steps=12, texture_size=1024,
                  decimation=200000, preprocessed=False, max_chart_faces=MAX_CHART_FACES, normal_map=True,
-                 remove_hidden=True, bvh=None, texture_fill="gpu", one_sided=False):
+                 remove_hidden=True, bvh=None, texture_fill="gpu", one_sided=False,
+                 remesh_project=0.0):
         """Image (path or PIL) -> GLB at `output`. Returns a report dict with per-stage stats.
 
         bvh: "gpu" (MIT cubvh) or "cpu" (libigl) for the closest-point queries of the export; None keeps
         TRELLIS_BVH (default gpu; cpu when cubvh is not installed). texture_fill: "gpu" or "telea"
         (cv2.inpaint, the original) for the texels outside the UV charts. one_sided: remesh only the outer
         side of the band, without the inner surface built inside thick parts (needs patches/cumesh-05 and
-        trellis2-10)."""
+        trellis2-10). remesh_project: move the remeshed
+        vertices this fraction of the way back to the extracted surface (0 = keep the one-voxel offset of
+        the remesh, the previous behavior; 1 = onto the surface)."""
         if pipeline not in self.pipelines:
             raise ValueError(f"pipeline {pipeline} not loaded (available: {self.pipelines})")
         import cumesh.bvh
@@ -324,7 +327,7 @@ class Engine:
                         vertices=mesh.vertices, faces=mesh.faces, attr_volume=mesh.attrs, coords=mesh.coords,
                         attr_layout=self.pipe.pbr_attr_layout, grid_size=round(1 / mesh.voxel_size),
                         aabb=[[-0.5] * 3, [0.5] * 3], decimation_target=decimation,
-                        texture_size=texture_size, remesh=True, remesh_band=1, remesh_project=0,
+                        texture_size=texture_size, remesh=True, remesh_band=1, remesh_project=remesh_project,
                         use_tqdm=False, **chart_kwargs)
                 finally:
                     if bvh_env is None:
@@ -339,7 +342,7 @@ class Engine:
         return {
             "output": str(output),
             "params": {"pipeline": pipeline, "seed": seed, "steps": steps, "texture_size": texture_size,
-                       "decimation": decimation, "max_chart_faces": max_chart_faces, "normal_map": normal_map, "remove_hidden": remove_hidden, "one_sided": one_sided,
+                       "decimation": decimation, "max_chart_faces": max_chart_faces, "normal_map": normal_map, "remove_hidden": remove_hidden, "one_sided": one_sided, "remesh_project": remesh_project,
                        "bvh": bvh_used, "texture_fill": texture_fill,
                        "stream": self.stream, "profile": self.profile,
                        "rembg": self.rembg, "rembg_dtype": self.rembg_dtype},

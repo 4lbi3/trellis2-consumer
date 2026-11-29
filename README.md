@@ -116,6 +116,7 @@ python preview_glb.py OUT.glb OUT_preview.png      # 4 views, no OpenGL needed
 | `--normal-map` / `--no-normal-map` | default on | bake the full-resolution surface into a normal map (below) |
 | `--remove-hidden` / `--no-remove-hidden` | default on | drop the inner surface built by remeshing, never seen from outside (below) |
 | `--one-sided-remesh` / `--no-one-sided-remesh` | default off | remesh only the outer side of the band: no inner surface inside thick parts (below) |
+| `--remesh-project F` | 0 (default) to 1 | move the remeshed surface back from its one-voxel offset onto the extracted surface (below) |
 | `--bvh` | `gpu` (default), `cpu` | export closest-point queries: MIT cubvh on the GPU, or libigl on the CPU (previous behavior; also `TRELLIS_BVH=cpu`) (below) |
 | `--texture-fill` | `gpu` (default), `telea` | fill of the texels outside the UV charts; `telea` = OpenCV inpainting (previous behavior) (below) |
 | `--seed`, `--steps` | 42, 12 | |
@@ -162,6 +163,7 @@ Without `--auth`, anyone who can reach the port can generate: bind to `0.0.0.0` 
 | `patches/cumesh-04`, `cubvh-01` | `cuBVH` on the GPU with the MIT cubvh (built separately, optional), libigl as fallback; MSVC include order | export time (below) |
 | `patches/trellis2-09` | texels outside the UV charts filled on the GPU instead of OpenCV's Telea inpainting | export time (below) |
 | `patches/cumesh-05`, `trellis2-10` | one-sided remesh (`--one-sided-remesh`): no inner surface inside thick parts | face budget (below) |
+| `patches/cumesh-06` | remesh projection (`--remesh-project`) that never flips or collapses a face | accuracy (below) |
 | `shims/nvdiffrast` | `rasterize`/`interpolate` in pure PyTorch | no HIP port of nvdiffrast's rasterizer, its GL backend needs EGL; non-commercial license |
 | `shims/streaming_models.py` | weight streaming (below) | memory on integrated GPUs |
 | `engine.py` (used by `generate.py` and `app.py`) | per-pipeline model selection, frozen weights, chunked FP32 LayerNorm, `malloc_trim` | memory |
@@ -281,6 +283,33 @@ For low-poly assets `512` is usually enough: the extra detail of `1024` is mostl
 simplification. Generation time depends on the object: objects that fill more of the volume produce
 more voxels, and the cost of the attention layers grows faster than linearly with their number.
 
+### Remesh offset
+
+The remesh extracts the surface one voxel outside the extracted one (1/512 of the object at `512`):
+measured from the GLB, the mean distance to the extracted surface is 0.9–1.0 voxel, against 0.02–0.2
+without remeshing. Thin parts get two voxels thicker and edges round off by one voxel.
+
+`--remesh-project F` moves every remeshed vertex the fraction F of the way to its closest point on the
+extracted surface, as TRELLIS.2's `remesh_project` does (its own example uses 0). The projection is
+guarded (`patches/cumesh-06`): where it would flip a face or shrink it below 10% of its area, as in
+concave folds and across thin parts, the step of that face's vertices is halved, up to four times.
+That cuts flipped faces by about ten times (0.06% → 0.004% on the boots at 0.9) and leaves none
+collapsed.
+
+Use it with `--one-sided-remesh`. With the two-sided remesh both offset surfaces are pulled onto the
+same surface: 6–19% of the GLB lies on top of another layer and fewer faces are visible.
+
+| `512`, one-sided + hidden removal | mean offset (voxels), 20k / 200k faces | visible original → GLB, p95 | visible faces |
+|---|---|---|---|
+| bust, F = 0 / 0.5 / 0.9 | 0.87 / 0.40 / 0.22 — 0.99 / 0.49 / 0.10 | 1.43 / 0.94 / 0.58 — 1.14 / 0.62 / 0.21 | 98 / 97 / 97% — 97 / 98 / 98% |
+| bowl, F = 0 / 0.5 / 0.9 | 0.99 / 0.48 / 0.13 — 1.00 / 0.50 / 0.10 | 1.21 / 0.72 / 0.32 — 1.05 / 0.54 / 0.14 | 100% — 100% |
+| boots, F = 0 / 0.5 / 0.9 | 0.99 / 0.64 / 0.51 — 1.01 / 0.52 / 0.15 | 2.12 / 1.66 / 1.61 — 1.45 / 0.98 / 0.65 | 75 / 76 / 75% — 56 / 66 / 70% |
+
+The surface follows the extracted one more closely, facets included: the angle between GLB faces and the
+extracted surface grows by up to 1.2° on average (bust, boots; not on the bowl). Where thin parts
+collapse onto one surface the welded mesh has more non-manifold edges (boots at 200k: 795 → 1,653). F = 1 is not recommended: on the boots
+11% of the GLB ends up on top of another layer. The default stays 0.
+
 ### Export on the GPU
 
 The export asks two questions millions of times about the full-resolution mesh: how far a point is from
@@ -368,6 +397,7 @@ own license). This is not legal advice: check for your own use case. Model weigh
 - Verified only on a Radeon 780M and an RTX 3060 Laptop GPU (WSL2 and native Windows); other AMD GPUs
   need a different `GPU_ARCH`. AMD on Windows is not supported.
 - `1536_cascade` untested. No preview/video rendering (nvdiffrec not included).
+- `--remesh-project` is verified on three objects at `512` on an RTX 3060 (CUDA) only.
 - Hidden-surface removal is verified on views from outside (orthographic, 162 directions) on four
   objects; a camera placed inside an object can see the holes it leaves.
 - `--one-sided-remesh` is tuned and verified at `512`; at `1024_cascade` it is slow and gains little.

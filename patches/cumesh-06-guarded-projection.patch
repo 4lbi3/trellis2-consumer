@@ -1,0 +1,47 @@
+diff --git a/cumesh/remeshing.py b/cumesh/remeshing.py
+index 965da06..e14a599 100644
+--- a/cumesh/remeshing.py
++++ b/cumesh/remeshing.py
+@@ -260,6 +260,39 @@ def remesh_narrow_band_dc(
+         
+         orig_tri_verts = vertices[faces[face_id.long()]] # (N_new, 3, 3)
+         projected_verts = (orig_tri_verts * uvw.unsqueeze(-1)).sum(dim=1)
+-        mesh_vertices -= project_back * (mesh_vertices - projected_verts)
++        mesh_vertices, stats = _guarded_projection(mesh_vertices, mesh_triangles, projected_verts, project_back)
++        if verbose:
++            print(f"Projection: {stats}")
++        remesh_narrow_band_dc.last_projection_stats = stats
++
++    return mesh_vertices, mesh_triangles.int()
++
+ 
+-    return mesh_vertices, mesh_triangles.int()
+\ No newline at end of file
++def _guarded_projection(v, f, target, factor, max_halvings=4, min_area_ratio=0.1):
++    """Move the vertices `factor` of the way to `target`, but never so far that a face flips or shrinks
++    below `min_area_ratio` of its area: in concave folds and across thin parts the closest points of
++    neighbouring vertices can lie on opposite sides. The step of the vertices of such faces is halved
++    (up to `max_halvings` times, then they stay where they are)."""
++    f = f.long()
++    def normals(x):
++        return torch.linalg.cross(x[f[:, 1]] - x[f[:, 0]], x[f[:, 2]] - x[f[:, 0]], dim=-1)
++    n0 = normals(v)
++    a0 = n0.norm(dim=1)
++    t = torch.full((v.shape[0],), float(factor), device=v.device)
++    delta = target - v
++    reduced = torch.zeros(v.shape[0], dtype=torch.bool, device=v.device)
++    for it in range(max_halvings + 1):
++        nv = v + t[:, None] * delta
++        n1 = normals(nv)
++        bad = ((n0 * n1).sum(dim=1) <= 0) | (n1.norm(dim=1) < min_area_ratio * a0)
++        n_bad = int(bad.sum())
++        if n_bad == 0:
++            break
++        bv = torch.zeros(v.shape[0], dtype=torch.bool, device=v.device)
++        bv[f[bad].reshape(-1)] = True
++        reduced |= bv
++        t = torch.where(bv, t * 0.5 if it < max_halvings - 1 else torch.zeros_like(t), t)
++    else:
++        nv = v + t[:, None] * delta
++    return nv, {"factor": float(factor), "vertices_reduced": int(reduced.sum()), "vertices": int(v.shape[0]),
++                "bad_faces_left": n_bad}
