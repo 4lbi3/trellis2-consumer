@@ -14,6 +14,11 @@ if (-not ($env:PATH -split ";" | Where-Object { $_ -eq $scripts })) {
 # Attention: PyTorch SDPA (native flash/memory-efficient kernels), no flash-attn build needed
 $env:ATTN_BACKEND = "sdpa"; $env:SPARSE_ATTN_BACKEND = "sdpa"; $env:SPARSE_CONV_BACKEND = "flex_gemm"
 $env:TRELLIS_SDPA_CHUNK_ELEMS = "1099511627776"
+# Caching allocator (allocation only, no change to the math). Expandable segments are not supported
+# on Windows; engine.py caps the allocator below the VRAM (the driver would page to RAM), and with the
+# cap these return cached blocks early and keep large blocks whole, so the 1024 decoders of large
+# objects fit (bonsai at 1024: fails at 5.0 GiB without them, fits with them).
+if (-not $env:PYTORCH_CUDA_ALLOC_CONF) { $env:PYTORCH_CUDA_ALLOC_CONF = "garbage_collection_threshold:0.8,max_split_size_mb:256" }
 if (-not $env:HF_HOME) { $env:HF_HOME = Join-Path $env:USERPROFILE ".cache\huggingface" }
 $env:TRITON_CACHE_DIR = Join-Path $Root "cache\triton"
 $env:FLEX_GEMM_AUTOTUNE_CACHE_PATH = Join-Path $Root "cache\flex_gemm_autotune.json"

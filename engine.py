@@ -11,7 +11,11 @@ Memory optimizations (all lossless):
   (shims/streaming_models.py);
 - requires_grad_(False) on every weight (FlexGEMM otherwise builds backward neighbour maps);
 - chunked FP32 LayerNorm for large 2-D tensors;
+- lean VAE decoders (shims/lean_decoder.py): row-blocked MLP and output head, in-place activations
+  and residuals, inputs and weights released as soon as they are dead; same values, the texture
+  decoders' peak on a large object at 1024 drops from 8.5 to 4.6 GiB, with bitwise-equal output;
 - release_memory() (gc + empty_cache + malloc_trim) after loading and after every stage;
+- on native Windows and WSL2, the caching allocator is capped below the VRAM (limit_gpu_memory);
 - patches that free decoder, export and CuMesh remeshing intermediates (patches/);
 - everything under torch.no_grad(), no preview rendering, direct GLB export.
 """
@@ -53,6 +57,62 @@ def _malloc_trim():
 
 
 _MALLOC_TRIM = _malloc_trim()
+
+
+def _driver_pages_to_ram():
+    """True where the NVIDIA driver (WDDM: native Windows, WSL2) does not fail an allocation when the
+    VRAM is full but pages GPU memory to system RAM."""
+    if torch.version.hip is not None or not torch.cuda.is_available():
+        return False
+    if sys.platform == "win32":
+        return True
+    try:
+        return "microsoft" in Path("/proc/version").read_text().lower()
+    except OSError:
+        return False
+
+
+def limit_gpu_memory():
+    """Cap the PyTorch caching allocator below the physical VRAM where the driver pages to RAM.
+
+    On native Windows and WSL2 a cudaMalloc beyond the VRAM succeeds and the memory is paged to system
+    RAM, so the caching allocator never sees an out-of-memory error and never returns its cached free
+    blocks: reserved memory grows past the VRAM and the run gets many times slower (a 1024 generation
+    of a complex object on a 6 GB laptop took 50+ minutes). With a cap the allocator frees its cache and
+    retries when it reaches the limit, as it does on Linux when the VRAM is full. The cap leaves
+    TRELLIS_GPU_RESERVE_GIB (default 1.0) for the CUDA context and the export's non-PyTorch buffers
+    (CuMesh, cubvh); TRELLIS_GPU_RESERVE_GIB=-1 disables it. Allocation only, no change to the math."""
+    reserve = float(os.environ.get("TRELLIS_GPU_RESERVE_GIB", "1.0"))
+    if reserve < 0 or not _driver_pages_to_ram():
+        return None
+    total = torch.cuda.get_device_properties(0).total_memory
+    fraction = max(0.1, (total - reserve * 2**30) / total)
+    torch.cuda.set_per_process_memory_fraction(fraction)
+    return round(fraction * total / 2**30, 2)
+
+
+def _expandable_segments():
+    conf = os.environ.get("PYTORCH_CUDA_ALLOC_CONF", os.environ.get("PYTORCH_ALLOC_CONF", ""))
+    return "expandable_segments:true" in conf.replace(" ", "").lower()
+
+
+class plain_segments_where_paged:
+    """Export under WSL2 with expandable segments: switch new allocations to plain cudaMalloc segments.
+
+    The export also allocates outside PyTorch (CuMesh, the cubvh BVH: ~1-1.5 GiB on a 22M-face mesh).
+    When the VRAM is full there, WSL2 answers the growth of an expandable segment with "device not
+    ready" (the run aborts), while a plain cudaMalloc is paged to RAM (slower, but it completes)."""
+
+    def __enter__(self):
+        self.active = _driver_pages_to_ram() and _expandable_segments()
+        if self.active:
+            torch.cuda.empty_cache()
+            torch.cuda.memory._set_allocator_settings("expandable_segments:False")
+
+    def __exit__(self, *exc):
+        if self.active:
+            torch.cuda.empty_cache()
+            torch.cuda.memory._set_allocator_settings("expandable_segments:True")
 
 
 def release_memory():
@@ -214,6 +274,14 @@ class Engine:
             original = LayerNorm32.forward
             LayerNorm32.forward = lambda self, x: chunked_layer_norm(self, x, original)
             LayerNorm32._chunked = True
+        if chunk_norm:
+            # same decoder outputs with a much lower peak at 1024 (shims/lean_decoder.py)
+            import lean_decoder
+            lean_decoder.install()
+
+        self.gpu_limit_gib = limit_gpu_memory()
+        if verbose and self.gpu_limit_gib:
+            print(f"[engine] GPU memory capped at {self.gpu_limit_gib} GiB (the driver would page to RAM)")
 
         self.session = Path(session) if session else ROOT / "runs" / time.strftime("%Y%m%d-%H%M%S")
         snap, cfg_path = build_config(self.pipelines, profile == "low-vram", self.session, rembg)
@@ -255,6 +323,9 @@ class Engine:
             # all-gpu: moves every model to the GPU; low-vram: only sets the device, the pipeline
             # moves each model to the GPU while it runs.
             pipe.cuda()
+        if chunk_norm:
+            import lean_decoder
+            lean_decoder.install_pipeline(pipe)
         self.pipe = pipe
         self.load_row = self.timer.rows[-1]
 
@@ -292,7 +363,7 @@ class Engine:
                                      sparse_structure_sampler_params=sampler, shape_slat_sampler_params=sampler,
                                      tex_slat_sampler_params=sampler)[0]
             del image
-            with timer("export_glb"):
+            with timer("export_glb"), plain_segments_where_paged():
                 # needs patches/trellis2-06 + cumesh-03; older builds keep the original unwrapping
                 glb_params = inspect.signature(o_voxel.postprocess.to_glb).parameters
                 chart_kwargs = {"mesh_cluster_max_faces": max_chart_faces} if "mesh_cluster_max_faces" in glb_params else {}
@@ -314,8 +385,12 @@ class Engine:
                     os.environ["TRELLIS_BVH"] = bvh
                 try:
                     bvh_used = cumesh.bvh.backend() if hasattr(cumesh.bvh, "backend") else "cpu"
+                    # to_glb copies the mesh to the GPU itself and keeps its own cleaned copy from
+                    # there on: the decoder output can wait in RAM (an exact copy; 0.4 GiB at 22M faces)
+                    vertices, faces = mesh.vertices.cpu(), mesh.faces.cpu()
+                    mesh.vertices = mesh.faces = None
                     glb = o_voxel.postprocess.to_glb(
-                        vertices=mesh.vertices, faces=mesh.faces, attr_volume=mesh.attrs, coords=mesh.coords,
+                        vertices=vertices, faces=faces, attr_volume=mesh.attrs, coords=mesh.coords,
                         attr_layout=self.pipe.pbr_attr_layout, grid_size=round(1 / mesh.voxel_size),
                         aabb=[[-0.5] * 3, [0.5] * 3], decimation_target=decimation,
                         texture_size=texture_size, remesh=True, remesh_band=1, remesh_project=0,
@@ -337,7 +412,7 @@ class Engine:
                        "bvh": bvh_used, "texture_fill": texture_fill,
                        "stream": self.stream, "profile": self.profile,
                        "rembg": self.rembg, "rembg_dtype": self.rembg_dtype},
-            "device": torch.cuda.get_device_name(0), "torch": torch.__version__,
+            "device": torch.cuda.get_device_name(0), "torch": torch.__version__, "gpu_limit_gib": self.gpu_limit_gib,
             "stages": timer.rows, "total_seconds": round(sum(r["seconds"] for r in timer.rows), 1),
             "stream_loads": [{"model": n, "seconds": s, "gib": g}
                              for n, s, g in (self._streaming.STATS if self.stream else [])],
