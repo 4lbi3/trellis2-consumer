@@ -46,6 +46,8 @@ SOURCES=(
   "TRELLIS.2|https://github.com/microsoft/TRELLIS.2.git|75fbf0183001ed9876c8dbb35de6b68552ee08bd|trellis2-"
   "CuMesh|https://github.com/JeffreyXiang/CuMesh.git|12289e1062f0603f2f0d0771b02e1395d247f26f|cumesh-"
   "FlexGEMM|https://github.com/JeffreyXiang/FlexGEMM.git|6dd94a859c26ee8246888502eada3dd8ad85532e|flexgemm-"
+  # MIT cubvh (GPU BVH for the export; its NVIDIA research-only code was replaced in PR #34, ROCm port)
+  "cubvh|https://github.com/ashawkey/cubvh.git|de1badf89b54975d407c42a02a47d41fa149e486|cubvh-"
 )
 UTILS3D="git+https://github.com/EasternJournalist/utils3d.git@9a4eb15e4021b67b12c460c7057d642626897ec8"
 
@@ -95,7 +97,9 @@ for spec in "${SOURCES[@]}"; do
   git -C "$dir" clean -q -fd
   git -C "$dir" submodule update -q --init --recursive --force
   for p in "$ROOT"/patches/"$prefix"*.patch; do
-    git -C "$dir" apply "$p" && echo "   applied: $(basename "$p")"
+    [ -e "$p" ] || continue
+    git -C "$dir" apply "$p"   # a patch that does not apply stops the setup (set -e)
+    echo "   applied: $(basename "$p")"
   done
 done
 
@@ -109,6 +113,13 @@ for name in CuMesh FlexGEMM TRELLIS.2/o-voxel; do
   rm -rf "$SRC/$name/build" "$SRC/$name"/*.egg-info
   uv pip install -q -p "$PY" --no-build-isolation --reinstall --no-deps --no-cache "$SRC/$name"
 done
+# Optional: without it the export runs its closest-point queries on the CPU (libigl), same result, slower
+echo "   cubvh"
+rm -rf "$SRC/cubvh/build" "$SRC/cubvh"/*.egg-info
+if ! uv pip install -q -p "$PY" --no-build-isolation --reinstall --no-deps --no-cache "$SRC/cubvh"; then
+  uv pip uninstall -q -p "$PY" cubvh 2>/dev/null || true
+  echo "   WARNING: cubvh did not build: the export will use libigl on the CPU (same result, slower)" >&2
+fi
 
 step "import paths (nvdiffrast/BVH/streaming shims + TRELLIS.2)"
 SITE="$("$PY" -c 'import site; print(site.getsitepackages()[0])')"

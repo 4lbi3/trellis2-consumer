@@ -28,7 +28,9 @@ $Utils3d = "git+https://github.com/EasternJournalist/utils3d.git@9a4eb15e4021b67
 $Sources = @(
     @{ Name = "TRELLIS.2"; Url = "https://github.com/microsoft/TRELLIS.2.git"; Commit = "75fbf0183001ed9876c8dbb35de6b68552ee08bd"; Prefix = "trellis2-" },
     @{ Name = "CuMesh"; Url = "https://github.com/JeffreyXiang/CuMesh.git"; Commit = "12289e1062f0603f2f0d0771b02e1395d247f26f"; Prefix = "cumesh-" },
-    @{ Name = "FlexGEMM"; Url = "https://github.com/JeffreyXiang/FlexGEMM.git"; Commit = "6dd94a859c26ee8246888502eada3dd8ad85532e"; Prefix = "flexgemm-" }
+    @{ Name = "FlexGEMM"; Url = "https://github.com/JeffreyXiang/FlexGEMM.git"; Commit = "6dd94a859c26ee8246888502eada3dd8ad85532e"; Prefix = "flexgemm-" },
+    # MIT cubvh (GPU BVH for the export; its NVIDIA research-only code was replaced in PR #34)
+    @{ Name = "cubvh"; Url = "https://github.com/ashawkey/cubvh.git"; Commit = "de1badf89b54975d407c42a02a47d41fa149e486"; Prefix = "cubvh-" }
 )
 
 function Step($msg) { Write-Host ""; Write-Host "==> $msg" }
@@ -94,7 +96,8 @@ foreach ($s in $Sources) {
 }
 
 Step "building CUDA extensions for $Arch with $Vs (a few minutes)"
-foreach ($name in @("CuMesh", "FlexGEMM", "TRELLIS.2\o-voxel")) {
+# cubvh is optional: without it the export runs its closest-point queries on the CPU (libigl), same result
+foreach ($name in @("CuMesh", "FlexGEMM", "TRELLIS.2\o-voxel", "cubvh")) {
     Write-Host "   $name"
     $dir = Join-Path $Src $name
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $dir "build")
@@ -109,7 +112,13 @@ foreach ($name in @("CuMesh", "FlexGEMM", "TRELLIS.2\o-voxel")) {
     $ErrorActionPreference = "Continue"
     cmd /c $cmd
     $ErrorActionPreference = "Stop"
-    if ($LASTEXITCODE -ne 0) { throw "build of $name failed" }
+    if ($LASTEXITCODE -ne 0) {
+        if ($name -ne "cubvh") { throw "build of $name failed" }
+        $ErrorActionPreference = "Continue"
+        & uv pip uninstall -q -p $Py cubvh 2>&1 | Out-Null
+        $ErrorActionPreference = "Stop"
+        Write-Warning "cubvh did not build: the export will use libigl on the CPU (same result, slower)"
+    }
 }
 
 Step "import paths (nvdiffrast/BVH/streaming shims + TRELLIS.2)"

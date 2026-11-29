@@ -1,0 +1,84 @@
+diff --git a/cumesh/bvh.py b/cumesh/bvh.py
+index 94f83e7..7539dbe 100644
+--- a/cumesh/bvh.py
++++ b/cumesh/bvh.py
+@@ -1,10 +1,15 @@
+-"""cuBVH built on libigl (MPL-2.0) instead of cubvh (NVIDIA research-only license).
++"""cuBVH without the cubvh bundled in CuMesh (derived from instant-ngp, NVIDIA research-only license).
+ 
+-Implements only unsigned_distance(positions, return_uvw), the single query TRELLIS.2 uses, with the
+-same semantics as cubvh (verified on ~8M real queries: distances identical within 6e-8).
++Two implementations of unsigned_distance(positions, return_uvw), the single query TRELLIS.2 uses:
++- GpuBVH (default): the MIT cubvh (github.com/ashawkey/cubvh, whose NVIDIA research code was
++  replaced in PR #34), built as a separate package, on the GPU;
++- IglBVH: libigl (MPL-2.0) on the CPU, same semantics (verified on ~8M real queries: distances
++  identical within 6e-8). Used with TRELLIS_BVH=cpu or when cubvh is not installed.
++cuBVH(vertices, triangles) picks one at every call, so the environment variable can change at runtime.
+ """
+ import os
+ import time
++import warnings
+ 
+ import numpy as np
+ import torch
+@@ -75,4 +80,59 @@ class IglBVH:
+         raise NotImplementedError("IglBVH: signed_distance is not used by TRELLIS.2")
+ 
+ 
+-cuBVH = IglBVH
++
++class GpuBVH:
++    """MIT cubvh on the GPU: same outputs as IglBVH (float32 distances, int64 face ids, float32
++    barycentric weights) on the device of the input points. Distances match libigl to float32
++    precision; the closest face can differ only where two faces are equally close."""
++
++    def __init__(self, vertices, triangles):
++        import cubvh
++        self.n_vertices, self.n_faces = len(vertices), len(triangles)
++        t0 = time.perf_counter()
++        self.impl = cubvh.cuBVH(vertices, triangles)
++        torch.cuda.synchronize()
++        self.build_seconds = time.perf_counter() - t0
++
++    def unsigned_distance(self, positions, return_uvw=False):
++        device = positions.device if torch.is_tensor(positions) else torch.device("cuda")
++        pos = torch.as_tensor(positions).detach().float()
++        t0 = time.perf_counter()
++        distances, face_id, uvw = self.impl.unsigned_distance(pos, return_uvw=return_uvw)
++        torch.cuda.synchronize()
++        STATS.append((self.n_vertices, self.n_faces, pos[..., 0].numel(), time.perf_counter() - t0))
++        distances, face_id = distances.float().to(device), face_id.long().to(device)
++        if uvw is not None:
++            uvw = uvw.float().to(device)
++        return distances, face_id, uvw
++
++    def ray_trace(self, *args, **kwargs):
++        raise NotImplementedError("GpuBVH: ray_trace is not used by TRELLIS.2")
++
++    def signed_distance(self, *args, **kwargs):
++        raise NotImplementedError("GpuBVH: signed_distance is not used by TRELLIS.2")
++
++
++_cubvh_error = None
++
++
++def backend():
++    """'gpu' (MIT cubvh) unless TRELLIS_BVH=cpu or cubvh does not import, otherwise 'cpu' (libigl)."""
++    global _cubvh_error
++    want = os.environ.get("TRELLIS_BVH", "gpu").strip().lower()
++    if want not in ("gpu", "cpu"):
++        raise ValueError(f"TRELLIS_BVH must be gpu or cpu, not {want!r}")
++    if want == "cpu":
++        return "cpu"
++    if _cubvh_error is None:
++        try:
++            import cubvh  # noqa: F401
++            _cubvh_error = ""
++        except Exception as e:  # not built (setup falls back to libigl) or broken build
++            _cubvh_error = f"{type(e).__name__}: {e}"
++            warnings.warn(f"cubvh unavailable ({_cubvh_error}): BVH on the CPU (libigl)")
++    return "gpu" if not _cubvh_error else "cpu"
++
++
++def cuBVH(vertices, triangles):
++    return (GpuBVH if backend() == "gpu" else IglBVH)(vertices, triangles)

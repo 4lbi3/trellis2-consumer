@@ -36,6 +36,12 @@ def main():
     ap.add_argument("--remove-hidden", action=argparse.BooleanOptionalAction, default=True,
                     help="drop the inner surface that remeshing builds inside thick parts, never seen from "
                          "outside, before the final simplification (default)")
+    ap.add_argument("--bvh", default=None, choices=["gpu", "cpu"],
+                    help="closest-point queries of the export: gpu = MIT cubvh (default), cpu = libigl "
+                         "(the previous behavior; also used when cubvh is not installed)")
+    ap.add_argument("--texture-fill", default="gpu", choices=["gpu", "telea"],
+                    help="fill of the texels outside the UV charts: gpu (default) or telea = cv2.inpaint "
+                         "(the previous behavior); the texels on the surface are the same with both")
     ap.add_argument("--no-chunk-norm", action="store_true")
     ap.add_argument("--rembg", default="birefnet", choices=sorted(REMBG),
                     help="birefnet = MIT (default); rmbg2 = RMBG-2.0, non-commercial use only")
@@ -52,7 +58,7 @@ def main():
           f"| models: {sorted(engine.pipe.models)}")
     report = engine.generate(args.image, args.output, pipeline=args.pipeline, seed=args.seed, steps=args.steps,
                              texture_size=args.texture_size, decimation=args.decimation, normal_map=args.normal_map,
-                             remove_hidden=args.remove_hidden,
+                             remove_hidden=args.remove_hidden, bvh=args.bvh, texture_fill=args.texture_fill,
                              **({} if args.max_chart_faces is None else {"max_chart_faces": args.max_chart_faces}))
     report = {"image": args.image, **report, "args": vars(args)}
     report["stages"] = [engine.load_row] + report["stages"]

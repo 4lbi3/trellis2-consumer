@@ -1,0 +1,90 @@
+diff --git a/o-voxel/o_voxel/postprocess.py b/o-voxel/o_voxel/postprocess.py
+index 4d523db..625a470 100644
+--- a/o-voxel/o_voxel/postprocess.py
++++ b/o-voxel/o_voxel/postprocess.py
+@@ -22,6 +22,41 @@ def _vertex_normals(vertices, faces):
+     return torch.nn.functional.normalize(vn, dim=-1)
+ 
+ 
++def fill_texture_gpu(img, valid, iterations=16):
++    """Fill the texels outside the UV charts (valid=False) on the GPU, replacing cv2.inpaint (Telea).
++
++    `iterations` steps of 3x3 growth (each new texel = mean of its valid neighbours) extend the charts
++    by 16 texels, then push-pull fills the rest: a pyramid of valid-weighted averages pulled back up
++    with bilinear interpolation. Texels inside the charts are returned unchanged (bit-identical).
++    img: (H, W) or (H, W, C) uint8 array; valid: (H, W) bool array. Returns an array like img.
++    """
++    F = torch.nn.functional
++    x = torch.from_numpy(np.ascontiguousarray(img)).cuda().float()
++    x = x[None, None] if x.ndim == 2 else x.permute(2, 0, 1)[None]
++    w = torch.from_numpy(np.ascontiguousarray(valid)).cuda().float()[None, None]
++    for _ in range(iterations):
++        cnt = F.avg_pool2d(w, 3, 1, 1, count_include_pad=True) * 9
++        total = F.avg_pool2d(x * w, 3, 1, 1, count_include_pad=True) * 9
++        grow = (w == 0) & (cnt > 0.5)
++        x = torch.where(grow, total / cnt.clamp(min=1), x)
++        w = torch.where(grow, torch.ones_like(w), w)
++    x = x.round().clamp(0, 255)
++    levels = [(x, w)]
++    while min(x.shape[-2:]) > 1:
++        xs = F.avg_pool2d(x * w, 2, ceil_mode=True)
++        ws = F.avg_pool2d(w, 2, ceil_mode=True)
++        x = torch.where(ws > 0, xs / ws.clamp(min=1e-8), torch.zeros_like(xs))
++        w = (ws > 0).float()
++        levels.append((x, w))
++    filled = levels[-1][0]
++    for x, w in reversed(levels[:-1]):
++        up = F.interpolate(filled, size=x.shape[-2:], mode="bilinear", align_corners=False)
++        filled = torch.where(w > 0, x, up)
++    out = filled.round().clamp(0, 255).to(torch.uint8)
++    out = out[0, 0] if img.ndim == 2 else out[0].permute(1, 2, 0)
++    return out.cpu().numpy()
++
++
+ def _hidden_faces(vertices, faces, orig_vertices, orig_faces, grid=512, thin=1 / 32, close=2, view_subdiv=2,
+                   view_res=1024):
+     """Faces of a remeshed surface that face the inside of thick parts or enclosed cavities and are never
+@@ -160,6 +195,7 @@ def to_glb(
+     use_tqdm: bool = False,
+     normal_map: bool = False,
+     remove_hidden: bool = False,
++    texture_fill: str = "gpu",
+ ):
+     """
+     Convert an extracted mesh to a GLB file.
+@@ -192,6 +228,8 @@ def to_glb(
+         normal_map: also bake a tangent-space normal map of the original (full-resolution) surface and
+             export vertex tangents, so a strongly decimated mesh keeps the fine geometric detail
+         use_tqdm: whether to use tqdm to display progress bar
++        texture_fill: how the texels outside the UV charts are filled: "gpu" (fill_texture_gpu) or
++            "telea" (cv2.inpaint, the original); the texels inside the charts are the same with both
+     """
+     # --- Input Normalization (AABB, Voxel Size, Grid Size) ---
+     if isinstance(aabb, (list, tuple)):
+@@ -469,13 +507,20 @@ def to_glb(
+     alpha_mode = 'OPAQUE'
+     
+     # Inpainting: fill gaps (dilation) to prevent black seams at UV boundaries
+-    mask_inv = (~mask).astype(np.uint8)
+-    base_color = cv2.inpaint(base_color, mask_inv, 3, cv2.INPAINT_TELEA)
+-    metallic = cv2.inpaint(metallic, mask_inv, 1, cv2.INPAINT_TELEA)[..., None]
+-    roughness = cv2.inpaint(roughness, mask_inv, 1, cv2.INPAINT_TELEA)[..., None]
+-    alpha = cv2.inpaint(alpha, mask_inv, 1, cv2.INPAINT_TELEA)[..., None]
++    if texture_fill == "gpu":
++        # like cv2.inpaint, a single-channel (H, W, 1) image comes back as (H, W)
++        fill = lambda img, radius: fill_texture_gpu(img[..., 0] if img.ndim == 3 and img.shape[2] == 1 else img, mask)
++    elif texture_fill == "telea":
++        mask_inv = (~mask).astype(np.uint8)
++        fill = lambda img, radius: cv2.inpaint(img, mask_inv, radius, cv2.INPAINT_TELEA)
++    else:
++        raise ValueError(f"texture_fill must be 'gpu' or 'telea', not {texture_fill!r}")
++    base_color = fill(base_color, 3)
++    metallic = fill(metallic, 1)[..., None]
++    roughness = fill(roughness, 1)[..., None]
++    alpha = fill(alpha, 1)[..., None]
+     if normal_tex is not None:
+-        normal_tex = cv2.inpaint(normal_tex, mask_inv, 3, cv2.INPAINT_TELEA)
++        normal_tex = fill(normal_tex, 3)
+     
+     # Create PBR material
+     # Standard PBR packs Metallic and Roughness into Blue and Green channels

@@ -1,0 +1,13 @@
+diff --git a/src/api_gpu.cu b/src/api_gpu.cu
+index a561efa..82f8fc8 100644
+--- a/src/api_gpu.cu
++++ b/src/api_gpu.cu
+@@ -1,3 +1,8 @@
++#if defined(_MSC_VER) && !defined(USE_ROCM)
++// MSVC: Thrust first. After PyTorch's headers (a global `using namespace` that brings in c10::cuda)
++// MSVC finds `cuda::` ambiguous inside Thrust (error C2872).
++#include <gpu/spcumc.cuh>
++#endif
+ #include <gpu/api_gpu.h>
+ #include <gpu/common.h>
+ #include <gpu/bvh.cuh>

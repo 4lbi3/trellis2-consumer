@@ -39,7 +39,7 @@ PIPELINE_HELP = {
 
 def make_generate(engine, out_root):
     def generate(image, pipeline, seed, randomize, steps, texture_size, decimation, normal_map, remove_hidden,
-                 progress=gr.Progress(track_tqdm=True)):
+                 export_device, progress=gr.Progress(track_tqdm=True)):
         if image is None:
             raise gr.Error("Upload an image first.")
         if randomize:
@@ -58,7 +58,9 @@ def make_generate(engine, out_root):
         report = engine.generate(processed, job / "model.glb", pipeline=pipeline, seed=int(seed),
                                  steps=int(steps), texture_size=int(texture_size),
                                  decimation=int(decimation), normal_map=bool(normal_map),
-                                 remove_hidden=bool(remove_hidden), preprocessed=True)
+                                 remove_hidden=bool(remove_hidden), preprocessed=True,
+                                 bvh=None if export_device == "gpu" else "cpu",
+                                 texture_fill="gpu" if export_device == "gpu" else "telea")
         report["stages"] = timer.rows + report["stages"]
         report["total_seconds"] = round(sum(r["seconds"] for r in report["stages"]), 1)
         (job / "report.json").write_text(json.dumps(report, indent=1))
@@ -77,7 +79,8 @@ def summary(report):
              f"seed {p.get('seed', '?')} · texture {p.get('texture_size', '?')} · "
              f"{p.get('decimation', '?')} faces target"
              + (" · normal map" if p.get('normal_map') else "")
-             + (" · hidden faces dropped" if p.get('remove_hidden') else ""),
+             + (" · hidden faces dropped" if p.get('remove_hidden') else "")
+             + (f" · export BVH {p['bvh']}, texture fill {p['texture_fill']}" if p.get('bvh') else ""),
              "", "| Stage | Seconds | GPU peak (GiB) | Process RAM (GiB) |", "|---|---|---|---|"]
     for r in report.get("stages", []):
         lines.append(f"| {r['stage']} | {r['seconds']} | {r['peak_alloc_gib']} | {r['rss_now_gib']} |")
@@ -165,6 +168,9 @@ def build_ui(engine, out_root, gallery_dirs):
                                                 info="Faces never seen from outside; the budget goes to the visible surface")
                     with gr.Accordion("Advanced", open=False):
                         steps = gr.Slider(4, 50, value=12, step=1, label="Sampling steps (all stages)")
+                        export_device = gr.Radio([("GPU (faster)", "gpu"), ("CPU (previous behavior)", "cpu")],
+                                                 value="gpu", label="Export: closest-point queries and texture fill",
+                                                 info="Same surface; CPU = libigl + cv2 inpainting")
                     run = gr.Button("Generate", variant="primary")
                 with gr.Column(scale=2):
                     with gr.Row():
@@ -175,7 +181,7 @@ def build_ui(engine, out_root, gallery_dirs):
                                        clear_color=(0.92, 0.92, 0.92, 1.0))
                     download = gr.File(label="Download GLB", interactive=False)
             run.click(generate, [image, pipeline, seed, randomize, steps, texture, decimation, normal_map,
-                       remove_hidden],
+                       remove_hidden, export_device],
                       [processed, model, download, stats, seed])
 
         with gr.Tab("Gallery") as gallery_tab:

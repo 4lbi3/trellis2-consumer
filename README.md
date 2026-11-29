@@ -25,6 +25,9 @@ from 3:47 to 3:17. The WSL2 and Windows runs alternated on the same machine: sam
 at 512 on the 780M, and a large one (a pair of tall boots) 41 minutes at 1024 with a GPU peak of
 6.7 GiB. On the laptop the sampling time varies by up to 2× between runs because of thermal throttling
 (GPU at 88–93 °C) and other programs using the GPU. Without streaming the same 512 generation used 17.4 GB of RAM and 40 s of loading (now 6 s).
+The times above were measured before the export moved to the GPU ([below](#export-on-the-gpu)), which
+saves 15–50 s per generation on the RTX 3060 and 4–16 s on the 780M, and brings the Windows export
+close to WSL2 (30–42 s against 28–43 s).
 
 ## Requirements
 
@@ -112,6 +115,8 @@ python preview_glb.py OUT.glb OUT_preview.png      # 4 views, no OpenGL needed
 | `--decimation` | target face count (default 200000) | only affects the export (~20 s), not the generation |
 | `--normal-map` / `--no-normal-map` | default on | bake the full-resolution surface into a normal map (below) |
 | `--remove-hidden` / `--no-remove-hidden` | default on | drop the inner surface built by remeshing, never seen from outside (below) |
+| `--bvh` | `gpu` (default), `cpu` | export closest-point queries: MIT cubvh on the GPU, or libigl on the CPU (previous behavior; also `TRELLIS_BVH=cpu`) (below) |
+| `--texture-fill` | `gpu` (default), `telea` | fill of the texels outside the UV charts; `telea` = OpenCV inpainting (previous behavior) (below) |
 | `--seed`, `--steps` | 42, 12 | |
 
 Each run writes a JSON report with per-stage time and memory peaks, streaming loads and BVH queries.
@@ -126,7 +131,7 @@ python app.py --host 0.0.0.0 --auth user:pass   # from other devices on the loca
 ```
 
 - **Generate**: upload an image, pick pipeline, seed, texture size, target faces (from 5k), normal map
-  and hidden-surface removal; the UI shows the
+  and hidden-surface removal (and, under Advanced, export on the GPU or the CPU); the UI shows the
   image after background removal, progress, the resulting GLB in an interactive 3D viewer, a download
   button and per-stage time and memory.
 - **Gallery**: every GLB under `outputs/` (newest first) with thumbnails; select one to inspect it in
@@ -148,11 +153,13 @@ Without `--auth`, anyone who can reach the port can generate: bind to `0.0.0.0` 
 | `patches/trellis2-03` | BiRefNet in fp16 | 4× faster, half the memory, equivalent masks |
 | `patches/trellis2-04` | no `easydict` (LGPL) and `plyfile` (GPL) at runtime | licensing |
 | `patches/trellis2-05`, `flexgemm-01` | C++20 on Linux (required by PyTorch 2.15), C++17 on Windows; MSVC fixes (`.template` in a generic lambda, no GCC-only `1e-6d` literals, explicit `int64_t` tensor sizes) | build |
-| `patches/cumesh-01` | HIP build; MSVC build (`thrust::tuple`); **cubvh removed**, `cuBVH` on libigl (MPL-2.0) | cubvh derives from instant-ngp (NVIDIA research-only license) |
+| `patches/cumesh-01` | HIP build; MSVC build (`thrust::tuple`); **CuMesh's bundled cubvh removed**, `cuBVH` on libigl (MPL-2.0) | that cubvh derives from instant-ngp (NVIDIA research-only license) |
 | `patches/cumesh-02` | free remeshing intermediates | memory peaks |
 | `patches/cumesh-03`, `trellis2-06` | split oversized UV clusters before xatlas (`max_chart_faces`) | export time (below) |
 | `patches/trellis2-07` | tangent-space normal map of the full-resolution surface + glTF vertex tangents | low-poly output (below) |
 | `patches/trellis2-08` | drop the hidden inner surface built by remeshing before the final simplification | face budget (below) |
+| `patches/cumesh-04`, `cubvh-01` | `cuBVH` on the GPU with the MIT cubvh (built separately, optional), libigl as fallback; MSVC include order | export time (below) |
+| `patches/trellis2-09` | texels outside the UV charts filled on the GPU instead of OpenCV's Telea inpainting | export time (below) |
 | `shims/nvdiffrast` | `rasterize`/`interpolate` in pure PyTorch | no HIP port of nvdiffrast's rasterizer, its GL backend needs EGL; non-commercial license |
 | `shims/streaming_models.py` | weight streaming (below) | memory on integrated GPUs |
 | `engine.py` (used by `generate.py` and `app.py`) | per-pipeline model selection, frozen weights, chunked FP32 LayerNorm, `malloc_trim` | memory |
@@ -236,12 +243,58 @@ For low-poly assets `512` is usually enough: the extra detail of `1024` is mostl
 simplification. Generation time depends on the object: objects that fill more of the volume produce
 more voxels, and the cost of the attention layers grows faster than linearly with their number.
 
+### Export on the GPU
+
+The export asks two questions millions of times about the full-resolution mesh: how far a point is from
+it (to build the remeshing grid) and which is its closest point (to bake color, material and normals
+into the texture). Both now run on the GPU with the MIT [cubvh](https://github.com/ashawkey/cubvh),
+built as a separate package (`patches/cumesh-04`); libigl on the CPU stays as the fallback. The texels
+outside the UV charts, which are read only where bilinear filtering and mipmaps cross a seam, are filled
+on the GPU (16 steps of 3×3 growth, then push-pull) instead of OpenCV's Telea inpainting
+(`patches/trellis2-09`).
+
+The result is the same, measured on every export of the table below:
+
+- distances: largest difference 1.2e-7 over 8–33 million real queries per export (float32 rounding);
+  the closest point moves by more than 1e-5 on 0.0002–0.0008% of the texels, all ties (two faces at the
+  same distance, distances equal within 2.3e-10);
+- texture: the texels inside the UV charts are bit-identical; at the seams the GPU fill is closer to the
+  neighbouring chart texels than Telea (mean difference along the chart borders, base color: 0.5–1.1
+  instead of 1.7–3.4 out of 255; lower for every material channel and the normal map too);
+- GLB: a GPU export differs from a CPU export of the same mesh as much as two CPU exports differ from
+  each other (mean surface distance 7e-6–1.3e-4 in both cases). The face count varies between runs on
+  both paths (the GPU simplification is not deterministic): on one object two CPU exports had 463k and
+  500k faces.
+- GPU memory: same peak (2.1–2.5 GiB during the export).
+
+Export time (`to_glb` + GLB writing, texture 2048, 500k faces target) on the same generated mesh, mean
+of 2 runs on the laptop and 1–3 on the 780M, previous CPU path → GPU:
+
+| Object, pipeline | RTX 3060 Laptop, WSL2 | RTX 3060 Laptop, Windows | Radeon 780M |
+|---|---|---|---|
+| simple object, `512` | 46 → **31 s** (total 1:32 → 1:17, −16%) | 55 → **37 s** (total 1:52 → 1:34, −16%) | 35 → **31 s** (total 3:23 → 3:18, −2%) |
+| boots, `512` | 50 → **28 s** (total 2:33 → 2:12, −14%) | 73 → **38 s** (total 3:06 → 2:31, −19%) | 47 → **36 s** (total 5:13 → 5:03, −3%) |
+| complex object, `512` | 59 → **30 s** (total 3:06 → 2:37, −16%) | 71 → **30 s** (total 3:22 → 2:41, −20%) | 61 → **45 s** (total 9:26 → 9:10, −3%) |
+| simple object, `1024` | 68 → **43 s** (total 3:39 → 3:15, −11%) | 91 → **42 s** (total 4:06 → 3:17, −20%) | 54 → **40 s** (total 10:41 → 10:27, −2%) |
+
+"Total" = background removal + generation + export, without model loading (one generation per object
+and system, so the export runs compare the same mesh). On the laptop single runs vary by up to 12 s
+with the GPU temperature.
+
+The gain is smaller on the 780M: its 8-core CPU runs libigl and Telea faster than the laptop's
+4-core CPU, and its GPU is slower. To go back to the previous behavior: `--bvh cpu --texture-fill telea`
+(`TRELLIS_BVH=cpu` for the BVH alone), or "CPU (previous behavior)" under Advanced in the UI. cubvh is
+optional: if it does not build, `setup.sh`/`setup.ps1` print a warning and the export uses libigl.
+On Windows it builds after one change (`patches/cubvh-01`: Thrust included before PyTorch's headers,
+the same `cuda::` ambiguity as in CuMesh).
+
 ## Verification
 
 - Streaming: every tensor of all 8 checkpoints identical to the original loader; a flow model's output
   bit-identical.
 - `shims/nvdiffrast`: coverage and triangle ids identical to a brute-force reference rasterizer.
 - libigl BVH vs cubvh on ~8M real queries (`compare_bvh.py`): distances identical within 6e-8.
+- GPU export vs the previous CPU path on 3 objects (4 cases) × 3 systems: see [Export on the GPU](#export-on-the-gpu).
 - BiRefNet vs RMBG-2.0 on 16 images (`compare_rembg.py`): mean IoU 0.988.
 - GLBs from identical runs differ slightly with the original code too (non-deterministic GPU operations).
 

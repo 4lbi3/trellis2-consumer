@@ -19,7 +19,7 @@ model cards. **This is not legal advice**: it is a list for whoever has to revie
 | Component | License | Status |
 |---|---|---|
 | RMBG-2.0 | CC BY-NC 4.0 | only with `--rembg rmbg2`; BiRefNet is the default |
-| cubvh (inside CuMesh) | NVIDIA Source Code License (instant-ngp), research use only | removed from the build; `cumesh.cuBVH` uses libigl |
+| cubvh (inside CuMesh) | NVIDIA Source Code License (instant-ngp), research use only | removed from the build; `cumesh.cuBVH` uses the MIT cubvh (below) or libigl |
 | nvdiffrast | NVIDIA Source Code License-NC | not installed; replaced by `shims/nvdiffrast` (pure PyTorch) |
 | nvdiffrec | NVIDIA, non-commercial | not installed (only used for previews) |
 | plyfile | GPL-3.0-or-later | not installed; imports made lazy in `o_voxel/io/ply.py` and `trellis2/utils/mesh_utils.py` |
@@ -28,7 +28,10 @@ model cards. **This is not legal advice**: it is a list for whoever has to revie
 ## Permissive (keep the copyright notices)
 
 - **Built from source**: TRELLIS.2 + o-voxel (MIT; `o_voxel`'s metadata does not declare it, the repository
-  LICENSE applies), CuMesh (MIT), xatlas (MIT), FlexGEMM (MIT), utils3d (MIT), Eigen (MPL-2.0), libigl (MPL-2.0).
+  LICENSE applies), CuMesh (MIT), xatlas (MIT), FlexGEMM (MIT), utils3d (MIT), Eigen (MPL-2.0), libigl (MPL-2.0),
+  cubvh at `de1badf` (MIT; after PR #34 no instant-ngp code remains: it contains `gpu_memory.h` from tiny-cuda-nn,
+  BSD-3-Clause, and `pcg32.h`, Apache-2.0; `patch/eigen` holds pybind11 headers, BSD-3-Clause, not used by the build;
+  installed with `--no-deps`, so its `kiui` dependency is not installed).
 - **PyTorch stack**: torch (BSD-3 plus Apache-2.0/MIT/Zlib/BSL for components), torchvision (BSD), triton (MIT).
 - **ROCm 10.2 pip** (licenses in `_rocm_sdk_*/share/doc`): HIP, hipBLAS, hipBLASLt, rocBLAS, rocPRIM, rocThrust,
   MIOpen, rocFFT, rocRAND, rocSPARSE, rocSOLVER, hipCUB, ROCr, comgr, rocprofiler, amd-smi… all MIT, BSD,
