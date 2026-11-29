@@ -121,6 +121,8 @@ python preview_glb.py OUT.glb OUT_preview.png      # 4 views, no OpenGL needed
 | `--remesh-project F` | 0 (default) to 1 | move the remeshed surface back from its one-voxel offset onto the extracted surface (below) |
 | `--bvh` | `gpu` (default), `cpu` | export closest-point queries: MIT cubvh on the GPU, or libigl on the CPU (previous behavior; also `TRELLIS_BVH=cpu`) (below) |
 | `--texture-fill` | `gpu` (default), `telea` | fill of the texels outside the UV charts; `telea` = OpenCV inpainting (previous behavior) (below) |
+| `--decode-tiles` | `auto` (default), `off`, `force` | decode the last VAE levels region by region on large objects: same output, lower GPU peak; `off` = whole object (previous behavior) (below) |
+| `--decode-tile-voxels N` | default 1e6 | last-level voxels per decoder tile (estimated) |
 | `--seed`, `--steps` | 42, 12 | |
 
 Each run writes a JSON report with per-stage time and memory peaks, streaming loads and BVH queries.
@@ -202,6 +204,9 @@ What changed (none of it changes what is computed):
   mesh extraction builds neighbour voxels only for the flagged edges; the shape meshes wait in RAM
   while the texture decoder runs. Bonsai at `1024`: decoder peak **8.47 → 4.60 GiB**, outputs
   (vertices, faces, voxel attributes) bitwise identical on the RTX 3060 and on the 780M.
+- `shims/tiled_decoder.py`: on large objects the decoders' last levels run region by region (see
+  [Tiled decoders](#tiled-decoders) below). Bonsai at `1024`: decoder peak **4.6 → 1.4–1.5 GiB**,
+  outputs bitwise identical, GLB byte-identical.
 - `patches/cumesh-08`: remeshing builds the dual-contouring neighbour voxels only for the flagged
   edges, in blocks, and frees its sample points early: bonsai's remesh peak 6.0 → 4.1 GiB, output
   bitwise identical. The decoder mesh waits in RAM during the export, which makes its own GPU copy.
@@ -250,6 +255,78 @@ regression suite. "Peak" is the PyTorch allocator peak over generation and expor
   memory reserved at `1024` (4.6 → 3.1 GiB). Decoding bonsai's `1024` latents alone took 9:03 at 8.5
   GiB with 090985c (and ran out of 13 GiB of GTT on a second try, with 5.1 GiB reserved but free); now
   1:02–1:56 at 4.6 GiB.
+
+#### Tiled decoders
+
+The lean decoders above still hold several tensors of the last level at once, so their peak grows
+with the object: 4.6 GiB for bonsai, and an object twice as large would not fit in 6 GB again. The
+decoders are local, though: every block is a per-voxel operation (LayerNorm over the channels, Linear,
+SiLU, splitting a voxel into its children) or a 3×3×3 sparse convolution; there is no attention and no
+normalization over the voxel set. `shims/tiled_decoder.py` uses that:
+
+- the first levels run on the whole object, as before, up to the upsampling block of the 256³ level
+  (at `1024`); from there each tile takes a cube of voxels plus a border as wide as the reach of the
+  remaining convolutions (5 voxels at 256³; after each upsampling the working set is cropped to what
+  is still needed: 7 voxels at 512³, 1 at 1024³), and keeps only the voxels that descend from its cube;
+- the kept voxels of all tiles partition the output, and each one's row in the original order follows
+  from its parent's row and its rank among the parent's children (prefix sums of the child counts),
+  so the output comes out in the same order as before;
+- inside the tiles two kernels would otherwise change the last bits, because they pick their algorithm
+  by row count: FlexGEMM's split-K (autotuned per row count) is turned off, which is the kernel the
+  whole-object run uses at these sizes, and every Linear runs on at least 16384 rows (zero-padded):
+  cuBLAS picks other kernels for a few thousand rows for some of the decoders' shapes;
+- the mesh extraction writes its triangles straight into their final tensor, and the decoder output is
+  released before it.
+
+`auto` (default) tiles when the estimated last-level voxel count is above 1M per tile
+(`--decode-tile-voxels`); `--decode-tiles off` (or `TRELLIS_DECODE_TILES=off`) restores whole-object
+decoding. Decoder outputs (vertices, faces, subdivisions, voxel attributes) are bitwise identical to
+whole-object decoding on the ten `1024` objects and four `512` objects tested on the RTX 3060, for tiles
+of 1M and 100k voxels, and on three `1024` objects on the 780M
+(`tests/tiling/decode_check.py`); the GLBs of the full runs below are byte-identical.
+
+Full runs at `1024` on the RTX 3060 12 GB capped at 5.5 GiB, whole object → tiled. GPU peaks are
+PyTorch allocated GiB per phase; time is the whole generation.
+
+| Object (last-level voxels) | Decoder shape | Decoder texture | Sampling | Remesh | Export | Time |
+|---|---|---|---|---|---|---|
+| bonsai (10.8M) | 4.61 → 1.43 | 4.61 → 1.53 | 3.64 | 4.46 | 4.74 | 6:53 → 6:55 |
+| bowl (5.6M) | 2.39 → 1.25 | 2.39 → 1.30 | 3.26 | 2.41 | 2.93 | 4:02 → 4:03 |
+| birdcage (5.0M) | 2.15 → 1.21 | 2.15 → 1.26 | 3.18 | 2.32 | 2.84 | 3:34 → 3:35 |
+
+- The decoders cost 0.5–0.8 s more each (bonsai: 7.1 → 7.9 s shape, 6.2 → 6.9 s texture), within the
+  noise of the whole run. They are no longer the peak of the pipeline: the export is (remesh and BVH;
+  CuMesh and cubvh also allocate outside PyTorch, so the device holds more than these numbers).
+- Regression suite (full tier, same card and cap): tier time −1.3%, no memory increase; four `1024`
+  cases that ran out of memory at 090985c fit the cap. The GLBs of the cases it reported as changed
+  (their baselines are from 090985c) are byte-identical to main's on the same host.
+- RTX 3060 Laptop 6 GB, under WSL2 (allocator capped at 5.0 GiB by `engine.py`), tiled: decoder peaks
+  bonsai 1.43/1.53, bowl 1.25/1.30, birdcage 1.33/1.26 GiB; with whole-object decoding bonsai **ran out
+  of memory** in the decoder in the same session (4.57 GiB allocated + 0.21 reserved against the 5.0
+  GiB cap; the earlier run in the table above fitted, which is how close it was). The laptop was at
+  88 °C and 0.7 GHz during these runs, so its times (bonsai 16:04, bowl 8:25, birdcage 8:19) are not
+  comparable with the table above. Its export still pages GPU memory to RAM on bonsai (3.5 min).
+- Same laptop, native Windows (cap 5.0 GiB): tiled decoder peaks bonsai 1.44/1.53, bowl 1.26/1.31,
+  birdcage 1.22/1.26 GiB allocated, against 4.81/4.53 for bonsai decoded whole; the Windows allocator
+  (no expandable segments) still reserves 2.6–4.2 GiB in the decoders. Bonsai's GLB is byte-identical
+  with and without tiles. Times: bonsai 20:34 tiled against 19:25 whole (sampling +52 s, the two
+  decoders 47 s against 88 s), bowl 8:29, birdcage 6:51.
+- The first run after installing autotunes FlexGEMM's kernels (two minutes for bonsai's shape decoder on
+  the RTX 3060), with or without tiles: 116 s whole, 118 s tiled; later runs reuse the tuned choices.
+
+Growth with the object, decoders alone (bonsai's latents and a synthetic object made of two bonsai side
+by side, 21.6M voxels at 2048³; RTX 3060 12 GB, not capped):
+
+| | bonsai (10.8M voxels) | two bonsai (21.6M) |
+|---|---|---|
+| whole object, shape / texture | 4.59 / 4.49 GiB | 9.45 / 8.96 GiB |
+| tiled (1M voxels per tile), shape / texture | 1.41 / 1.51 GiB | 2.27 / 2.47 GiB |
+| tiled, time shape + texture | 8.1 + 6.8 s | 13.6 + 13.3 s |
+
+What still grows with the object (~0.9 GiB per 10.8M voxels) is the size of the output itself (the
+decoded mesh and voxel attributes, held until the decoder returns) and the levels that still run on
+the whole object, up to 256³. `TRELLIS_DECODE_TILE_FROM=-3:0` also tiles the 256³ ConvNeXt blocks (two
+bonsai: 2.27/2.47 → 2.14/2.35 GiB, decoders ~20% slower); the output is identical with either start.
 
 ### UV unwrapping time
 
@@ -516,7 +593,9 @@ own license). This is not legal advice: check for your own use case. Model weigh
 - Verified only on a Radeon 780M and an RTX 3060 Laptop GPU (WSL2 and native Windows); other AMD GPUs
   need a different `GPU_ARCH`. AMD on Windows is not supported.
 - On 6 GB, objects as large as the largest one tested (bonsai, 22M faces) still page GPU memory to RAM
-  during the export on WSL2 and Windows (slower, but it completes); larger ones may not fit.
+  during the export on WSL2 and Windows (slower, but it completes); larger ones may not fit. The
+  decoders no longer limit the object size (tiled), the export does (remesh, CuMesh and the BVH, which
+  allocate outside PyTorch's cap).
 - `1536_cascade` untested. No preview/video rendering (nvdiffrec not included).
 - `--remesh-project` is verified on three objects at `512` on an RTX 3060 (CUDA) only.
 - The deterministic export is verified with the CUDA build; the ROCm and MSVC builds of `cumesh-07` are
