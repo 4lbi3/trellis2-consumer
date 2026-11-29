@@ -1,0 +1,166 @@
+diff --git a/o-voxel/o_voxel/postprocess.py b/o-voxel/o_voxel/postprocess.py
+--- a/o-voxel/o_voxel/postprocess.py
++++ b/o-voxel/o_voxel/postprocess.py
+@@ -11,6 +11,48 @@
+ import cumesh
+ 
+ 
++def _vertex_normals(vertices, faces):
++    """Area-weighted vertex normals."""
++    f = faces.long()
++    fn = torch.linalg.cross(vertices[f[:, 1]] - vertices[f[:, 0]], vertices[f[:, 2]] - vertices[f[:, 0]], dim=-1)
++    vn = torch.zeros_like(vertices)
++    for k in range(3):
++        vn.index_add_(0, f[:, k], fn)
++    return torch.nn.functional.normalize(vn, dim=-1)
++
++
++def _vertex_tangents(vertices, faces, uvs, normals):
++    """Per-vertex tangents (xyz + handedness w) in the glTF convention for the baked textures.
++
++    The textures are stored with v = 0 in the first (top) row, so image "up", the +Y of a tangent-space
++    normal map, is the direction of decreasing v.
++    """
++    f = faces.long()
++    e1 = vertices[f[:, 1]] - vertices[f[:, 0]]
++    e2 = vertices[f[:, 2]] - vertices[f[:, 0]]
++    d1 = uvs[f[:, 1]] - uvs[f[:, 0]]
++    d2 = uvs[f[:, 2]] - uvs[f[:, 0]]
++    d1 = torch.stack([d1[:, 0], -d1[:, 1]], dim=-1)
++    d2 = torch.stack([d2[:, 0], -d2[:, 1]], dim=-1)
++    det = d1[:, 0] * d2[:, 1] - d2[:, 0] * d1[:, 1]
++    r = torch.where(det.abs() > 1e-20, 1 / det.where(det != 0, torch.ones_like(det)), torch.zeros_like(det))[:, None]
++    t = (e1 * d2[:, 1:2] - e2 * d1[:, 1:2]) * r
++    b = (e2 * d1[:, 0:1] - e1 * d2[:, 0:1]) * r
++    vt, vb = torch.zeros_like(vertices), torch.zeros_like(vertices)
++    for k in range(3):
++        vt.index_add_(0, f[:, k], t)
++        vb.index_add_(0, f[:, k], b)
++    vt = vt - normals * (vt * normals).sum(-1, keepdim=True)
++    # degenerate UVs: any direction perpendicular to the normal
++    fallback = torch.linalg.cross(normals, torch.where(normals[:, :1].abs() < 0.9,
++                                                       normals.new_tensor([1.0, 0, 0]), normals.new_tensor([0, 1.0, 0])).expand_as(normals), dim=-1)
++    bad = vt.norm(dim=-1, keepdim=True) < 1e-12
++    vt = torch.nn.functional.normalize(torch.where(bad, fallback, vt), dim=-1)
++    w = torch.where((torch.linalg.cross(normals, vt, dim=-1) * vb).sum(-1, keepdim=True) < 0, -1.0, 1.0)
++    return torch.cat([vt, w], dim=-1)
++
++
++
+ def to_glb(
+     vertices: torch.Tensor,
+     faces: torch.Tensor,
+@@ -32,6 +74,7 @@
+     mesh_cluster_max_faces: int = 0,
+     verbose: bool = False,
+     use_tqdm: bool = False,
++    normal_map: bool = False,
+ ):
+     """
+     Convert an extracted mesh to a GLB file.
+@@ -58,6 +101,8 @@
+         mesh_cluster_max_faces: split clusters larger than this before xatlas (0 = never); bounds the
+             UV unwrapping time when the fast clustering leaves one very large cluster
+         verbose: whether to print verbose messages
++        normal_map: also bake a tangent-space normal map of the original (full-resolution) surface and
++            export vertex tangents, so a strongly decimated mesh keeps the fine geometric detail
+         use_tqdm: whether to use tqdm to display progress bar
+     """
+     # --- Input Normalization (AABB, Voxel Size, Grid Size) ---
+@@ -281,6 +326,36 @@
+     if verbose:
+         print("Done")
+     
++    # --- Normal Map (detail of the original surface, tangent space) ---
++    normal_tex, out_tangents = None, None
++    if normal_map:
++        if verbose:
++            print("Baking normal map...", end='', flush=True)
++        out_normals = torch.nn.functional.normalize(out_normals.float(), dim=-1)
++        out_tangents = _vertex_tangents(out_vertices, out_faces, out_uvs, out_normals)
++        frame = dr.interpolate(torch.cat([out_normals, out_tangents], dim=-1).unsqueeze(0).contiguous(),
++                               rast, out_faces)[0][0][mask]
++        n_lo = torch.nn.functional.normalize(frame[:, :3], dim=-1)
++        t_lo = frame[:, 3:6] - n_lo * (frame[:, 3:6] * n_lo).sum(-1, keepdim=True)
++        t_lo = torch.nn.functional.normalize(t_lo, dim=-1)
++        b_lo = torch.linalg.cross(n_lo, t_lo, dim=-1) * torch.where(frame[:, 6:7] < 0, -1.0, 1.0)
++        del frame
++        hi_normals = _vertex_normals(vertices, faces)
++        n_hi = (hi_normals[faces[face_id.long()].long()] * uvw.unsqueeze(-1)).sum(dim=1)
++        del hi_normals
++        n_hi = torch.nn.functional.normalize(n_hi, dim=-1)
++        n_hi = torch.where((n_hi * n_lo).sum(-1, keepdim=True) < 0, -n_hi, n_hi)  # same side as the low-poly surface
++        ts = torch.stack([(n_hi * t_lo).sum(-1), (n_hi * b_lo).sum(-1), (n_hi * n_lo).sum(-1)], dim=-1)
++        del n_lo, t_lo, b_lo, n_hi
++        nm = torch.zeros(texture_size, texture_size, 3, device='cuda')
++        nm[..., 2] = 1
++        nm[mask] = ts
++        del ts
++        normal_tex = ((nm * 0.5 + 0.5).clamp(0, 1) * 255).round().to(torch.uint8).cpu().numpy()
++        del nm
++        if verbose:
++            print("Done")
++
+     # --- Texture Post-Processing & Material Construction ---
+     if use_tqdm:
+         pbar.set_description("Finalizing mesh")
+@@ -302,6 +377,8 @@
+     metallic = cv2.inpaint(metallic, mask_inv, 1, cv2.INPAINT_TELEA)[..., None]
+     roughness = cv2.inpaint(roughness, mask_inv, 1, cv2.INPAINT_TELEA)[..., None]
+     alpha = cv2.inpaint(alpha, mask_inv, 1, cv2.INPAINT_TELEA)[..., None]
++    if normal_tex is not None:
++        normal_tex = cv2.inpaint(normal_tex, mask_inv, 3, cv2.INPAINT_TELEA)
+     
+     # Create PBR material
+     # Standard PBR packs Metallic and Roughness into Blue and Green channels
+@@ -313,6 +390,7 @@
+         roughnessFactor=1.0,
+         alphaMode=alpha_mode,
+         doubleSided=True if not remesh else False,
++        normalTexture=Image.fromarray(normal_tex) if normal_tex is not None else None,
+     )
+     
+     # --- Coordinate System Conversion & Final Object ---
+@@ -324,12 +402,19 @@
+     # Swap Y and Z axes, invert Y (common conversion for GLB compatibility)
+     vertices_np[:, 1], vertices_np[:, 2] = vertices_np[:, 2], -vertices_np[:, 1]
+     normals_np[:, 1], normals_np[:, 2] = normals_np[:, 2], -normals_np[:, 1]
++    vertex_attributes = {}
++    if out_tangents is not None:
++        # trimesh writes custom attributes as "_TANGENT"; glb_promote_tangents() renames it after export
++        tangents_np = out_tangents.cpu().numpy().astype(np.float32)
++        tangents_np[:, 1], tangents_np[:, 2] = tangents_np[:, 2], -tangents_np[:, 1].copy()
++        vertex_attributes["TANGENT"] = tangents_np
+     uvs_np[:, 1] = 1 - uvs_np[:, 1] # Flip UV V-coordinate
+     
+     textured_mesh = trimesh.Trimesh(
+         vertices=vertices_np,
+         faces=faces_np,
+         vertex_normals=normals_np,
++        vertex_attributes=vertex_attributes,
+         process=False,
+         visual=trimesh.visual.TextureVisuals(uv=uvs_np, material=material)
+     )
+@@ -340,4 +425,20 @@
+     if verbose:
+         print("Done")
+     
+-    return textured_mesh
+\ No newline at end of file
++    return textured_mesh
++
++def glb_promote_tangents(path):
++    """Rename the "_TANGENT" vertex attribute that trimesh writes into the standard glTF "TANGENT".
++
++    Done in place on the JSON chunk; the trailing space keeps the chunk length (JSON whitespace).
++    """
++    with open(path, "r+b") as f:
++        data = bytearray(f.read())
++        n = int.from_bytes(data[12:16], "little")
++        chunk = data[20:20 + n]
++        new = chunk.replace(b'"_TANGENT":', b'"TANGENT": ')
++        if new != chunk:
++            data[20:20 + n] = new
++            f.seek(0)
++            f.write(data)
++    return path

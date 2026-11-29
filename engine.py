@@ -264,7 +264,8 @@ class Engine:
             return self.pipe.preprocess_image(image)
 
     def generate(self, image, output, pipeline="512", seed=42, steps=12, texture_size=1024,
-                 decimation=200000, preprocessed=False, max_chart_faces=MAX_CHART_FACES):
+                 decimation=200000, preprocessed=False, max_chart_faces=MAX_CHART_FACES, normal_map=True,
+                 remove_hidden=True):
         """Image (path or PIL) -> GLB at `output`. Returns a report dict with per-stage stats."""
         if pipeline not in self.pipelines:
             raise ValueError(f"pipeline {pipeline} not loaded (available: {self.pipelines})")
@@ -289,8 +290,15 @@ class Engine:
             del image
             with timer("export_glb"):
                 # needs patches/trellis2-06 + cumesh-03; older builds keep the original unwrapping
-                chart_kwargs = ({"mesh_cluster_max_faces": max_chart_faces} if "mesh_cluster_max_faces"
-                                in inspect.signature(o_voxel.postprocess.to_glb).parameters else {})
+                glb_params = inspect.signature(o_voxel.postprocess.to_glb).parameters
+                chart_kwargs = {"mesh_cluster_max_faces": max_chart_faces} if "mesh_cluster_max_faces" in glb_params else {}
+                # needs patches/trellis2-07; without it the GLB has no normal map
+                normal_map = normal_map and "normal_map" in glb_params
+                if normal_map:
+                    chart_kwargs["normal_map"] = True
+                remove_hidden = remove_hidden and "remove_hidden" in glb_params
+                if remove_hidden:
+                    chart_kwargs["remove_hidden"] = True
                 glb = o_voxel.postprocess.to_glb(
                     vertices=mesh.vertices, faces=mesh.faces, attr_volume=mesh.attrs, coords=mesh.coords,
                     attr_layout=self.pipe.pbr_attr_layout, grid_size=round(1 / mesh.voxel_size),
@@ -300,10 +308,13 @@ class Engine:
                 del mesh
                 Path(output).parent.mkdir(parents=True, exist_ok=True)
                 glb.export(str(output), file_type="glb", extension_webp=True)
+                if normal_map:
+                    o_voxel.postprocess.glb_promote_tangents(str(output))
         return {
             "output": str(output),
             "params": {"pipeline": pipeline, "seed": seed, "steps": steps, "texture_size": texture_size,
-                       "decimation": decimation, "max_chart_faces": max_chart_faces, "stream": self.stream, "profile": self.profile,
+                       "decimation": decimation, "max_chart_faces": max_chart_faces, "normal_map": normal_map, "remove_hidden": remove_hidden,
+                       "stream": self.stream, "profile": self.profile,
                        "rembg": self.rembg, "rembg_dtype": self.rembg_dtype},
             "device": torch.cuda.get_device_name(0), "torch": torch.__version__,
             "stages": timer.rows, "total_seconds": round(sum(r["seconds"] for r in timer.rows), 1),

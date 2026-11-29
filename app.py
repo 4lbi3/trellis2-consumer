@@ -38,7 +38,7 @@ PIPELINE_HELP = {
 # ----------------------------------------------------------------------------- generation
 
 def make_generate(engine, out_root):
-    def generate(image, pipeline, seed, randomize, steps, texture_size, decimation,
+    def generate(image, pipeline, seed, randomize, steps, texture_size, decimation, normal_map, remove_hidden,
                  progress=gr.Progress(track_tqdm=True)):
         if image is None:
             raise gr.Error("Upload an image first.")
@@ -57,7 +57,8 @@ def make_generate(engine, out_root):
 
         report = engine.generate(processed, job / "model.glb", pipeline=pipeline, seed=int(seed),
                                  steps=int(steps), texture_size=int(texture_size),
-                                 decimation=int(decimation), preprocessed=True)
+                                 decimation=int(decimation), normal_map=bool(normal_map),
+                                 remove_hidden=bool(remove_hidden), preprocessed=True)
         report["stages"] = timer.rows + report["stages"]
         report["total_seconds"] = round(sum(r["seconds"] for r in report["stages"]), 1)
         (job / "report.json").write_text(json.dumps(report, indent=1))
@@ -74,7 +75,9 @@ def summary(report):
     p = report.get("params") or report.get("args") or {}  # "args": reports written by generate.py
     lines = [f"**{report.get('total_seconds', '?')} s total** · pipeline `{p.get('pipeline', '?')}` · "
              f"seed {p.get('seed', '?')} · texture {p.get('texture_size', '?')} · "
-             f"{p.get('decimation', '?')} faces target",
+             f"{p.get('decimation', '?')} faces target"
+             + (" · normal map" if p.get('normal_map') else "")
+             + (" · hidden faces dropped" if p.get('remove_hidden') else ""),
              "", "| Stage | Seconds | GPU peak (GiB) | Process RAM (GiB) |", "|---|---|---|---|"]
     for r in report.get("stages", []):
         lines.append(f"| {r['stage']} | {r['seconds']} | {r['peak_alloc_gib']} | {r['rss_now_gib']} |")
@@ -154,7 +157,12 @@ def build_ui(engine, out_root, gallery_dirs):
                         seed = gr.Number(value=42, precision=0, label="Seed", minimum=0, maximum=MAX_SEED)
                         randomize = gr.Checkbox(value=False, label="Random seed")
                     texture = gr.Radio([1024, 2048, 4096], value=2048, label="Texture size")
-                    decimation = gr.Slider(100_000, 1_000_000, value=500_000, step=50_000, label="Target faces")
+                    decimation = gr.Slider(5_000, 1_000_000, value=500_000, step=5_000, label="Target faces",
+                                           info="Low poly (5k-50k) keeps fine detail in the normal map")
+                    normal_map = gr.Checkbox(value=True, label="Bake normal map",
+                                             info="Detail of the full-resolution surface in a texture")
+                    remove_hidden = gr.Checkbox(value=True, label="Drop hidden inner surface",
+                                                info="Faces never seen from outside; the budget goes to the visible surface")
                     with gr.Accordion("Advanced", open=False):
                         steps = gr.Slider(4, 50, value=12, step=1, label="Sampling steps (all stages)")
                     run = gr.Button("Generate", variant="primary")
@@ -166,7 +174,8 @@ def build_ui(engine, out_root, gallery_dirs):
                     model = gr.Model3D(label="Result", height=520, display_mode="solid",
                                        clear_color=(0.92, 0.92, 0.92, 1.0))
                     download = gr.File(label="Download GLB", interactive=False)
-            run.click(generate, [image, pipeline, seed, randomize, steps, texture, decimation],
+            run.click(generate, [image, pipeline, seed, randomize, steps, texture, decimation, normal_map,
+                       remove_hidden],
                       [processed, model, download, stats, seed])
 
         with gr.Tab("Gallery") as gallery_tab:

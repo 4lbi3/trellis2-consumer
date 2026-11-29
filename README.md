@@ -107,6 +107,9 @@ python preview_glb.py OUT.glb OUT_preview.png      # 4 views, no OpenGL needed
 | `--rembg` | `birefnet` (default, MIT), `rmbg2` | RMBG-2.0 is CC BY-NC (non-commercial use only) |
 | `--rembg-dtype` | `fp16` (default), `fp32` | |
 | `--max-chart-faces` | 10000 (default), 0 = never | UV unwrapping: split larger clusters before xatlas (below) |
+| `--decimation` | target face count (default 200000) | only affects the export (~20 s), not the generation |
+| `--normal-map` / `--no-normal-map` | default on | bake the full-resolution surface into a normal map (below) |
+| `--remove-hidden` / `--no-remove-hidden` | default on | drop the inner surface built by remeshing, never seen from outside (below) |
 | `--seed`, `--steps` | 42, 12 | |
 
 Each run writes a JSON report with per-stage time and memory peaks, streaming loads and BVH queries.
@@ -120,7 +123,8 @@ python app.py                                   # http://127.0.0.1:7860
 python app.py --host 0.0.0.0 --auth user:pass   # from other devices on the local network
 ```
 
-- **Generate**: upload an image, pick pipeline, seed, texture size and target faces; the UI shows the
+- **Generate**: upload an image, pick pipeline, seed, texture size, target faces (from 5k), normal map
+  and hidden-surface removal; the UI shows the
   image after background removal, progress, the resulting GLB in an interactive 3D viewer, a download
   button and per-stage time and memory.
 - **Gallery**: every GLB under `outputs/` (newest first) with thumbnails; select one to inspect it in
@@ -145,6 +149,8 @@ Without `--auth`, anyone who can reach the port can generate: bind to `0.0.0.0` 
 | `patches/cumesh-01` | HIP build; MSVC build (`thrust::tuple`); **cubvh removed**, `cuBVH` on libigl (MPL-2.0) | cubvh derives from instant-ngp (NVIDIA research-only license) |
 | `patches/cumesh-02` | free remeshing intermediates | memory peaks |
 | `patches/cumesh-03`, `trellis2-06` | split oversized UV clusters before xatlas (`max_chart_faces`) | export time (below) |
+| `patches/trellis2-07` | tangent-space normal map of the full-resolution surface + glTF vertex tangents | low-poly output (below) |
+| `patches/trellis2-08` | drop the hidden inner surface built by remeshing before the final simplification | face budget (below) |
 | `shims/nvdiffrast` | `rasterize`/`interpolate` in pure PyTorch | no HIP port of nvdiffrast's rasterizer, its GL backend needs EGL; non-commercial license |
 | `shims/streaming_models.py` | weight streaming (below) | memory on integrated GPUs |
 | `engine.py` (used by `generate.py` and `app.py`) | per-pipeline model selection, frozen weights, chunked FP32 LayerNorm, `malloc_trim` | memory |
@@ -176,6 +182,57 @@ centroids). On that mesh:
 
 Geometry is unchanged; only the layout of the texture atlas differs. `--max-chart-faces 0` restores
 the original behavior.
+
+### Low-poly output with a normal map
+
+TRELLIS.2 does not generate a mesh directly: it generates a sparse voxel field, extracts a mesh with
+millions of faces from it, then remeshes and simplifies it to the target face count during the export.
+The face count therefore does not change the generation time, and the original export bakes only base
+color, metallic and roughness, so the fine geometric detail is lost when the target is low.
+
+The export now also bakes a tangent-space normal map: every texel is already mapped back to the
+full-resolution surface to sample its color, and its normal is read at that same point and expressed in
+the frame of the simplified mesh (glTF convention, with `TANGENT` vertex attributes so viewers use the
+same frame). It adds 2–3 seconds to the export.
+
+- Check on a bumpy sphere (327,680 faces) simplified to ~3,000 faces, decoding the GLB as the glTF
+  specification prescribes: mean angle to the full-resolution normals 1.4° with the normal map, 10.4°
+  without (13.4° if the green channel is read inverted, so the orientation convention is the right one).
+- A pair of boots at `512`: generation 4:28 (the same image at `1024` took 40 minutes), export ~20 s.
+  At 20k faces with the normal map, seams, wrinkles and laces are sharper than at 100k faces without
+  it, in a 2.4 MB GLB.
+
+### Hidden inner surface
+
+The export remeshes the extracted surface with dual contouring of its unsigned distance at a one-voxel
+offset. This repairs holes and non-manifold parts, but it also offsets the surface to its inner side:
+wherever a part has a thickness, a second surface lies inside the material. Nobody can see it, yet the
+simplifier spends faces on it: in our tests only 50–66% of the faces of a 20k-face GLB were visible
+from any direction.
+
+Before the final simplification the export now drops the faces that (1) are not seen from outside
+(orthographic views from 162 directions; faces sharing a vertex with a seen face are kept) and (2) face
+either a thin space, closed again by the original surface within 1/32 of the object size, or a cavity
+not connected to the outside (empty space flood-filled from the borders of a 512³ grid, ignoring holes
+narrower than about 4 voxels). Condition (2) keeps the walls of open cavities, such as the inside of a
+boot or a helmet, that views from far away do not reach. The surface is first simplified to 3× the
+target, so faces are large enough for a reliable visibility test.
+
+| 20k faces, `512` | visible faces before | after | silhouette pixels lost* |
+|---|---|---|---|
+| bust (example image) | 51% | 98% | 371 ppm |
+| boots | 59% | 80% | 1,509 ppm |
+| helmet (example image) | 57% | 72% | 2,108 ppm |
+| stroller (example image) | 66% | 93% | 2,824 ppm |
+
+\* coverage of 162 views compared with the original export; two original exports at 20k and 19k faces
+differ by 3,613 ppm, so silhouettes are preserved. What remains invisible is mostly the inside of open
+cavities. The export takes 6–11 s more. Note: CuMesh's `remove_faces` keeps the flagged faces (its
+docstring says the opposite).
+
+For low-poly assets `512` is usually enough: the extra detail of `1024` is mostly lost in the
+simplification. Generation time depends on the object: objects that fill more of the volume produce
+more voxels, and the cost of the attention layers grows faster than linearly with their number.
 
 ## Verification
 
@@ -218,6 +275,8 @@ own license). This is not legal advice: check for your own use case. Model weigh
 - Verified only on a Radeon 780M and an RTX 3060 Laptop GPU (WSL2 and native Windows); other AMD GPUs
   need a different `GPU_ARCH`. AMD on Windows is not supported.
 - `1536_cascade` untested. No preview/video rendering (nvdiffrec not included).
+- Hidden-surface removal is verified on views from outside (orthographic, 162 directions) on four
+  objects; a camera placed inside an object can see the holes it leaves.
 
 ## Acknowledgments
 

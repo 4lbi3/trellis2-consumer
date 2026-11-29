@@ -30,6 +30,12 @@ def main():
     ap.add_argument("--decimation", type=int, default=200000, help="target face count of the GLB")
     ap.add_argument("--max-chart-faces", type=int, default=None,
                     help="split UV clusters larger than this before xatlas (0 = never; default %d)" % MAX_CHART_FACES)
+    ap.add_argument("--normal-map", action=argparse.BooleanOptionalAction, default=True,
+                    help="bake a normal map of the full-resolution surface (default), so low face counts "
+                         "keep the fine detail")
+    ap.add_argument("--remove-hidden", action=argparse.BooleanOptionalAction, default=True,
+                    help="drop the inner surface that remeshing builds inside thick parts, never seen from "
+                         "outside, before the final simplification (default)")
     ap.add_argument("--no-chunk-norm", action="store_true")
     ap.add_argument("--rembg", default="birefnet", choices=sorted(REMBG),
                     help="birefnet = MIT (default); rmbg2 = RMBG-2.0, non-commercial use only")
@@ -45,7 +51,8 @@ def main():
     print(f"device ready | pipeline {args.pipeline} | profile {args.profile} | stream {args.stream} "
           f"| models: {sorted(engine.pipe.models)}")
     report = engine.generate(args.image, args.output, pipeline=args.pipeline, seed=args.seed, steps=args.steps,
-                             texture_size=args.texture_size, decimation=args.decimation,
+                             texture_size=args.texture_size, decimation=args.decimation, normal_map=args.normal_map,
+                             remove_hidden=args.remove_hidden,
                              **({} if args.max_chart_faces is None else {"max_chart_faces": args.max_chart_faces}))
     report = {"image": args.image, **report, "args": vars(args)}
     report["stages"] = [engine.load_row] + report["stages"]

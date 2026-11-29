@@ -1,0 +1,135 @@
+diff --git a/o-voxel/o_voxel/postprocess.py b/o-voxel/o_voxel/postprocess.py
+--- a/o-voxel/o_voxel/postprocess.py
++++ b/o-voxel/o_voxel/postprocess.py
+@@ -9,6 +9,7 @@
+ from flex_gemm.ops.grid_sample import grid_sample_3d
+ import nvdiffrast.torch as dr
+ import cumesh
++import scipy.ndimage
+ 
+ 
+ def _vertex_normals(vertices, faces):
+@@ -21,6 +22,89 @@
+     return torch.nn.functional.normalize(vn, dim=-1)
+ 
+ 
++def _hidden_faces(vertices, faces, orig_vertices, orig_faces, grid=512, thin=1 / 32, close=2, view_subdiv=2,
++                  view_res=1024):
++    """Faces of a remeshed surface that face the inside of thick parts or enclosed cavities and are never
++    seen from outside.
++
++    The narrow-band remesh offsets the original surface to both sides: where a part has a thickness,
++    the inner offset lies inside the material. A face is hidden when (1) no orthographic view from
++    the directions of a subdivided icosphere sees it (nor any face sharing a vertex with it), and (2)
++    the space in front of it is thin (walking along its normal, the original surface is met again
++    within `thin`, in the [-0.5, 0.5] cube) or enclosed (the first empty voxel in front of it belongs
++    to a region of empty space not connected to the outside). (2) keeps the walls of large open
++    cavities, such as the inside of a cup, that orthographic views from far away do not reach.
++    """
++    device = vertices.device
++    f = faces.long()
++    v0, v1, v2 = vertices[f[:, 0]], vertices[f[:, 1]], vertices[f[:, 2]]
++    normals = torch.nn.functional.normalize(torch.linalg.cross(v1 - v0, v2 - v0, dim=-1), dim=-1)
++    centers = (v0 + v1 + v2) / 3
++
++    # (1) visibility from outside
++    seen = torch.zeros(f.shape[0], dtype=torch.bool, device=device)
++    ctx = dr.RasterizeCudaContext()
++    ones = torch.ones_like(vertices[:, :1])
++    for d in trimesh.creation.icosphere(subdivisions=view_subdiv).vertices:
++        z = torch.tensor(d, dtype=torch.float32, device=device)  # camera looks along -z = towards the center
++        helper = torch.tensor([0.0, 0.0, 1.0] if abs(d[1]) > 0.9 else [0.0, 1.0, 0.0], device=device)
++        x = torch.nn.functional.normalize(torch.linalg.cross(helper, z, dim=0), dim=0)
++        y = torch.linalg.cross(z, x, dim=0)
++        clip = torch.cat([vertices @ torch.stack([x, y], 1) / 0.9,           # x, y in [-1, 1]
++                          -(vertices @ z)[:, None] / 2, ones], dim=1)          # depth: nearer = smaller
++        rast, _ = dr.rasterize(ctx, clip[None].contiguous(), faces.int().contiguous(), resolution=[view_res, view_res])
++        ids = rast[0, ..., 3].long() - 1
++        seen[ids[ids >= 0]] = True
++        del clip, rast, ids
++    seen_vertices = torch.zeros(vertices.shape[0], dtype=torch.bool, device=device)
++    seen_vertices[f[seen].reshape(-1)] = True
++    seen = seen_vertices[f].any(dim=1)
++
++    # (2) thin space in front: occupancy grid of the original surface, walk along the normal
++    pad = 4
++    n = grid + 2 * pad
++    to_idx = lambda p: (torch.floor((p + 0.5) * grid).long() + pad).clamp(0, n - 1)
++    occ = torch.zeros((n, n, n), dtype=torch.bool, device=device)
++    of = orig_faces.long()
++    tri = orig_vertices[of]
++    for p in (orig_vertices, tri.mean(dim=1), (tri[:, 0] + tri[:, 1]) / 2, (tri[:, 1] + tri[:, 2]) / 2,
++              (tri[:, 2] + tri[:, 0]) / 2):
++        i = to_idx(p)
++        occ[i[:, 0], i[:, 1], i[:, 2]] = True
++    del tri
++    # empty space not connected to the grid border (6-connectivity) is enclosed
++    # holes narrower than about 2 * close voxels do not connect a cavity to the outside
++    walls = occ
++    if close > 0:
++        walls = torch.nn.functional.max_pool3d(occ[None, None].half(), 2 * close + 1, stride=1, padding=close)[0, 0] > 0
++    empty = (~walls).cpu().numpy()
++    del walls
++    labels, count = scipy.ndimage.label(empty)
++    del empty
++    outside = np.unique(np.concatenate([labels[[0, -1]].ravel(), labels[:, [0, -1]].ravel(), labels[:, :, [0, -1]].ravel()]))
++    is_outside = np.zeros(count + 1, dtype=bool)
++    is_outside[outside[outside > 0]] = True
++    exterior = torch.from_numpy(is_outside[labels]).to(device)  # lookup table: no large temporaries
++    del labels
++    if close > 0:  # grow the exterior back over the thickened walls
++        exterior = torch.nn.functional.max_pool3d(exterior[None, None].half(), 2 * close + 1, stride=1, padding=close)[0, 0] > 0
++    enclosed = ~occ & ~exterior
++    del exterior
++    thin_front = torch.zeros_like(seen)
++    enclosed_front = torch.zeros_like(seen)
++    found_empty = torch.zeros_like(seen)
++    step = 0.5 / grid
++    for k in range(3, int(thin / step) + 1):  # start 1.5 voxels out, past the remeshing band
++        i = to_idx(centers + normals * (k * step))
++        o = occ[i[:, 0], i[:, 1], i[:, 2]]
++        thin_front |= o
++        first_empty = ~o & ~found_empty
++        enclosed_front |= first_empty & enclosed[i[:, 0], i[:, 1], i[:, 2]]
++        found_empty |= ~o
++    del occ, enclosed
++    return ~seen & (thin_front | enclosed_front)
++
++
+ def _vertex_tangents(vertices, faces, uvs, normals):
+     """Per-vertex tangents (xyz + handedness w) in the glTF convention for the baked textures.
+ 
+@@ -75,6 +159,7 @@
+     verbose: bool = False,
+     use_tqdm: bool = False,
+     normal_map: bool = False,
++    remove_hidden: bool = False,
+ ):
+     """
+     Convert an extracted mesh to a GLB file.
+@@ -100,6 +185,9 @@
+         mesh_cluster_smooth_strength: strength of smoothing for clustering in uv unwrapping
+         mesh_cluster_max_faces: split clusters larger than this before xatlas (0 = never); bounds the
+             UV unwrapping time when the fast clustering leaves one very large cluster
++        remove_hidden: with remesh, drop the inner offset surface that remeshing builds inside thick parts
++            (faces never seen from outside that face a thin space) before the final simplification, so the
++            face budget goes to the visible surface
+         verbose: whether to print verbose messages
+         normal_map: also bake a tangent-space normal map of the original (full-resolution) surface and
+             export vertex tangents, so a strongly decimated mesh keeps the fine geometric detail
+@@ -237,6 +325,15 @@
+         if verbose:
+             print(f"After remeshing: {mesh.num_vertices} vertices, {mesh.num_faces} faces")
+         
++        if remove_hidden:
++            # simplify first (faces large enough for the visibility test), drop hidden faces, simplify again
++            mesh.simplify(decimation_target * 3, verbose=verbose)
++            hidden = _hidden_faces(*mesh.read(), vertices, faces, grid=min(resolution, 512))
++            if verbose:
++                print(f"Removing {int(hidden.sum())} hidden faces of {mesh.num_faces}")
++            mesh.remove_faces((~hidden).contiguous())  # CuMesh keeps the flagged faces (the docstring says the opposite)
++            mesh.remove_unreferenced_vertices()
++            del hidden
+         # Simplify and clean the remeshed result (similar logic to above)
+         mesh.simplify(decimation_target, verbose=verbose)
+         if verbose:
