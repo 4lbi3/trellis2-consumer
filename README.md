@@ -164,6 +164,7 @@ Without `--auth`, anyone who can reach the port can generate: bind to `0.0.0.0` 
 | `patches/trellis2-09` | texels outside the UV charts filled on the GPU instead of OpenCV's Telea inpainting | export time (below) |
 | `patches/cumesh-05`, `trellis2-10` | one-sided remesh (`--one-sided-remesh`): no inner surface inside thick parts | face budget (below) |
 | `patches/cumesh-06` | remesh projection (`--remesh-project`) that never flips or collapses a face | accuracy (below) |
+| `patches/flexgemm-02`, `engine.write_glb` | fixed launch configuration of the texture-bake kernel; textures encoded in parallel | export time, identical output (below) |
 | `shims/nvdiffrast` | `rasterize`/`interpolate` in pure PyTorch | no HIP port of nvdiffrast's rasterizer, its GL backend needs EGL; non-commercial license |
 | `shims/streaming_models.py` | weight streaming (below) | memory on integrated GPUs |
 | `engine.py` (used by `generate.py` and `app.py`) | per-pipeline model selection, frozen weights, chunked FP32 LayerNorm, `malloc_trim` | memory |
@@ -354,6 +355,22 @@ The gain is smaller on the 780M: its 8-core CPU runs libigl and Telea faster tha
 optional: if it does not build, `setup.sh`/`setup.ps1` print a warning and the export uses libigl.
 On Windows it builds after one change (`patches/cubvh-01`: Thrust included before PyTorch's headers,
 the same `cuda::` ambiguity as in CuMesh).
+
+Two more savings with byte-identical output (RTX 3060, `512`, 200k faces, texture 1024):
+
+- the bake's Triton kernel (FlexGEMM's trilinear `grid_sample_3d`) was autotuned on the number of
+  texels, which is different at every export, so all 12 launch configurations were benchmarked every
+  time: 1.5 s, against 4 ms for the sampling itself. `patches/flexgemm-02` fixes the configuration
+  autotuning picked most often (>80% of the cached keys on an RTX 3060 and a 780M). Each output value
+  sums its 8 neighbours in the same order whatever the block sizes: all 12 configurations give
+  bit-identical results. The autotune cache also stops growing by one entry per export;
+- the WebP textures (base color, metallic-roughness, normal map) are encoded in parallel before trimesh
+  writes the GLB (`engine.write_glb`), with the same PIL call: 0.45–0.6 → 0.36–0.41 s.
+
+Checked end to end: with the simplification replayed (it is not deterministic) and the vertex normals and
+tangents accumulated in float64 (CuMesh and `to_glb` sum them with float atomics, whose order changes
+from run to run), the GLB is byte-identical before and after, on three objects. Without those two,
+two runs of the previous export differ from each other already.
 
 ## Verification
 

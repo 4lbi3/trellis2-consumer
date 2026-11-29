@@ -1,0 +1,29 @@
+diff --git a/flex_gemm/kernels/triton/grid_sample/config.py b/flex_gemm/kernels/triton/grid_sample/config.py
+index 38469ea..f75d53d 100644
+--- a/flex_gemm/kernels/triton/grid_sample/config.py
++++ b/flex_gemm/kernels/triton/grid_sample/config.py
+@@ -18,3 +18,11 @@ autotune_config = get_autotune_config(
+         triton.Config({'BM': 8,   'BK': 8 }, num_warps=2),
+     ]
+ )
++
++# Forward weighted sum (texture baking, decoding): one fixed launch configuration. Every output element
++# sums its V neighbours in the same order whatever the block sizes, so the result is bit-identical to
++# any autotuned choice; autotuning keyed on M (the number of query points, different at every export)
++# re-benchmarked all configurations on every call and grew the autotune cache by one entry each time.
++# BM=16, BK=8 is the configuration autotuning picked for >80% of the cached keys on an RTX 3060 and a
++# Radeon 780M.
++fwd_config = [triton.Config({'BM': 16, 'BK': 8}, num_warps=2)]
+diff --git a/flex_gemm/kernels/triton/grid_sample/indice_weighed_sum_fwd.py b/flex_gemm/kernels/triton/grid_sample/indice_weighed_sum_fwd.py
+index 5ea4efd..af3a3da 100644
+--- a/flex_gemm/kernels/triton/grid_sample/indice_weighed_sum_fwd.py
++++ b/flex_gemm/kernels/triton/grid_sample/indice_weighed_sum_fwd.py
+@@ -8,7 +8,7 @@ from . import config
+ 
+ 
+ @triton_autotune(
+-    configs=config.autotune_config,
++    configs=config.fwd_config,
+     key=['LOGN', 'M', 'C', 'V']
+ )
+ @triton.jit

@@ -154,6 +154,43 @@ class Timer:
         return _Stage()
 
 
+def write_glb(mesh, path):
+    """trimesh's GLB export, with the textures encoded to WebP in parallel threads beforehand (the same
+    PIL call trimesh makes, so the file is byte-identical); one texture after the other took ~0.4 s."""
+    from concurrent.futures import ThreadPoolExecutor
+    from io import BytesIO
+    import trimesh.exchange.gltf as gltf
+
+    material = getattr(getattr(mesh, "visual", None), "material", None)
+    images = [getattr(material, name, None) for name in
+              ("baseColorTexture", "metallicRoughnessTexture", "normalTexture", "emissiveTexture", "occlusionTexture")]
+    images = [im for im in images if hasattr(im, "format")]
+
+    def encode(im):
+        with BytesIO() as f:
+            im.save(f, format="WEBP")
+            return f.getvalue()
+
+    with ThreadPoolExecutor(max(len(images), 1)) as pool:
+        encoded = dict(zip(map(id, images), pool.map(encode, images)))
+    append_image = gltf._append_image
+
+    def append_encoded(img, tree, buffer_items, extension_webp):
+        data = encoded.get(id(img)) if extension_webp else None
+        if data is None:
+            return append_image(img, tree, buffer_items, extension_webp)
+        index = gltf._buffer_append(buffer_items, data)
+        tree["images"].append({"bufferView": index, "mimeType": "image/webp"})
+        return len(tree["images"]) - 1
+
+    gltf._append_image = append_encoded
+    try:
+        mesh.export(str(path), file_type="glb", extension_webp=True)
+    finally:
+        gltf._append_image = append_image
+    return path
+
+
 def model_snapshot(repo, local_only=True):
     return snapshot_download(repo, revision=PINS[repo], local_files_only=local_only)
 
@@ -336,7 +373,7 @@ class Engine:
                         os.environ["TRELLIS_BVH"] = bvh_env
                 del mesh
                 Path(output).parent.mkdir(parents=True, exist_ok=True)
-                glb.export(str(output), file_type="glb", extension_webp=True)
+                write_glb(glb, output)
                 if normal_map:
                     o_voxel.postprocess.glb_promote_tangents(str(output))
         return {
