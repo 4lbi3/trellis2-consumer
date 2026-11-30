@@ -99,15 +99,28 @@ def _expandable_segments():
     return "expandable_segments:true" in conf.replace(" ", "").lower()
 
 
-class plain_segments_where_paged:
-    """Export under WSL2 with expandable segments: switch new allocations to plain cudaMalloc segments.
+def _extensions_in_torch_pool():
+    """True when CuMesh (and cubvh) allocate from PyTorch's caching allocator (patches/cumesh-09, cubvh-02)."""
+    try:
+        import cumesh
+        return bool(getattr(cumesh, "TORCH_ALLOCATOR", False))
+    except ImportError:
+        return False
 
-    The export also allocates outside PyTorch (CuMesh, the cubvh BVH: ~1-1.5 GiB on a 22M-face mesh).
-    When the VRAM is full there, WSL2 answers the growth of an expandable segment with "device not
-    ready" (the run aborts), while a plain cudaMalloc is paged to RAM (slower, but it completes)."""
+
+class plain_segments_where_paged:
+    """Export under WSL2 with expandable segments and extensions that allocate outside PyTorch: switch new
+    allocations to plain cudaMalloc segments.
+
+    Without patches/cumesh-09 and cubvh-02 the export also allocates outside PyTorch (CuMesh, the cubvh
+    BVH: ~1-1.5 GiB on a 22M-face mesh). When the VRAM is full there, WSL2 answers the growth of an
+    expandable segment with "device not ready" (the run aborts), while a plain cudaMalloc is paged to
+    RAM (slower, but it completes). With them everything is in PyTorch's pool, under the allocator cap,
+    and expandable segments stay on: plain segments fragment (bonsai's export ran out of memory under
+    the 5.0 GiB cap of the laptop with 1.0 GiB reserved but free)."""
 
     def __enter__(self):
-        self.active = _driver_pages_to_ram() and _expandable_segments()
+        self.active = _driver_pages_to_ram() and _expandable_segments() and not _extensions_in_torch_pool()
         if self.active:
             torch.cuda.empty_cache()
             torch.cuda.memory._set_allocator_settings("expandable_segments:False")

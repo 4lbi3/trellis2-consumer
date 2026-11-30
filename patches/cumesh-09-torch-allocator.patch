@@ -1,3 +1,17 @@
+diff --git a/cumesh/__init__.py b/cumesh/__init__.py
+index 558565a..0d43dd2 100644
+--- a/cumesh/__init__.py
++++ b/cumesh/__init__.py
+@@ -1,4 +1,7 @@
+ from . import remeshing
+ from .cumesh import CuMesh
+ from .bvh import cuBVH
+-from .xatlas import Atlas
+\ No newline at end of file
++from .xatlas import Atlas
++# Device memory comes from PyTorch's caching allocator (patches/cumesh-09): CuMesh's buffers count against the
++# same pool and cap as the tensors around them.
++TORCH_ALLOCATOR = True
 diff --git a/src/utils.h b/src/utils.h
 index aeaf2d8..f3d6cd5 100644
 --- a/src/utils.h
