@@ -47,8 +47,11 @@ def _site(frames, cpp=False):
     the innermost CuMesh C++ function."""
     if cpp:
         for f in frames:
-            if "cumesh::" in f.get("name", ""):
+            if "cumesh::" in f.get("name", "") or "cubvh::" in f.get("name", ""):
                 return f.get("name", "")[:120]
+        for f in frames:
+            if f.get("filename", "").endswith(".py") and "torch/" not in f.get("filename", ""):
+                return f"{f['filename'].split('/')[-1]}:{f.get('line')} {f.get('name')}"
     for f in frames:
         fn = f.get("filename", "")
         if any(k in fn for k in ("o_voxel", "cumesh", "engine.py", "nvdiffrast")):
@@ -89,6 +92,8 @@ def main():
     ap.add_argument("--texture-size", type=int, default=1024)
     ap.add_argument("--decimation", type=int, default=200000)
     ap.add_argument("--snapshot", action="store_true", help="record allocations; print what is live at the peak")
+    ap.add_argument("--snapshot-remesh", action="store_true",
+                    help="record only the remesh call, with C++ frames")
     ap.add_argument("--snapshot-simplify", action="store_true",
                     help="record only the first CuMesh.simplify call, with C++ frames (slow to symbolize)")
     a = ap.parse_args()
@@ -107,7 +112,19 @@ def main():
     if a.snapshot:
         torch.cuda.memory._record_memory_history(max_entries=2_000_000, stacks="python")
     saved = cumesh.remeshing.remesh_narrow_band_dc
-    cumesh.remeshing.remesh_narrow_band_dc = timer.phase("remesh", saved)
+    if a.snapshot_remesh:
+        def remesh(*args, **kwargs):
+            base = torch.cuda.memory_allocated()
+            torch.cuda.memory._record_memory_history(max_entries=500_000, stacks="all")
+            try:
+                return saved(*args, **kwargs)
+            finally:
+                print(f"remesh: allocated before {base / 2**30:.2f} GiB")
+                peak_report(torch.cuda.memory._snapshot(), cpp=True)
+                torch.cuda.memory._record_memory_history(enabled=None)
+    else:
+        remesh = saved
+    cumesh.remeshing.remesh_narrow_band_dc = timer.phase("remesh", remesh)
     if a.snapshot_simplify:
         import cumesh as cm
         orig_simplify, done = cm.CuMesh.simplify, []

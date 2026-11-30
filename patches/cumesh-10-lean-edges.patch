@@ -96,3 +96,34 @@ index 0c9c9b6..fe5452c 100644
  }
  
  
+diff --git a/src/shared.cu b/src/shared.cu
+index 8e1952e..daa8629 100644
+--- a/src/shared.cu
++++ b/src/shared.cu
+@@ -100,20 +100,23 @@ void sort_adjacency(int* adj, size_t N, const int* offsets, size_t num_segments,
+     CUDA_CHECK(cudaGetLastError());
+     int end_bit = 32;
+     while (end_bit < 64 && (static_cast<uint64_t>(num_segments) >> (end_bit - 32)) > 0) end_bit++;
++    // double-buffer sort over the two halves of `keys` (cumesh-10): same order, and cub's temporary
++    // storage holds no extra copy of the keys (it stays in cub_temp_storage, reused by later calls)
++    cub::DoubleBuffer<uint64_t> sort_keys(keys.ptr, keys.ptr + N);
+     size_t temp_storage_bytes = 0;
+     CUDA_CHECK(cub::DeviceRadixSort::SortKeys(
+         nullptr, temp_storage_bytes,
+-        keys.ptr, keys.ptr + N,
++        sort_keys,
+         static_cast<int>(N), 0, end_bit, stream
+     ));
+     cub_temp_storage.resize(temp_storage_bytes);
+     CUDA_CHECK(cub::DeviceRadixSort::SortKeys(
+         cub_temp_storage.ptr, temp_storage_bytes,
+-        keys.ptr, keys.ptr + N,
++        sort_keys,
+         static_cast<int>(N), 0, end_bit, stream
+     ));
+     adjacency_from_keys_kernel<<<(N + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0, stream>>>(
+-        keys.ptr + N, static_cast<int>(N), adj
++        sort_keys.Current(), static_cast<int>(N), adj
+     );
+     CUDA_CHECK(cudaGetLastError());
+     keys.free();
