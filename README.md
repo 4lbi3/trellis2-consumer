@@ -98,7 +98,8 @@ python generate.py IMAGE.png OUT.glb
 
 flash-attn has no official Windows wheel, so on native Windows generation uses PyTorch SDPA by default;
 `setup.ps1 -FlashAttnWheel <file or URL>` installs a flash-attn 2.7.3 wheel for PyTorch 2.6 / CUDA 12 /
-Python 3.12 that you have built or trust, and `env.ps1` then selects it automatically.
+Python 3.12 that you have built or trust, and `env.ps1` then selects it automatically. This option is
+untested on Windows so far; the verified Windows configuration is the default, SDPA.
 
 `env.local.ps1` plays the role of `env.local.sh`. The repository keeps LF line endings on every
 platform (`.gitattributes`), whatever `core.autocrlf` says; before that file existed, a clone with
@@ -219,6 +220,7 @@ The choice is made once at startup (`patches/trellis2-17`) and printed, e.g.
 - `ATTN_BACKEND=sdpa` (or `--attn sdpa` in `generate.py`/`app.py`) forces SDPA on every backend;
   `SPARSE_ATTN_BACKEND` overrides the sparse attention alone, as upstream.
 - On ROCm nothing changes: SDPA (AOTriton kernels) in both paths.
+- Native Windows: SDPA by default (no official flash-attn wheel); flash-attn there is untested.
 
 Each run's report records the backends (`"attention": {"dense": ..., "sparse": ..., "flash_attn": ...}`).
 flash-attn is BSD-3-Clause.
@@ -658,7 +660,11 @@ more at `1024_cascade` (about 2% of the export); same GPU memory peak.
 - On NVIDIA with SDPA (no flash-attn, or `ATTN_BACKEND=sdpa`), SDPA uses PyTorch's own flash/memory-
   efficient kernels. PyTorch's Windows wheels have no FlashAttention kernel: SDPA uses the memory-efficient
   or cuDNN kernels instead, at the same overall speed here. The NVIDIA times and memory peaks in this
-  README were measured with SDPA, before flash-attn became the default.
+  README were measured with SDPA, before flash-attn became the default. flash-attn costs nothing on an
+  RTX 3060 12 GB capped at 5.5 GiB: over the 40-case regression suite (3 runs each, same machine) generation
+  took 2551 s with flash-attn and 2563 s with SDPA (-0.4%), with the same GPU peak (4.07 GiB); the export
+  time and peak follow the geometry of the sample, which differs (+4% and -0.2 GiB here). On the RTX 3060
+  Laptop the 512 pipeline peaks at 3.71 GiB with either backend.
 - Native Windows build notes (handled by `setup.ps1`): nvcc 12.4's `cudafe++` crashes on these sources
   with C++20, so Windows builds use C++17; CUB is pre-included (`NVCC_APPEND_FLAGS=--pre-include
   cub/cub.cuh`) because after PyTorch's headers (global `using namespace at`) MSVC finds `cuda::`
