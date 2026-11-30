@@ -6,11 +6,15 @@
 #        Visual Studio Build Tools 2019 or 2022 with "Desktop development with C++" (CUDA 12.4 does not
 #        support newer MSVC versions), git, uv (https://docs.astral.sh/uv/).
 # Keep the repository in a short path (e.g. C:\trellis2): the extension builds create long file paths.
+# Attention: flash-attn (the backend of the original TRELLIS.2) has no official Windows wheel, so by default
+#   generation uses PyTorch SDPA (works; samples differ from the original's). -FlashAttnWheel installs a
+#   flash-attn 2.7.3 wheel for torch 2.6 / cu12x / this Python that you trust (file or URL).
 # Then:  . .\env.ps1; python download_models.py --pipelines 512
 param(
     [string]$PythonVersion = "3.12",
     [string]$CudaHome = $(if ($env:CUDA_HOME) { $env:CUDA_HOME } elseif ($env:CUDA_PATH_V12_4) { $env:CUDA_PATH_V12_4 } else { "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.4" }),
-    [int]$MaxJobs = 4
+    [int]$MaxJobs = 4,
+    [string]$FlashAttnWheel = ""
 )
 $ErrorActionPreference = "Stop"
 $ProgressPreference = "SilentlyContinue"
@@ -77,6 +81,20 @@ Get-Content (Join-Path $Root "requirements-lock.txt") | Where-Object { $_ -notma
 Run uv pip install -q -p $Py -r $Lock $TritonPin
 Run uv pip install -q -p $Py --no-deps $Utils3d   # --no-deps: keeps plyfile (GPL) out
 Remove-Item $Lock
+
+if ($FlashAttnWheel) {
+    Step "flash-attn from $FlashAttnWheel (attention of the original TRELLIS.2; optional)"
+    # optional: if it does not install or load against this torch, generation falls back to SDPA
+    $ErrorActionPreference = "Continue"
+    & uv pip install -q -p $Py --no-deps $FlashAttnWheel
+    $ok = $LASTEXITCODE -eq 0
+    if ($ok) { & $Py -c "import flash_attn, flash_attn_2_cuda; print('   flash-attn', flash_attn.__version__)"; $ok = $LASTEXITCODE -eq 0 }
+    if (-not $ok) {
+        & uv pip uninstall -q -p $Py flash-attn 2>&1 | Out-Null
+        Write-Warning "flash-attn not installed: attention will use PyTorch SDPA (works, but samples differ from the original TRELLIS.2)"
+    }
+    $ErrorActionPreference = "Stop"
+}
 
 Step "sources at pinned commits + patches"
 New-Item -ItemType Directory -Force $Src | Out-Null

@@ -215,7 +215,11 @@ def main():
     ap.add_argument("--gallery", nargs="+", default=None,
                     help="folders scanned (recursively) for GLBs (default: ./outputs)")
     ap.add_argument("--no-stream", action="store_true", help="disable weight streaming")
+    ap.add_argument("--attn", default=None, choices=["auto", "flash_attn", "sdpa"],
+                    help="attention backend (default: ATTN_BACKEND, else auto = flash_attn on CUDA when installed)")
     args = ap.parse_args()
+    if args.attn is not None:
+        os.environ["ATTN_BACKEND"] = os.environ["SPARSE_ATTN_BACKEND"] = args.attn
 
     pipelines = args.pipelines or available_pipelines()
     if not pipelines:

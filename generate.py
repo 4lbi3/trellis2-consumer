@@ -61,10 +61,15 @@ def main():
                     help="birefnet = MIT (default); rmbg2 = RMBG-2.0, non-commercial use only")
     ap.add_argument("--rembg-dtype", default="fp16", choices=["fp16", "fp32"])
     ap.add_argument("--report", default=None, help="JSON report path (default: runs/<timestamp>/report.json)")
+    ap.add_argument("--attn", default=None, choices=["auto", "flash_attn", "sdpa"],
+                    help="attention backend, dense and sparse (default: ATTN_BACKEND, else auto = flash_attn on "
+                         "CUDA when installed, as the original; sdpa on ROCm or without flash_attn)")
     args = ap.parse_args()
     if args.stream and args.profile != "low-vram":
         raise SystemExit("--stream requires --profile low-vram (use --no-stream with all-gpu)")
 
+    if args.attn is not None:
+        os.environ["ATTN_BACKEND"] = os.environ["SPARSE_ATTN_BACKEND"] = args.attn
     if args.decode_tiles is not None:
         os.environ["TRELLIS_DECODE_TILES"] = args.decode_tiles
     if args.decode_tile_voxels is not None:

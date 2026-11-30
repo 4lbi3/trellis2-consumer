@@ -1,5 +1,5 @@
 """Final check of setup.sh / setup.ps1: extensions import, CuMesh's research-only cubvh absent, no copyleft
-module loaded, which BVH the export uses."""
+module loaded, which BVH the export and which attention backend generation uses."""
 import importlib.util, sys
 import torch
 props = torch.cuda.get_device_properties(0)
@@ -20,3 +20,18 @@ bad = [m for m in ("plyfile", "easydict") if m in sys.modules]
 assert not bad, f"copyleft modules loaded: {bad}"
 print("OK: extensions import, CuMesh's cubvh absent, no copyleft module loaded")
 print("BVH for the export:", "GPU (MIT cubvh)" if bvh == "gpu" else "CPU (libigl): cubvh not available")
+
+from trellis2.modules.attention import config as attn_config
+from trellis2.modules.sparse import config as sparse_config
+used = {attn_config.BACKEND, sparse_config.ATTN}
+if "flash_attn" in used:
+    # one call to check that its kernels run on this GPU (same function and layout as the dense attention)
+    import flash_attn
+    q, k, v = torch.randn(3, 1, 256, 2, 64, device="cuda", dtype=torch.float16).unbind(0)
+    out = flash_attn.flash_attn_func(q, k, v)
+    ref = torch.nn.functional.scaled_dot_product_attention(*(t.transpose(1, 2) for t in (q, k, v))).transpose(1, 2)
+    assert (out - ref).abs().max().item() < 1e-2, "flash_attn result does not match SDPA"
+    print(f"Attention: flash_attn {flash_attn.__version__}, as the original TRELLIS.2")
+else:
+    print(f"Attention: {attn_config.BACKEND} (dense), {sparse_config.ATTN} (sparse)"
+          + ("" if torch.version.hip else " -- flash_attn not used: samples differ from the original TRELLIS.2"))

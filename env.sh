@@ -9,8 +9,10 @@ if [ -z "${BACKEND:-}" ]; then
 fi
 export BACKEND
 export MAX_JOBS=${MAX_JOBS:-8}
-# Attention: PyTorch SDPA everywhere (no flash_attn/xformers build needed)
-export ATTN_BACKEND=sdpa SPARSE_ATTN_BACKEND=sdpa SPARSE_CONV_BACKEND=flex_gemm
+# Attention (patches/trellis2-17): ATTN_BACKEND unset = auto: flash-attn on NVIDIA when installed, as the
+# original TRELLIS.2 (same samples, bit for bit); PyTorch SDPA on ROCm or without flash-attn.
+# `export ATTN_BACKEND=sdpa` forces SDPA (the sparse attention follows unless SPARSE_ATTN_BACKEND is set).
+export SPARSE_CONV_BACKEND=flex_gemm
 
 if [ "$BACKEND" = rocm ]; then
 export GPU_ARCH="${GPU_ARCH:-gfx1103}"
@@ -29,7 +31,7 @@ export TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1
 # With flash attention available there is no need to chunk queries in the sparse sdpa backend
 export TRELLIS_SDPA_CHUNK_ELEMS=1099511627776
 else
-# NVIDIA: SDPA uses its native flash/memory-efficient kernels
+# NVIDIA without flash-attn (or ATTN_BACKEND=sdpa): SDPA uses its native flash/memory-efficient kernels
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 export PATH="$CUDA_HOME/bin:$PATH"
 export TRELLIS_SDPA_CHUNK_ELEMS=1099511627776

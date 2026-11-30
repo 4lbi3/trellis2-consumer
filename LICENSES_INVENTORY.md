@@ -42,8 +42,10 @@ model cards. **This is not legal advice**: it is a list for whoever has to revie
   (cuBLAS, cuDNN, cuFFT, cuRAND, cuSOLVER, cuSPARSE, cuSPARSELt, NCCL, CUDA runtime, NVRTC, nvJitLink, CUPTI,
   NVTX) are "NVIDIA Proprietary Software": NVIDIA's license for these redistributable runtime libraries allows
   commercial use, under its own terms (e.g. no reverse engineering). The CUDA toolkit (`nvcc`) is only used
-  to build CuMesh, FlexGEMM and o-voxel. triton 3.2 (MIT), sympy 1.13.1 (BSD). No non-commercial NVIDIA
-  research code is used on this backend either (no nvdiffrast, no cubvh).
+  to build CuMesh, FlexGEMM and o-voxel. triton 3.2 (MIT), sympy 1.13.1 (BSD). flash-attn 2.7.3
+  (BSD-3-Clause; bundles CUTLASS, BSD-3-Clause), the attention of the original TRELLIS.2, installed from its
+  official wheel; optional. No non-commercial NVIDIA research code is used on this backend either (no
+  nvdiffrast, no cubvh).
 - **Native Windows** (`setup.ps1`): `triton-windows` 3.2 (MIT, community build of Triton for FlexGEMM's kernels);
   the CUDA Toolkit and Visual Studio Build Tools are only used to compile the extensions.
 - **Python**: transformers, timm, kornia, kornia_rs, huggingface_hub, hf-xet, safetensors, tokenizers, requests,

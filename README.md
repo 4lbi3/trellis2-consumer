@@ -48,6 +48,8 @@ NVIDIA on Linux or WSL2 (`setup.sh`, `BACKEND=cuda`):
 - NVIDIA driver, a CUDA 12.x toolkit with `nvcc` (12.4 matches the pinned PyTorch 2.6.0+cu124; set
   `CUDA_HOME` if it is not `/usr/local/cuda`), `git`, `gcc`/`g++`, `uv`.
 - Verified: RTX 3060 Laptop GPU (6 GB, sm_86) under WSL2 with Ubuntu 24.04 and CUDA 12.4.
+- flash-attn, the attention of the original TRELLIS.2, needs an RTX 30 or newer (compute capability
+  8.0+); older GPUs run with PyTorch SDPA ([Attention backend](#attention-backend)).
 
 NVIDIA on native Windows (`setup.ps1`):
 
@@ -78,6 +80,12 @@ ends with a check: extensions import, `cubvh` is absent, no copyleft module is l
 this repository, run it again: it resets the sources in `third_party/` to their pinned commits and
 applies every patch from scratch (edits made by hand there are discarded).
 
+On NVIDIA, `setup.sh` also installs flash-attn 2.7.3, the version and attention backend of the original
+TRELLIS.2, from the official prebuilt wheel for PyTorch 2.6 / CUDA 12 / Python 3.12 (SHA-256 checked,
+~190 MB, no compilation). `FLASH_ATTN=build ./setup.sh` compiles it instead (hours; for other Python
+versions), `FLASH_ATTN=0` skips it. If it cannot be installed the setup continues and generation uses
+PyTorch SDPA ([Attention backend](#attention-backend)).
+
 On native Windows, from PowerShell in a short path (for example `C:\trellis2`; the builds create long
 file names):
 
@@ -87,6 +95,10 @@ powershell -ExecutionPolicy Bypass -File setup.ps1     # venv, CUDA PyTorch, tri
 python download_models.py --pipelines 512
 python generate.py IMAGE.png OUT.glb
 ```
+
+flash-attn has no official Windows wheel, so on native Windows generation uses PyTorch SDPA by default;
+`setup.ps1 -FlashAttnWheel <file or URL>` installs a flash-attn 2.7.3 wheel for PyTorch 2.6 / CUDA 12 /
+Python 3.12 that you have built or trust, and `env.ps1` then selects it automatically.
 
 `env.local.ps1` plays the role of `env.local.sh`. The repository keeps LF line endings on every
 platform (`.gitattributes`), whatever `core.autocrlf` says; before that file existed, a clone with
@@ -126,6 +138,7 @@ python preview_glb.py OUT.glb OUT_preview.png      # 4 views, no OpenGL needed
 | `--texture-fill` | `gpu` (default), `telea` | fill of the texels outside the UV charts; `telea` = OpenCV inpainting (previous behavior) (below) |
 | `--decode-tiles` | `auto` (default), `off`, `force` | decode the last VAE levels region by region on large objects: same output, lower GPU peak; `off` = whole object (previous behavior) (below) |
 | `--decode-tile-voxels N` | default: from the usable GPU memory (250k–2M) | last-level voxels per decoder tile (estimated) |
+| `--attn` | `auto` (default), `flash_attn`, `sdpa` | attention backend, dense and sparse; `auto` = flash-attn on NVIDIA when installed (as the original), SDPA otherwise; also `ATTN_BACKEND` (below) |
 | `--seed`, `--steps` | 42, 12 | |
 
 Each run writes a JSON report with per-stage time and memory peaks, streaming loads and BVH queries.
@@ -158,6 +171,7 @@ Without `--auth`, anyone who can reach the port can generate: bind to `0.0.0.0` 
 | Component | Change | Why |
 |---|---|---|
 | `patches/trellis2-01` | `sdpa` backend for sparse attention | flash_attn/xformers are CUDA-only |
+| `patches/trellis2-17` | attention backend chosen at startup: flash-attn on NVIDIA when installed, as the original; SDPA on ROCm, without flash-attn or before compute capability 8.0 | same samples as the original on NVIDIA (below) |
 | `patches/trellis2-02` | free decoder and export intermediates | memory peaks |
 | `patches/trellis2-03` | BiRefNet in fp16 | 4× faster, half the memory, equivalent masks |
 | `patches/trellis2-04` | no `easydict` (LGPL) and `plyfile` (GPL) at runtime | licensing |
@@ -178,6 +192,36 @@ Without `--auth`, anyone who can reach the port can generate: bind to `0.0.0.0` 
 | `shims/streaming_models.py` | weight streaming (below) | memory on integrated GPUs |
 | `shims/lean_decoder.py`, `patches/cumesh-08` | same decoder and remeshing outputs with lower peaks (below) | `1024` on 6 GB |
 | `engine.py` (used by `generate.py` and `app.py`) | per-pipeline model selection, frozen weights, chunked FP32 LayerNorm, `malloc_trim`, allocator settings | memory |
+
+### Attention backend
+
+On NVIDIA the default is flash-attn, called exactly as in the original TRELLIS.2 (same package and version,
+same functions: `flash_attn_func` for the dense attention, `flash_attn_varlen_func` and
+`flash_attn_varlen_qkvpacked_func` for the sparse attention, same tensor layouts and dtypes). The reason is
+measured: with flash-attn, generation is bit-identical to the original, stage by stage, through the
+decoders and the cleanup of the export, on the same GPU (RTX 3060, two test objects at `1024_cascade`).
+PyTorch SDPA is not, even forced to its own FlashAttention kernel: of 90 attention calls recorded during a
+generation (30 per function) and replayed through both, 70 differ from flash-attn, by 3–5e-5 relative L2
+error (median per function) and up to 8e-5, because the kernels accumulate in a different order. Replayed
+through flash-attn in this repository's environment, all 90 are bit-identical. These rounding differences are
+amplified by the 12 sampling steps into a different sample of the same object: same object and quality,
+different small details, with a geometric difference from the original (mean distance 0.003, volume IoU
+0.95) of the same size as the one between the original run on two GPU models. With flash-attn the final
+GLB matched the original's within the original's own run-to-run noise (mean distance 0.0002, IoU 1.00);
+the remaining differences come from the export (BVH, rasterizer, deterministic simplification; below).
+
+The choice is made once at startup (`patches/trellis2-17`) and printed, e.g.
+`[ATTENTION] Using backend: flash_attn (auto: flash_attn 2.7.3)`:
+
+- `ATTN_BACKEND` unset (`env.sh`/`env.ps1` leave it unset) or `auto`: flash-attn on an NVIDIA GPU with
+  compute capability 8.0+ when the package imports; otherwise PyTorch SDPA, with the reason in the same
+  line (`ROCm`, `flash_attn not importable (...)`, `flash_attn needs compute capability 8.0+`).
+- `ATTN_BACKEND=sdpa` (or `--attn sdpa` in `generate.py`/`app.py`) forces SDPA on every backend;
+  `SPARSE_ATTN_BACKEND` overrides the sparse attention alone, as upstream.
+- On ROCm nothing changes: SDPA (AOTriton kernels) in both paths.
+
+Each run's report records the backends (`"attention": {"dense": ..., "sparse": ..., "flash_attn": ...}`).
+flash-attn is BSD-3-Clause.
 
 ### Weight streaming
 
@@ -611,9 +655,10 @@ more at `1024_cascade` (about 2% of the export); same GPU memory peak.
 
 - Sampling is compute-bound: the 780M runs at ~2.4–2.5 GHz of 2.6 max, ~47 W, up to 90 °C. The RTX
   3060 Laptop draws 52–76 W and throttles at 88–93 °C (mean SM clock 0.7–1.5 GHz): cooling matters.
-- On NVIDIA, SDPA uses PyTorch's own flash/memory-efficient kernels; no flash-attn build is needed.
-  PyTorch's Windows wheels have no FlashAttention kernel: SDPA uses the memory-efficient or cuDNN
-  kernels instead, at the same overall speed here.
+- On NVIDIA with SDPA (no flash-attn, or `ATTN_BACKEND=sdpa`), SDPA uses PyTorch's own flash/memory-
+  efficient kernels. PyTorch's Windows wheels have no FlashAttention kernel: SDPA uses the memory-efficient
+  or cuDNN kernels instead, at the same overall speed here. The NVIDIA times and memory peaks in this
+  README were measured with SDPA, before flash-attn became the default.
 - Native Windows build notes (handled by `setup.ps1`): nvcc 12.4's `cudafe++` crashes on these sources
   with C++20, so Windows builds use C++17; CUB is pre-included (`NVCC_APPEND_FLAGS=--pre-include
   cub/cub.cuh`) because after PyTorch's headers (global `using namespace at`) MSVC finds `cuda::`

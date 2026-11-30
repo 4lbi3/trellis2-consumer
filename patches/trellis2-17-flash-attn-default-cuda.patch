@@ -1,0 +1,72 @@
+diff --git a/trellis2/modules/attention/config.py b/trellis2/modules/attention/config.py
+index a6d5180..2871fb7 100644
+--- a/trellis2/modules/attention/config.py
++++ b/trellis2/modules/attention/config.py
+@@ -2,6 +2,34 @@ from typing import *
+ 
+ BACKEND = 'flash_attn' 
+ DEBUG = False
++_AUTO = None
++
++
++def auto_backend():
++    """
++    Backend used when ATTN_BACKEND is unset or 'auto': flash_attn, as in the original, on a CUDA GPU
++    where the package imports and runs (compute capability 8.0+); PyTorch SDPA otherwise (ROCm, no
++    flash_attn, older GPUs). SDPA is not bit-identical to flash_attn, even with its own flash kernel,
++    so on CUDA only flash_attn reproduces the original's samples. Returns (backend, reason).
++    """
++    global _AUTO
++    if _AUTO is None:
++        import torch
++        if torch.version.hip is not None:
++            _AUTO = ('sdpa', 'ROCm')
++        elif not torch.cuda.is_available():
++            _AUTO = ('sdpa', 'no CUDA device')
++        elif torch.cuda.get_device_capability(0) < (8, 0):
++            _AUTO = ('sdpa', 'flash_attn needs compute capability 8.0+, this GPU is %d.%d' % torch.cuda.get_device_capability(0))
++        else:
++            try:
++                import flash_attn
++                _AUTO = ('flash_attn', f'flash_attn {getattr(flash_attn, "__version__", "?")}')
++            except Exception as e:
++                msg = (str(e).strip().splitlines() or [''])[0][:160]
++                _AUTO = ('sdpa', f'flash_attn not importable ({type(e).__name__}: {msg})')
++    return _AUTO
++
+ 
+ def __from_env():
+     import os
+@@ -12,12 +40,16 @@ def __from_env():
+     env_attn_backend = os.environ.get('ATTN_BACKEND')
+     env_attn_debug = os.environ.get('ATTN_DEBUG')
+     
++    why = ''
+     if env_attn_backend is not None and env_attn_backend in ['xformers', 'flash_attn', 'flash_attn_3', 'sdpa', 'naive']:
+         BACKEND = env_attn_backend
++    else:
++        BACKEND, why = auto_backend()
++        why = f" (auto: {why})"
+     if env_attn_debug is not None:
+         DEBUG = env_attn_debug == '1'
+ 
+-    print(f"[ATTENTION] Using backend: {BACKEND}")
++    print(f"[ATTENTION] Using backend: {BACKEND}{why}")
+         
+ 
+ __from_env()
+diff --git a/trellis2/modules/sparse/config.py b/trellis2/modules/sparse/config.py
+index 1f62cc7..325fcae 100644
+--- a/trellis2/modules/sparse/config.py
++++ b/trellis2/modules/sparse/config.py
+@@ -23,6 +23,10 @@ def __from_env():
+         DEBUG = env_sparse_debug == '1'
+     if env_sparse_attn_backend is not None and env_sparse_attn_backend in ['xformers', 'flash_attn', 'flash_attn_3', 'sdpa']:
+         ATTN = env_sparse_attn_backend
++    else:
++        # unset or 'auto': same choice as the dense attention (flash_attn on CUDA if available, else sdpa)
++        from ..attention.config import auto_backend
++        ATTN = auto_backend()[0]
+         
+     print(f"[SPARSE] Conv backend: {CONV}; Attention backend: {ATTN}")
+         

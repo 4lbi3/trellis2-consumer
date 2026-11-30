@@ -131,6 +131,18 @@ class plain_segments_where_paged:
             torch.cuda.memory._set_allocator_settings("expandable_segments:True")
 
 
+def attention_backends():
+    """Attention backends in use (dense, sparse) and the flash_attn version: the generated sample depends on
+    them (sdpa and flash_attn round differently; only flash_attn reproduces the original on CUDA)."""
+    from trellis2.modules.attention import config as dense
+    from trellis2.modules.sparse import config as sparse
+    out = {"dense": dense.BACKEND, "sparse": sparse.ATTN}
+    if "flash_attn" in out.values():
+        import flash_attn
+        out["flash_attn"] = getattr(flash_attn, "__version__", "?")
+    return out
+
+
 def release_memory():
     gc.collect()
     if torch.cuda.is_initialized():
@@ -597,6 +609,7 @@ class Engine:
                        "stream": self.stream, "profile": self.profile,
                        "rembg": self.rembg, "rembg_dtype": self.rembg_dtype},
             "device": torch.cuda.get_device_name(0), "torch": torch.__version__, "gpu_limit_gib": self.gpu_limit_gib,
+            "attention": attention_backends(),
             "stages": timer.rows, "total_seconds": round(sum(r["seconds"] for r in timer.rows), 1),
             "phases": timer.phases,
             "stream_loads": [{"model": n, "seconds": s, "gib": g}

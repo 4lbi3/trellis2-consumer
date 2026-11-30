@@ -8,7 +8,9 @@
 # Needs: git, uv (https://docs.astral.sh/uv/), gcc/g++.
 #   ROCm: access to /dev/kfd and /dev/dri (render group).
 #   CUDA: NVIDIA driver and a CUDA 12.x toolkit with nvcc (12.4 matches the pinned PyTorch build);
-#         also works under WSL2.
+#         also works under WSL2. flash-attn (the attention of the original TRELLIS.2) is installed from
+#         its official prebuilt wheel; FLASH_ATTN=build compiles it instead (hours), FLASH_ATTN=0 skips it.
+#         Without it generation uses PyTorch SDPA: it works, but the samples differ from the original's.
 # Then:  source env.sh && python download_models.py --pipelines 512   (DINOv3 needs `hf auth login`)
 set -euo pipefail
 
@@ -82,6 +84,52 @@ if [ "$BACKEND" = cuda ]; then
 fi
 uv pip install -q -p "$PY" -r "$LOCK"
 uv pip install -q -p "$PY" --no-deps "$UTILS3D"   # --no-deps: keeps plyfile (GPL) out
+
+if [ "$BACKEND" = cuda ] && [ "${FLASH_ATTN:-wheel}" != 0 ]; then
+  # Same version as upstream TRELLIS.2 (its setup.sh: flash-attn==2.7.3). SDPA is not bit-identical to it,
+  # even with its own flash kernel, and 12 sampling steps turn that into a different sample (README).
+  # Optional: if it does not install or import, generation falls back to SDPA (env.sh, ATTN_BACKEND=auto).
+  FA_VER=2.7.3
+  step "flash-attn $FA_VER (attention of the original TRELLIS.2; optional)"
+  fa_ok=0
+  if "$PY" -c "import sys, flash_attn, flash_attn_2_cuda; sys.exit(flash_attn.__version__ != '$FA_VER')" 2>/dev/null; then
+    fa_ok=1   # already installed by an earlier run
+  elif [ "${FLASH_ATTN:-wheel}" = build ]; then
+    # nvcc build of every kernel: hours with a low MAX_JOBS, several GB of RAM per job. sm_80 code only
+    # (runs on every RTX 30/40); the official wheel also has sm_90. Same source, but not the same binary
+    # as the wheel the original uses: bit-identity is only verified with the wheel.
+    if FLASH_ATTENTION_FORCE_BUILD=TRUE FLASH_ATTN_CUDA_ARCHS="${FLASH_ATTN_CUDA_ARCHS:-80}" MAX_JOBS="${MAX_JOBS:-2}" \
+         uv pip install -q -p "$PY" --no-build-isolation --no-deps --no-binary flash-attn "flash-attn==$FA_VER"; then
+      fa_ok=1
+    fi
+  else
+    # Official wheel from the flash-attention release, checked against its SHA-256
+    pyv="$("$PY" -c 'import sys; print(f"cp{sys.version_info[0]}{sys.version_info[1]}")')"
+    abi="$("$PY" -c 'import torch; print(str(torch._C._GLIBCXX_USE_CXX11_ABI).upper())')"
+    whl="flash_attn-$FA_VER+cu12torch2.6cxx11abi$abi-$pyv-$pyv-linux_x86_64.whl"
+    case "$whl" in
+      "flash_attn-$FA_VER+cu12torch2.6cxx11abiFALSE-cp312-cp312-linux_x86_64.whl") sha=944f5c6ba4ff1dd9261ddde56dac3299596b2d1e5110b2cff474fafe03cfd991 ;;
+      "flash_attn-$FA_VER+cu12torch2.6cxx11abiTRUE-cp312-cp312-linux_x86_64.whl") sha=fbd1af8a62334aa292207c5a4616af2f543ab102f23f831c5578defc13f01107 ;;
+      *) sha= ;;
+    esac
+    if [ -z "$sha" ]; then
+      echo "   no pinned wheel for $whl (Python $PYTHON_VERSION): FLASH_ATTN=build compiles it" >&2
+    else
+      tmp="$(mktemp -d)"
+      if curl -fsSL -o "$tmp/$whl" "https://github.com/Dao-AILab/flash-attention/releases/download/v$FA_VER/${whl/+/%2B}" \
+         && echo "$sha  $tmp/$whl" | sha256sum -c --quiet - \
+         && uv pip install -q -p "$PY" --no-deps "$tmp/$whl"; then fa_ok=1; fi
+      rm -rf "$tmp"
+    fi
+  fi
+  # the compiled module must load against this torch (a mismatched build fails here, not mid-generation)
+  if [ "$fa_ok" = 1 ] && "$PY" -c 'import flash_attn, flash_attn_2_cuda' 2>/dev/null; then
+    echo "   flash-attn $FA_VER installed"
+  else
+    uv pip uninstall -q -p "$PY" flash-attn 2>/dev/null || true
+    echo "   WARNING: flash-attn not installed: attention will use PyTorch SDPA (works, but samples differ from the original TRELLIS.2)" >&2
+  fi
+fi
 
 step "sources at pinned commits + patches"
 mkdir -p "$SRC"

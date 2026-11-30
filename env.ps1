@@ -11,8 +11,10 @@ $scripts = Join-Path $env:VIRTUAL_ENV "Scripts"
 if (-not ($env:PATH -split ";" | Where-Object { $_ -eq $scripts })) {
     $env:PATH = "$scripts;$(Join-Path $env:CUDA_HOME 'bin');$env:PATH"
 }
-# Attention: PyTorch SDPA (native flash/memory-efficient kernels), no flash-attn build needed
-$env:ATTN_BACKEND = "sdpa"; $env:SPARSE_ATTN_BACKEND = "sdpa"; $env:SPARSE_CONV_BACKEND = "flex_gemm"
+# Attention (patches/trellis2-17): ATTN_BACKEND unset = auto: flash-attn when installed (setup.ps1
+# -FlashAttnWheel), as the original TRELLIS.2; otherwise PyTorch SDPA (memory-efficient/cuDNN kernels).
+# $env:ATTN_BACKEND = "sdpa" forces SDPA (the sparse attention follows unless SPARSE_ATTN_BACKEND is set).
+$env:SPARSE_CONV_BACKEND = "flex_gemm"
 $env:TRELLIS_SDPA_CHUNK_ELEMS = "1099511627776"
 # Caching allocator (allocation only, no change to the math). Expandable segments are not supported
 # on Windows; engine.py caps the allocator below the VRAM (the driver would page to RAM), and with the
