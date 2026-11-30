@@ -605,6 +605,5 @@ class Engine:
                           for v, f, q, s in bvh_stats],
             "glb_bytes": Path(output).stat().st_size,
             # shims/tiled_decoder.py: one entry per decoder that ran tile by tile (empty: whole object)
-            "decode_tiles": {"mode": tiled_decoder.mode(), "tile_voxels": tiled_decoder.tile_voxels(),
-                             "decoders": list(tiled_decoder.STATS)},
+            "decode_tiles": {"mode": tiled_decoder.mode(), "decoders": list(tiled_decoder.STATS)},
         }

@@ -122,7 +122,7 @@ python preview_glb.py OUT.glb OUT_preview.png      # 4 views, no OpenGL needed
 | `--bvh` | `gpu` (default), `cpu` | export closest-point queries: MIT cubvh on the GPU, or libigl on the CPU (previous behavior; also `TRELLIS_BVH=cpu`) (below) |
 | `--texture-fill` | `gpu` (default), `telea` | fill of the texels outside the UV charts; `telea` = OpenCV inpainting (previous behavior) (below) |
 | `--decode-tiles` | `auto` (default), `off`, `force` | decode the last VAE levels region by region on large objects: same output, lower GPU peak; `off` = whole object (previous behavior) (below) |
-| `--decode-tile-voxels N` | default 1e6 | last-level voxels per decoder tile (estimated) |
+| `--decode-tile-voxels N` | default: from the usable GPU memory (250k–2M) | last-level voxels per decoder tile (estimated) |
 | `--seed`, `--steps` | 42, 12 | |
 
 Each run writes a JSON report with per-stage time and memory peaks, streaming loads and BVH queries.
@@ -279,9 +279,13 @@ normalization over the voxel set. `shims/tiled_decoder.py` uses that:
 - the mesh extraction writes its triangles straight into their final tensor, and the decoder output is
   released before it.
 
-`auto` (default) tiles when the estimated last-level voxel count is above 1M per tile
-(`--decode-tile-voxels`); `--decode-tiles off` (or `TRELLIS_DECODE_TILES=off`) restores whole-object
-decoding. Decoder outputs (vertices, faces, subdivisions, voxel attributes) are bitwise identical to
+`auto` (default) tiles when the estimated last-level voxel count is above the tile size. The tile
+size follows the GPU memory the process can still use (its allocator cap, or the free device memory
+plus what PyTorch holds): ~300 bytes per voxel of the largest tile on top of 2 GiB, between 250k and
+2M voxels (2M was the fastest size measured: bonsai's decoders 6.6 + 6.4 s at a 1.6/1.9 GiB peak,
+against 7.0 + 6.8 s and 1.4/1.4 GiB with 1M; the 6 GB laptop and the 5.5 GiB cap both get 2M).
+`--decode-tile-voxels N` sets it; `--decode-tiles off` (or `TRELLIS_DECODE_TILES=off`) restores
+whole-object decoding. The measurements below used 1M. Decoder outputs (vertices, faces, subdivisions, voxel attributes) are bitwise identical to
 whole-object decoding on the ten `1024` objects and four `512` objects tested on the RTX 3060, for tiles
 of 1M and 100k voxels, and on three `1024` objects on the 780M
 (`tests/tiling/decode_check.py`); the GLBs of the full runs below are byte-identical.

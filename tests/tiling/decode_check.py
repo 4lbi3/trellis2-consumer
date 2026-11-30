@@ -113,7 +113,10 @@ def main():
         ok = ok and not d
     for b in (a.budgets.split(",") if a.budgets else []):
         os.environ["TRELLIS_DECODE_TILES"] = "force"
-        os.environ["TRELLIS_DECODE_TILE_VOXELS"] = str(int(float(b)))
+        if b == "auto":   # tile size from the usable GPU memory
+            os.environ.pop("TRELLIS_DECODE_TILE_VOXELS", None)
+        else:
+            os.environ["TRELLIS_DECODE_TILE_VOXELS"] = str(int(float(b)))
         td.STATS.clear()
         res, st = run(pipe, lat, f"tiles {b}")
         st["tiling"] = list(td.STATS)

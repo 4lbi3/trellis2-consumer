@@ -54,8 +54,8 @@ def main():
                          "objects): auto (default) tiles when the object is large, off = whole object (the "
                          "previous behavior); sets TRELLIS_DECODE_TILES")
     ap.add_argument("--decode-tile-voxels", type=float, default=None, metavar="N",
-                    help="estimated last-level voxels per decoder tile (default 1e6); sets "
-                         "TRELLIS_DECODE_TILE_VOXELS")
+                    help="estimated last-level voxels per decoder tile (default: from the usable GPU memory, "
+                         "250k-2M); sets TRELLIS_DECODE_TILE_VOXELS")
     ap.add_argument("--no-chunk-norm", action="store_true")
     ap.add_argument("--rembg", default="birefnet", choices=sorted(REMBG),
                     help="birefnet = MIT (default); rmbg2 = RMBG-2.0, non-commercial use only")

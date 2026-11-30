@@ -38,15 +38,23 @@ Starting the tiles earlier (TRELLIS_DECODE_TILE_FROM="-3:0": inside the ConvNeXt
 "-4:up") lowers the whole-object part further, for a wider halo to recompute (13 voxels at level T).
 
 Controls: TRELLIS_DECODE_TILES = "auto" (default: tile when the estimated last-level voxel count is
-above TRELLIS_DECODE_TILE_VOXELS), "off" (whole-object decoding, the previous behavior) or "force"
-(always tile, for tests). TRELLIS_DECODE_TILE_VOXELS: estimated last-level voxels per tile.
+above the tile size), "off" (whole-object decoding, the previous behavior) or "force" (always tile,
+for tests). The tile size (estimated last-level voxels) follows the usable GPU memory (tile_voxels;
+250k-2M), or TRELLIS_DECODE_TILE_VOXELS.
 """
 import os
 
 import torch
 import torch.nn.functional as F
 
-DEFAULT_TILE_VOXELS = 1_000_000
+# Tile size from the GPU memory this process can still use (tile_voxels). Measured on bonsai at 1024
+# (RTX 3060): the decoders' peak grows by ~300 bytes per last-level voxel of the largest tile on top of
+# ~1.3 GiB (the whole-object levels, the outputs and the allocator's slack); 2M voxels per tile was the
+# fastest size measured (decoder peak 1.9 GiB), smaller tiles cost time (100k: 2x).
+MAX_TILE_VOXELS = 2_000_000
+MIN_TILE_VOXELS = 250_000
+BYTES_PER_TILE_VOXEL = 300
+FIXED_GIB = 2.0
 MIN_TILE = 8          # smallest tile edge, in level-T voxels (the halo is ~5)
 
 STATS = []            # per decode: dict with tile count, voxels, halo overhead (for reports and tests)
@@ -64,9 +72,27 @@ def mode():
     return os.environ.get("TRELLIS_DECODE_TILES", "auto").strip().lower()
 
 
+def usable_gib():
+    """GPU memory this process can still allocate: its allocator cap (set_per_process_memory_fraction:
+    engine.py on WSL2/Windows, the 6 GB emulation) or what the device has free plus what PyTorch already
+    holds, whichever is smaller, minus what is allocated."""
+    if not torch.cuda.is_available():
+        return 0.0
+    total = torch.cuda.get_device_properties(0).total_memory
+    cap = torch.cuda.get_per_process_memory_fraction() * total
+    free, _ = torch.cuda.mem_get_info()
+    usable = min(cap, free + torch.cuda.memory_reserved())
+    return max(0.0, (usable - torch.cuda.memory_allocated()) / 2**30)
+
+
 def tile_voxels():
+    """Estimated last-level voxels per tile: TRELLIS_DECODE_TILE_VOXELS, or from the usable GPU memory
+    (between MIN_TILE_VOXELS and MAX_TILE_VOXELS)."""
     v = os.environ.get("TRELLIS_DECODE_TILE_VOXELS")
-    return int(float(v)) if v else DEFAULT_TILE_VOXELS
+    if v:
+        return int(float(v))
+    n = int((usable_gib() - FIXED_GIB) * 2**30 / BYTES_PER_TILE_VOXEL)
+    return max(MIN_TILE_VOXELS, min(MAX_TILE_VOXELS, n))
 
 
 def _is_up(decoder, i, j):
@@ -262,7 +288,7 @@ def decode_tiles(decoder, hold, T, j0, guide_subs, subs_T, x_dtype, budget_vox):
     offsets = {i: _excl_cumsum((s > 0).sum(dim=-1)) for i, s in subs_given.items() if s is not None}
     records = []
     direct = None   # texture decoder: output written in place
-    stat = {"tiles": len(boxes), "start": [T, j0], "level_T_voxels": int(hT.coords.shape[0]), "halo": R0,
+    stat = {"tiles": len(boxes), "tile_voxels": budget_vox, "usable_gib": round(usable_gib(), 2), "start": [T, j0], "level_T_voxels": int(hT.coords.shape[0]), "halo": R0,
             "processed_last_level": 0, "kept_last_level": 0, "max_tile_last_level": 0}
     _phase(stat, "whole_levels")
     with _NoSplitK(), _RowInvariantLinear():
