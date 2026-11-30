@@ -542,13 +542,17 @@ class Engine:
             bvh_used = cumesh.bvh.backend() if hasattr(cumesh.bvh, "backend") else "cpu"
             # to_glb copies the mesh to the GPU itself and keeps its own cleaned copy from
             # there on: the decoder output can wait in RAM (an exact copy; 0.4 GiB at 22M faces)
-            vertices, faces = mesh.vertices.cpu(), mesh.faces.cpu()
+            inputs = [mesh.vertices.cpu(), mesh.faces.cpu()]
             mesh.vertices = mesh.faces = None
-            attrs, coords = (mesh.attrs.cpu(), mesh.coords.cpu()) if park else (mesh.attrs, mesh.coords)
             if park:
+                inputs += [mesh.attrs.cpu(), mesh.coords.cpu()]
                 mesh.attrs = mesh.coords = None
+            else:
+                inputs += [mesh.attrs, mesh.coords]
+            # popped in the call: only to_glb holds the inputs, so their RAM copies are freed as soon as it
+            # has made its GPU copies (0.4 GiB at 22M faces) instead of staying for the whole export
             glb = o_voxel.postprocess.to_glb(
-                vertices=vertices, faces=faces, attr_volume=attrs, coords=coords,
+                coords=inputs.pop(), attr_volume=inputs.pop(), faces=inputs.pop(), vertices=inputs.pop(),
                 attr_layout=self.pipe.pbr_attr_layout, grid_size=round(1 / mesh.voxel_size),
                 aabb=[[-0.5] * 3, [0.5] * 3], decimation_target=decimation,
                 texture_size=texture_size, remesh=True, remesh_band=1, remesh_project=remesh_project,
