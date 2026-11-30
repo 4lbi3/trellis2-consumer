@@ -1,5 +1,5 @@
 diff --git a/src/connectivity.cu b/src/connectivity.cu
-index 0c9c9b6..fe5452c 100644
+index 0c9c9b6..fdbd37c 100644
 --- a/src/connectivity.cu
 +++ b/src/connectivity.cu
 @@ -122,49 +122,78 @@ static __global__ void expand_edges_kernel(
@@ -35,7 +35,7 @@ index 0c9c9b6..fe5452c 100644
 +    // sort edges. Same keys and order as before (cumesh-09): the double-buffer sort needs no extra copy of
 +    // the keys in cub's temporary storage, and the buffer that does not hold the result is freed
 +    this->temp_storage.resize(N * sizeof(uint64_t));
-+    cub::DoubleBuffer<uint64_t> keys(this->edges.ptr, reinterpret_cast<uint64_t*>(this->temp_storage.ptr));
++    CUMESH_CUB::DoubleBuffer<uint64_t> keys(this->edges.ptr, reinterpret_cast<uint64_t*>(this->temp_storage.ptr));
      size_t temp_storage_bytes = 0;
      CUDA_CHECK(cub::DeviceRadixSort::SortKeys(
          nullptr, temp_storage_bytes,
@@ -97,7 +97,7 @@ index 0c9c9b6..fe5452c 100644
  
  
 diff --git a/src/shared.cu b/src/shared.cu
-index 8e1952e..daa8629 100644
+index 8e1952e..c4c39ad 100644
 --- a/src/shared.cu
 +++ b/src/shared.cu
 @@ -100,20 +100,23 @@ void sort_adjacency(int* adj, size_t N, const int* offsets, size_t num_segments,
@@ -106,7 +106,7 @@ index 8e1952e..daa8629 100644
      while (end_bit < 64 && (static_cast<uint64_t>(num_segments) >> (end_bit - 32)) > 0) end_bit++;
 +    // double-buffer sort over the two halves of `keys` (cumesh-10): same order, and cub's temporary
 +    // storage holds no extra copy of the keys (it stays in cub_temp_storage, reused by later calls)
-+    cub::DoubleBuffer<uint64_t> sort_keys(keys.ptr, keys.ptr + N);
++    CUMESH_CUB::DoubleBuffer<uint64_t> sort_keys(keys.ptr, keys.ptr + N);
      size_t temp_storage_bytes = 0;
      CUDA_CHECK(cub::DeviceRadixSort::SortKeys(
          nullptr, temp_storage_bytes,
@@ -127,3 +127,21 @@ index 8e1952e..daa8629 100644
      );
      CUDA_CHECK(cudaGetLastError());
      keys.free();
+diff --git a/src/utils.h b/src/utils.h
+index f3d6cd5..1dc16c9 100644
+--- a/src/utils.h
++++ b/src/utils.h
+@@ -7,6 +7,13 @@
+ #include <c10/cuda/CUDAStream.h>
+ #include <c10/cuda/CUDACachingAllocator.h>
+ 
++// cub namespace for the types that hipify does not rename (cub::DoubleBuffer; cumesh-10)
++#ifdef __HIP_PLATFORM_AMD__
++#define CUMESH_CUB hipcub
++#else
++#define CUMESH_CUB cub
++#endif
++
+ #define CUDA_CHECK(call)                                \
+ do {                                                    \
+     const cudaError_t error_code = call;                \
