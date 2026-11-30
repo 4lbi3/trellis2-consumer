@@ -250,7 +250,8 @@ regression suite. "Peak" is the PyTorch allocator peak over generation and expor
   laptop times vary by up to 2× for the same reason). Bonsai, by far the largest object (22M faces before
   remeshing, 39M after), still exceeds the laptop's VRAM during the export, where the BVH and CuMesh
   allocate outside PyTorch: there the driver pages to RAM (export 166 s instead of 35 s; on Windows the
-  generation of bonsai also slows down, 16 min instead of 9).
+  generation of bonsai also slows down, 16 min instead of 9). Fixed since: [one memory pool for the
+  export](#one-memory-pool-for-the-export).
 - Radeon 780M: no change in speed (`512` bowl 4:32 → 4:34, `1024` serpent horn 7:33 → 7:36), less shared
   memory reserved at `1024` (4.6 → 3.1 GiB). Decoding bonsai's `1024` latents alone took 9:03 at 8.5
   GiB with 090985c (and ran out of 13 GiB of GTT on a second try, with 5.1 GiB reserved but free); now
@@ -327,6 +328,50 @@ What still grows with the object (~0.9 GiB per 10.8M voxels) is the size of the 
 decoded mesh and voxel attributes, held until the decoder returns) and the levels that still run on
 the whole object, up to 256³. `TRELLIS_DECODE_TILE_FROM=-3:0` also tiles the 256³ ConvNeXt blocks (two
 bonsai: 2.27/2.47 → 2.14/2.35 GiB, decoders ~20% slower); the output is identical with either start.
+
+#### One memory pool for the export
+
+CuMesh (remeshing, simplification, UV charts) and the BVH (cubvh) allocated their buffers with
+`cudaMalloc`, outside PyTorch: the allocator cap of `engine.py` did not see them, and on the laptop
+bonsai's export went past the VRAM (paging) while PyTorch reported 4.7 GiB. Now:
+
+- `patches/cumesh-09` and `cubvh-02`: every device buffer of CuMesh (cub's temporary storage included)
+  and the BVH's triangles and nodes are allocated from PyTorch's caching allocator
+  (`c10::cuda::CUDACachingAllocator::raw_alloc`). One pool for the whole process: the cap covers the
+  export, freed blocks are reused instead of going back to the driver, the reported peaks include
+  everything, and running out of memory raises `torch.OutOfMemoryError`. The same source builds for HIP.
+- With everything counted, bonsai's export peaked at 7.6 GiB, 5.7 GiB of it in the first
+  simplification of the remeshed mesh (54M vertices): `patches/cumesh-10` builds the edge list with a
+  double-buffer sort into buffers of the exact size (it held three 3F-sized arrays and cub's internal
+  copy of the keys, 4.4 GiB) and drops a stale 0.8 GiB copy in the adjacency sort; `cumesh-11` and
+  `trellis2-14` release the BVH's GPU copy after its last query of the remesh (it uploads itself again
+  for the texture bake) and keep the original mesh and the attribute volume in RAM until they are
+  needed again. Same data everywhere: the GLBs are byte-identical.
+
+Export of the same decoded mesh (`tests/memory/export_check.py`), before → after; "device" is the
+memory in use on the GPU (PyTorch or not, CUDA context included), sampled every 20 ms:
+
+| Object | RTX 3060: PyTorch peak | RTX 3060: device peak | RTX 3060: time | Radeon 780M: device peak | 780M: time |
+|---|---|---|---|---|---|
+| bonsai | 4.70 (+ CuMesh/BVH outside) → 4.36 | 6.90 → 5.82 (4.95 capped at 5.0 GiB) | 43 → 39 s | 9.76 → 8.13 | 81 → 68 s |
+| bowl | 2.91 → 2.75 | 4.17 → 3.50 | 24 → 24 s | | |
+| birdcage | 2.82 → 2.68 | 4.24 → 3.29 | 22 → 21 s | 6.26 → 5.39 | 40 → 35 s |
+
+- Full runs, RTX 3060 Laptop 6 GB (allocator capped at 5.0 GiB by `engine.py`), tiled decoders →
+  also one pool: bonsai's export no longer pages to RAM. WSL2: export 208 → 43 s, whole run 16:04 →
+  12:15; native Windows: export 228 → 47 s, whole run 20:34 → 12:21. The export peaks at 4.35–4.37 GiB
+  allocated, everything included (4.83–4.93 reserved). Bowl and birdcage: export 31 → 27 s (WSL2), 32
+  → 29 s and 28 → 24 s (Windows). All GLBs byte-identical to the runs without the pool.
+- Under WSL2 the export used to switch to plain (non-expandable) allocator segments because the
+  allocations outside PyTorch could push the VRAM over its size; with one pool it stays on expandable
+  segments (`engine.py` checks `cumesh.TORCH_ALLOCATOR`): with plain segments bonsai ran out of memory
+  under the 5.0 GiB cap, 1.0 GiB reserved but free.
+- Regression suite (RTX 3060 capped at 5.5 GiB): export time −7.4% over the tier, no memory increase
+  although the peaks now include CuMesh and the BVH; all 40 GLBs byte-identical to the run without the
+  pool.
+- If CuMesh runs out of memory halfway through an operation, the temporary buffers it already holds are
+  not returned to the pool (they were not freed before either); in a long-running web UI that memory
+  stays reserved until the process restarts.
 
 ### UV unwrapping time
 
@@ -592,10 +637,10 @@ own license). This is not legal advice: check for your own use case. Model weigh
 
 - Verified only on a Radeon 780M and an RTX 3060 Laptop GPU (WSL2 and native Windows); other AMD GPUs
   need a different `GPU_ARCH`. AMD on Windows is not supported.
-- On 6 GB, objects as large as the largest one tested (bonsai, 22M faces) still page GPU memory to RAM
-  during the export on WSL2 and Windows (slower, but it completes); larger ones may not fit. The
-  decoders no longer limit the object size (tiled), the export does (remesh, CuMesh and the BVH, which
-  allocate outside PyTorch's cap).
+- On 6 GB, objects much larger than the largest one tested (bonsai, 22M faces) may not fit. The
+  decoders no longer limit the object size (tiled); the export's CuMesh and BVH buffers now count
+  against the same cap, and bonsai's export fits the laptop (4.4 GiB). Its remeshed mesh (54M vertices)
+  is what grows with the object now.
 - `1536_cascade` untested. No preview/video rendering (nvdiffrec not included).
 - `--remesh-project` is verified on three objects at `512` on an RTX 3060 (CUDA) only.
 - The deterministic export is verified with the CUDA build; the ROCm and MSVC builds of `cumesh-07` are
