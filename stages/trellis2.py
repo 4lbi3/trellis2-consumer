@@ -214,7 +214,7 @@ class Trellis2Shape:
                 rng = torch.get_rng_state()
             state = {"format": STATE_FORMAT, "pipeline": self.pipeline, "resolution": res, "seed": params.seed,
                      "steps": steps, "coords": slat.coords.cpu(), "feats": slat.feats.cpu(), "rng_state": rng,
-                     "tex_cond": tex_cond.cpu()}
+                     "tex_cond": tex_cond["cond"].cpu()}   # get_cond's neg_cond is zeros_like(cond)
             del tex_cond
             ctx.progress(0.8, "Decoding the shape")
             with ctx.stage("decode_shape"):

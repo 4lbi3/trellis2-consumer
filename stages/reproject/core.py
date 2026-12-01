@@ -60,6 +60,8 @@ class Options:
     min_iou: float = 0.88           # below this silhouette IoU the GLB is left unchanged
     min_ncc: float = 0.12           # below this photo/texture NCC the GLB is left unchanged
     lm_trust: float = 0.08          # landmark residual (fraction of the inter-ocular distance) that overrides the guard
+    lm_max: float = 0.25            # above this residual the landmarks are ignored (no face warp, previous camera)
+    full_frame: float = 0.97        # mask coverage above which the subject fills the frame (silhouette meaningless)
 
 
 # ----------------------------------------------------------------------------- GLB image replacement
@@ -225,6 +227,14 @@ def fit_camera(dr, X, F, mask, log, img, UVt, tex, o):
     def start(yd, pd, fov):
         return bbox_init(dict(yaw=np.radians(yd), pitch=np.radians(pd), roll=0.0, dist=2.5, cx=0.0, cy=0.0, fov=fov))
 
+    if mask.mean() > o.full_frame:
+        # the subject fills the frame (e.g. a face close-up): every camera that covers the image has IoU 1, and the
+        # search only zooms in. Front view framed on the image; the face landmarks (if any) place the camera.
+        cam = start(0, 0, 30.0)
+        _, iou, ncc = score(cam, use_photo)
+        log(f"mask covers {mask.mean():.3f} of the frame: silhouette search skipped, front view")
+        return cam, iou, ncc
+
     # global view search: the photo's view is not always the mesh's +Z
     grid_scores = sorted(((score(start(yd, pd, 30.0), False)[1] - 0.02 * (yd != 0 or pd != 0), yd, pd)
                           for yd in range(-180, 180, 30) for pd in (-20, 0, 20, 40)), reverse=True)
@@ -321,26 +331,41 @@ def landmark_refit(dr, X, F, cam, P3, Lp, fg, W, H, log):
         iou = ((sil & tgt).sum() / (sil | tgt).sum().clamp(min=1)).item()
         return -e.clamp(max=0.5).mean().item() + 0.3 * iou, e.median().item(), iou
 
-    cur, med, iou = score(cam)
+    def search(cam, fn, steps, max_evals):
+        cur, med, iou = fn(cam)
+        ev = 0
+        while steps["yaw"] > np.radians(0.1) and ev < max_evals:
+            improved = False
+            for k in list(steps):
+                for sg in (1, -1):
+                    c2 = dict(cam)
+                    c2[k] = cam[k] * (1 + sg * steps[k]) if k == "dist" else cam[k] + sg * steps[k]
+                    if k == "fov" and not (8 <= c2[k] <= 60):
+                        continue
+                    v, m2, i2 = fn(c2)
+                    ev += 1
+                    if v > cur + 1e-6:
+                        cam, cur, med, iou, improved = c2, v, m2, i2, True
+                        break
+            if not improved:
+                for k in steps:
+                    steps[k] *= 0.5
+        return cam, med, iou, ev
+
+    _, med, iou = score(cam)
     log(f"landmarks: before refit median error {med:.3f} IOD, IoU {iou:.3f}")
-    steps = dict(yaw=np.radians(4), pitch=np.radians(4), roll=np.radians(2), dist=0.04, cx=0.01, cy=0.01, fov=4.0)
-    ev = 0
-    while steps["yaw"] > np.radians(0.1) and ev < 600:
-        improved = False
-        for k in list(steps):
-            for sg in (1, -1):
-                c2 = dict(cam)
-                c2[k] = cam[k] * (1 + sg * steps[k]) if k == "dist" else cam[k] + sg * steps[k]
-                if k == "fov" and not (8 <= c2[k] <= 60):
-                    continue
-                v, m2, i2 = score(c2)
-                ev += 1
-                if v > cur + 1e-6:
-                    cam, cur, med, iou, improved = c2, v, m2, i2, True
-                    break
-        if not improved:
-            for k in steps:
-                steps[k] *= 0.5
+    if med > 0.4:
+        # far from the photo (wrong silhouette camera, frame-filling subject): every error is past the clamp of the
+        # fine fit, so first a coarse fit on the landmarks alone with a loose clamp and larger steps
+        def coarse(c):
+            x, y, Z = project(P3, c, W, H)
+            e = torch.sqrt((x - Lpt[:, 0]) ** 2 + (y - Lpt[:, 1]) ** 2) / D
+            return -e.clamp(max=5.0).mean().item(), e.median().item(), 0.0
+        cam, med, _, ev = search(cam, coarse, dict(yaw=np.radians(15), pitch=np.radians(15), roll=np.radians(5),
+                                                   dist=0.2, cx=0.05, cy=0.05, fov=8.0), 600)
+        log(f"landmarks: coarse fit median error {med:.3f} IOD ({ev} evals)")
+    cam, med, iou, ev = search(cam, score, dict(yaw=np.radians(4), pitch=np.radians(4), roll=np.radians(2), dist=0.04,
+                                                cx=0.01, cy=0.01, fov=4.0), 600)
     log(f"landmarks: after refit median error {med:.3f} IOD, IoU {iou:.3f} ({ev} evals), fov {cam['fov']:.1f}")
     return cam, med, iou
 
@@ -489,6 +514,8 @@ def reproject(glb_in, photo, fg, glb_out, o: Options, workdir, log=print):
 
     # 2. landmarks
     lm_disp = lm_w = None
+    cam0, iou0 = dict(cam), iou
+    full = fg.mean() > o.full_frame
     if o.landmarks:
         if landmarks_python() is None or landmarks_model() is None:
             raise RuntimeError("face landmarks requested but not installed (run tools/setup_landmarks.sh)")
@@ -516,20 +543,31 @@ def reproject(glb_in, photo, fg, glb_out, o: Options, workdir, log=print):
                 (Lr,) = detect_landmarks([workdir / "lm_render_final.png"], workdir)
                 if Lr is not None:
                     res = np.linalg.norm(Lr - Lp, axis=1) / iod(Lp)
-                    log(f"landmarks: residual after the camera, median {np.median(res):.3f} IOD -> thin-plate warp")
-                    lm_disp, lm_w = tps_field(Lr, Lp, W, H, dev), face_weight(Lr, W, H)
                     report["landmarks"] = dict(residual_median_iod=float(np.median(res)),
                                                residual_p90_iod=float(np.percentile(res, 90)))
                     (workdir / "landmarks.json").write_text(json.dumps(dict(photo=Lp.tolist(), render=Lr.tolist())))
+                    if np.median(res) <= o.lm_max:
+                        log(f"landmarks: residual after the camera, median {np.median(res):.3f} IOD -> thin-plate warp")
+                        lm_disp, lm_w = tps_field(Lr, Lp, W, H, dev), face_weight(Lr, W, H)
+                    else:
+                        log(f"landmarks: residual {np.median(res):.3f} IOD > {o.lm_max}: landmarks ignored")
+                        report["landmarks"]["ignored"] = True
+            if lm_disp is None:
+                cam, iou = cam0, iou0               # back to the silhouette camera
 
+    agree = lm_disp is not None and report["landmarks"].get("residual_median_iod", 1) < o.lm_trust
     skipped = iou < o.min_iou or (o.w_ncc > 0 and ncc < o.min_ncc)
-    if skipped and report["landmarks"].get("residual_median_iod", 1) < o.lm_trust:
+    if full and not agree:
+        skipped = True                              # IoU says nothing when the subject fills the frame
+    if skipped and agree:
         log(f"guard overridden: the landmarks agree although IoU {iou:.3f} / NCC {ncc:.3f}")
         skipped = False
     report.update(camera={k: float(v) for k, v in cam.items()}, iou=float(iou), ncc=float(ncc))
     if skipped:
         shutil.copyfile(glb_in, glb_out)
-        report["reason"] = f"camera not trusted (IoU {iou:.3f} < {o.min_iou} or NCC {ncc:.3f} < {o.min_ncc}): GLB unchanged"
+        report["reason"] = ("the subject fills the frame and no face landmarks place the camera: GLB unchanged" if full
+                            else f"camera not trusted (IoU {iou:.3f} < {o.min_iou} or NCC {ncc:.3f} < {o.min_ncc}): "
+                                 "GLB unchanged")
         log(report["reason"])
         report["seconds"] = round(time.time() - t_all, 1)
         return report
