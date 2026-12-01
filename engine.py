@@ -58,6 +58,10 @@ MAX_CHART_FACES = int(os.environ.get("TRELLIS_MAX_CHART_FACES", "10000"))
 MESHOPT_MAX_FACES = 50_000
 MESHOPT_PRESIMPLIFY_FACTOR = 10
 MESHOPT_PRESIMPLIFY_MIN = 200_000
+# With meshoptimizer, remove_hidden drops the hidden faces on the presimplified mesh, before meshoptimizer,
+# from this budget up. Below it the hidden faces stay: at 5k and 2k faces the cuts left by the removal open
+# into see-through holes as meshoptimizer coarsens the surface, and the GLB is worse than without it.
+MESHOPT_HIDDEN_MIN_FACES = 10_000
 SIMPLIFIERS = ("auto", "cumesh", "meshopt")
 
 
@@ -499,7 +503,8 @@ class Engine:
         vertices this fraction of the way back to the extracted surface (0 = keep the one-voxel offset of
         the remesh, the previous behavior; 1 = onto the surface). simplifier: final simplification of the
         export, "auto" (meshoptimizer at or below MESHOPT_MAX_FACES faces, else CuMesh), "cumesh" or
-        "meshopt" (forced at any budget)."""
+        "meshopt" (forced at any budget). With meshoptimizer, remove_hidden applies from
+        MESHOPT_HIDDEN_MIN_FACES faces up (the report records what was used)."""
         if pipeline not in self.pipelines:
             raise ValueError(f"pipeline {pipeline} not loaded (available: {self.pipelines})")
         import cumesh.bvh
@@ -543,12 +548,13 @@ class Engine:
         if normal_map:
             chart_kwargs["normal_map"] = True
         # needs patches/trellis2-18 and the meshoptimizer library built by setup; without them CuMesh only.
-        # remove_hidden keeps its meaning: the hidden faces are dropped before meshoptimizer (README)
+        # remove_hidden: the hidden faces are dropped before meshoptimizer, from MESHOPT_HIDDEN_MIN_FACES up
         simplifier = self.resolve_simplifier(simplifier, decimation, "simplifier" in glb_params)
         if simplifier == "meshopt":
             import meshopt_simplify
             chart_kwargs["simplifier"] = meshopt_simplify.simplify
             chart_kwargs["presimplify_faces"] = max(MESHOPT_PRESIMPLIFY_FACTOR * decimation, MESHOPT_PRESIMPLIFY_MIN)
+            remove_hidden = remove_hidden and decimation >= MESHOPT_HIDDEN_MIN_FACES
         remove_hidden = remove_hidden and "remove_hidden" in glb_params
         if remove_hidden:
             chart_kwargs["remove_hidden"] = True

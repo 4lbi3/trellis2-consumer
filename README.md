@@ -133,6 +133,7 @@ python preview_glb.py OUT.glb OUT_preview.png      # 4 views, no OpenGL needed
 | `--decimation` | target face count (default 200000) | only affects the export (~20 s), not the generation |
 | `--normal-map` / `--no-normal-map` | default on | bake the full-resolution surface into a normal map (below) |
 | `--remove-hidden` / `--no-remove-hidden` | default on | drop the inner surface built by remeshing, never seen from outside (below) |
+| `--simplifier` | `auto` (default), `cumesh`, `meshopt` | final simplification: `auto` = meshoptimizer at or below 50k faces, CuMesh above (below) |
 | `--one-sided-remesh` / `--no-one-sided-remesh` | default off | remesh only the outer side of the band: no inner surface inside thick parts (below) |
 | `--remesh-project F` | 0 (default) to 1 | move the remeshed surface back from its one-voxel offset onto the extracted surface (below) |
 | `--bvh` | `gpu` (default), `cpu` | export closest-point queries: MIT cubvh on the GPU, or libigl on the CPU (previous behavior; also `TRELLIS_BVH=cpu`) (below) |
@@ -156,7 +157,8 @@ python app.py --host 0.0.0.0 --auth user:pass   # from other devices on the loca
 - **Generate**: upload an image, pick pipeline, seed, texture size, target faces (from 5k), normal map
   and hidden-surface removal (and, under Advanced, export on the GPU or the CPU); the UI shows the
   image after background removal, progress, the resulting GLB in an interactive 3D viewer, a download
-  button and per-stage time and memory.
+  button and per-stage time and memory. Advanced also holds the final simplification (auto, CuMesh or
+  meshoptimizer).
 - **Gallery**: every GLB under `outputs/` (newest first) with thumbnails; select one to inspect it in
   3D, download it and see the parameters of its run.
 
@@ -182,6 +184,7 @@ Without `--auth`, anyone who can reach the port can generate: bind to `0.0.0.0` 
 | `patches/cumesh-03`, `trellis2-06` | split oversized UV clusters before xatlas (`max_chart_faces`) | export time (below) |
 | `patches/trellis2-07` | tangent-space normal map of the full-resolution surface + glTF vertex tangents | low-poly output (below) |
 | `patches/trellis2-08` | drop the hidden inner surface built by remeshing before the final simplification | face budget (below) |
+| `patches/trellis2-18`, `shims/meshopt_simplify.py` | at or below 50k faces the final simplification is done by meshoptimizer (MIT, CPU) instead of CuMesh | fewer holes, sharper texture at low face counts (below) |
 | `patches/cumesh-04`, `cubvh-01` | `cuBVH` on the GPU with the MIT cubvh (built separately, optional), libigl as fallback; MSVC include order | export time (below) |
 | `patches/trellis2-09` | texels outside the UV charts filled on the GPU instead of OpenCV's Telea inpainting | export time (below) |
 | `patches/cumesh-05`, `trellis2-10` | one-sided remesh (`--one-sided-remesh`): no inner surface inside thick parts | face budget (below) |
@@ -464,6 +467,57 @@ same frame). It adds 2–3 seconds to the export.
   At 20k faces with the normal map, seams, wrinkles and laces are sharper than at 100k faces without
   it, in a 2.4 MB GLB.
 
+### Low face budgets: meshoptimizer
+
+A quality improvement over the original export, not an equivalence: at low face counts the GLB has
+fewer holes and a texture closer to the full-resolution object.
+
+The remesh builds a closed shell about one voxel thick (the surface offset to both sides). Below ~50k
+faces CuMesh's simplifier, which only checks that a collapse does not flip a face, folds the two layers of
+this shell through each other and opens gaps in thin parts: in our tests the gaps grew as the face count
+fell (a padded jacket from 0.25% of its silhouette at 500k to 1.4% at 10k, a wicker basket from 8% to 28%),
+the same with the original code. [meshoptimizer](https://github.com/zeux/meshoptimizer) (v1.3, MIT) keeps
+the layers apart much better.
+
+At or below 50k faces (`MESHOPT_MAX_FACES`) the export now reduces the remeshed mesh with CuMesh to
+max(10 × target, 200k) faces, then with meshoptimizer to the target (on the CPU, in the same process;
+`--simplifier` forces either). Above 50k nothing changes: the 40-case regression suite at the default
+200k gives byte-identical GLBs. Hidden-face removal is applied to the 10×-target mesh before
+meshoptimizer; below 10k faces (`MESHOPT_HIDDEN_MIN_FACES`) it is skipped, because there its cuts open
+into see-through holes as meshoptimizer coarsens the surface.
+
+Twelve objects (garments, a basket, trees, a crossbow, armor and others) exported from the same generated
+state with the app's settings, against the CuMesh export before this change (RTX 3060; texture compared
+with the 500k export, back faces culled as glTF viewers show them):
+
+| Faces | Gaps, median | Texture PSNR, median gain (range) | Distance p95 | Large boundary rings, sum |
+|---|---|---|---|---|
+| 50k | 0.39% → 0.23% | +2.6 dB (+0.6 to +3.8) | ×0.90 | 1583 → 5307 |
+| 20k | 0.66% → 0.28% | +3.4 dB (+1.7 to +7.0) | ×0.59 | 551 → 2583 |
+| 10k | 1.10% → 0.36% | +3.4 dB (+1.4 to +6.0) | ×0.45 | 266 → 1689 |
+| 5k | 1.86% → 0.42% | +3.5 dB (+0.6 to +7.0) | ×0.42 | 167 → 0 |
+| 2k | 4.22% → 0.63% | +3.8 dB (+1.2 to +7.8) | ×0.29 | 29 → 0 |
+
+- The texture is closer to the full-resolution object on every object at every budget. At 5k and 2k
+  CuMesh leaves large holes in garments and the basket; meshoptimizer keeps them closed.
+- Gaps are lower or equal on 10 of 12 objects. The exceptions: the trees, whose foliage meshoptimizer
+  keeps but leaves more gaps in at 10k–20k (13% → 16% at 20k), and the crossbow, whose string
+  meshoptimizer keeps, so the background between it and the stock counts as a gap.
+- No zero-area faces (CuMesh leaves 1–36 per object, as does the original export).
+- Boundary rings come from hidden-face removal (see below) and are not visible from outside;
+  see-through pixels with back faces culled stay at most 0.03% of the silhouette (10k). With
+  `--no-remove-hidden` the meshoptimizer path has no boundary rings and no see-through pixels, at the
+  cost of a coarser surface on thick objects (budget spent on the inner surface).
+- Faces seen from both sides (Blender, `doubleSided` viewers) show more of the inner layer, with the same
+  texture as the outer one: the texture compared with both sides drawn differs by at most 0.2 dB.
+- Cost: the same export time (±1 s; 3 s less at 5k and below) and the same GPU peak; the process RAM
+  peak is not higher (meshoptimizer works on at most 500k faces).
+- At 2k faces the bake shows dark patches on one thick garment, with either simplifier.
+
+meshoptimizer is compiled by `setup.sh` without `-march=native` and with `-ffp-contract=off`, so the
+result does not depend on the CPU; without it (`setup.ps1` builds it too, untested on Windows), `auto`
+falls back to CuMesh with a warning.
+
 ### Hidden inner surface
 
 The export remeshes the extracted surface with dual contouring of its unsigned distance at a one-voxel
@@ -491,6 +545,9 @@ target, so faces are large enough for a reliable visibility test.
 differ by 3,613 ppm, so silhouettes are preserved. What remains invisible is mostly the inside of open
 cavities. The export takes 6–11 s more. Note: CuMesh's `remove_faces` keeps the flagged faces (its
 docstring says the opposite).
+
+With meshoptimizer (50k faces and below) the hidden faces are dropped on the mesh reduced to 10× the
+target, before meshoptimizer, and not at all below 10k faces ([above](#low-face-budgets-meshoptimizer)).
 
 ### One-sided remesh
 
@@ -703,6 +760,9 @@ own license). This is not legal advice: check for your own use case. Model weigh
 - `--remesh-project` is verified on three objects at `512` on an RTX 3060 (CUDA) only.
 - The deterministic export is verified with the CUDA build; the ROCm and MSVC builds of `cumesh-07` are
   not yet.
+- The meshoptimizer path (50k faces and below) is verified with the CUDA build on an RTX 3060; the
+  ROCm build is not yet, the Windows build (`setup.ps1`) is untested. On trees it keeps more foliage but
+  leaves more gaps in it at 10k–20k faces.
 - Hidden-surface removal is verified on views from outside (orthographic, 162 directions) on four
   objects; a camera placed inside an object can see the holes it leaves.
 - `--one-sided-remesh` is tuned and verified at `512`; at `1024_cascade` it is slow and gains little.
