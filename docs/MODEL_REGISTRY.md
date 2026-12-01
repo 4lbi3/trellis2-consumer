@@ -67,8 +67,11 @@ def register(registry):
 - **GLB (stage 3 → post)**: binary glTF, PBR metallic-roughness. Texturers write the GLB in the frame of the mesh
   they were given; an uploaded mesh keeps its own scale and position.
 - **Params**: `ShapeParams(seed, steps, extra)` and `TextureParams(seed, steps, texture_size, faces, simplifier,
-  normal_map, remove_hidden, extra)`. `extra` holds the model's own `Option`s by name; the UI renders them from
-  the spec. Unknown names are an error (`options_with_defaults`).
+  normal_map, remove_hidden, alpha_mask, extra)`. `extra` holds the model's own `Option`s by name; the UI renders
+  them from the spec. Unknown names are an error (`options_with_defaults`).
+- **Export defaults of a shape model**: `ModelSpec.export_defaults`, e.g. `{"alpha_mask": True}` for a generator
+  whose textures carry transparent backdrops. `TextureParams.alpha_mask=None` takes the default of the model that made
+  the shape (off for every other model and for uploaded meshes); the UI's checkbox follows it.
 
 ## Rules every model follows
 
