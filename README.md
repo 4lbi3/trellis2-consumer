@@ -515,8 +515,9 @@ with the 500k export, back faces culled as glTF viewers show them):
 - At 2k faces the bake shows dark patches on one thick garment, with either simplifier.
 
 meshoptimizer is compiled by `setup.sh` without `-march=native` and with `-ffp-contract=off`, so the
-result does not depend on the CPU; without it (`setup.ps1` builds it too, untested on Windows), `auto`
-falls back to CuMesh with a warning.
+result does not depend on the CPU. `setup.ps1` builds it with MSVC (verified on native Windows 11); that
+build can end a few faces apart from the gcc one (20 000 against 19 993 on the same mesh at 20k), and each
+build always gives the same result. Without the library, `auto` falls back to CuMesh with a warning.
 
 ### Hidden inner surface
 
@@ -760,8 +761,9 @@ own license). This is not legal advice: check for your own use case. Model weigh
 - `--remesh-project` is verified on three objects at `512` on an RTX 3060 (CUDA) only.
 - The deterministic export is verified with the CUDA build; the ROCm and MSVC builds of `cumesh-07` are
   not yet.
-- The meshoptimizer path (50k faces and below) is verified with the CUDA build on an RTX 3060; the
-  ROCm build is not yet, the Windows build (`setup.ps1`) is untested. On trees it keeps more foliage but
+- The meshoptimizer path (50k faces and below) is measured with the CUDA build on an RTX 3060. The ROCm
+  build on the Radeon 780M and the native Windows build on the RTX 3060 Laptop pass a smoke test (one
+  object, 200k and 20k faces; on the 780M the 200k export is byte-identical to the CuMesh-only build). On trees it keeps more foliage but
   leaves more gaps in it at 10k–20k faces.
 - Hidden-surface removal is verified on views from outside (orthographic, 162 directions) on four
   objects; a camera placed inside an object can see the holes it leaves.

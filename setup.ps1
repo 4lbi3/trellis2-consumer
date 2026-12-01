@@ -145,8 +145,8 @@ foreach ($name in @("CuMesh", "FlexGEMM", "TRELLIS.2\o-voxel", "cubvh")) {
 }
 
 # meshoptimizer: optional, plain C++ (no CUDA); without it CuMesh also simplifies at low face budgets.
-# UNTESTED on Windows (built and tested on Linux only).
-Write-Host "   meshoptimizer (untested on Windows)"
+# Verified on native Windows 11 (MSVC, RTX 3060 Laptop): a smoke test at 200k and 20k faces.
+Write-Host "   meshoptimizer"
 $Mo = Join-Path $Src "meshoptimizer"
 New-Item -ItemType Directory -Force (Join-Path $Mo "build") | Out-Null
 $cmd = "call `"$Vcvars`" >nul && cd /d `"$Mo`" && cl /nologo /O2 /LD /EHsc /fp:precise " +
