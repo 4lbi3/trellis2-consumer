@@ -1,0 +1,121 @@
+# Model registry of the staged pipeline
+
+The staged mode splits image → 3D into three stages. Each stage has interchangeable models, and each stage saves
+its result so that a run can stop, be inspected, switch model and resume from any stage.
+
+| Stage | Interface | In | Out | Built-in models |
+|---|---|---|---|---|
+| 1 `background` | `BackgroundRemover.remove(image, ctx)` | PIL image | PIL RGBA cut-out, not cropped | `birefnet` (default) |
+| 2 `shape` | `ShapeGenerator.generate(rgba, params, ctx)` | RGBA | `ShapeResult(mesh, state, info)` | `trellis2_512` (default), `trellis2_1024`, `trellis2_1024_cascade` |
+| 3 `texture` | `Texturer.texture(mesh, rgba, params, output, ctx, state=None)` | mesh + RGBA (+ state) | GLB file | `trellis2` (native, needs TRELLIS.2 state), `trellis2_mesh` (any mesh) |
+| + `post` | `GlbPostProcess.apply(glb, rgba, output, ctx, **options)` | GLB + RGBA | GLB file | `reproject` (photo reprojection + face landmarks, opt-in) |
+
+The code is `stages/registry.py` (protocols, dataclasses, registry, discovery). This page is its contract. TripoSG
+and Pixal3D are added as stage-2 modules against it.
+
+## Adding a model
+
+1. Create `stages/<name>.py` (or a package `stages/<name>/`). It must import cheaply and never fail because the
+   model's dependencies or weights are missing: import torch, diffusers, the model code etc. inside the factory.
+2. Define `register(registry)` that calls `registry.add(ModelSpec(...))` once per selectable model:
+
+```python
+from stages.registry import ModelSpec, Option, Requirements, ShapeResult, weights_present
+
+REPO, REV = "some-org/some-model", "0123abcd..."      # pinned revision, always
+
+class MyGenerator:
+    def __init__(self, runtime):
+        self.runtime, self.model = runtime, None
+    def generate(self, rgba, params, ctx):
+        with ctx.stage("my_model"):                   # wall time, GPU and RSS peaks in the report
+            ...                                        # load on first use, stream weights, run
+        return ShapeResult(mesh=mesh, state=None, info={"seed": params.seed})
+    def unload(self):
+        self.model = None                              # free GPU and RAM; next call reloads
+
+def register(registry):
+    registry.add(ModelSpec(
+        stage="shape", key="mymodel", label="My model — what it is good at",
+        factory=MyGenerator,
+        requirements=Requirements(vram_gib=4.6, ram_gib=4.2, backends=frozenset({"cuda", "rocm"}),
+                                  license="code MIT, weights MIT", weights=((REPO, REV),),
+                                  measured_on="RTX 3060 Laptop 6 GB, Radeon 780M"),
+        options=(Option("guidance", 7.0, "Guidance scale", minimum=1, maximum=15),),
+        available=lambda: (weights_present(REPO, REV), "weights not downloaded"),
+    ))
+```
+
+3. `python -m stages.registry` lists every model, whether it is available here and why not, and modules that
+   failed to import. `python -m stages.cli` runs one stage from the command line (see "Command line").
+
+## Data between stages
+
+- **RGBA (stage 1 → 2, 3)**: PIL `RGBA`, the whole frame (not cropped). Each generator crops and normalizes it
+  its own way. The default remover returns TRELLIS.2's own output: longest side ≤ 1024, BiRefNet alpha. An input
+  that already has a non-trivial alpha keeps it.
+- **Mesh (stage 2 → 3)**: `trimesh.Trimesh`, triangles, in the interchange frame `FRAME`:
+  glTF convention, **+Y up, the subject faces +Z** (towards the camera of the input image), centered on its
+  bounding box, longest side 1 (inside [−0.5, 0.5]³). Full resolution: no decimation for the texturer's sake
+  (the texturer owns the face budget). Vertex colors and UVs are optional and may be ignored.
+- **State (stage 2 → 3, optional)**: a dict with `state["format"]` equal to the generator's `state_format`.
+  Only CPU tensors, numpy arrays and plain values: the framework saves it with `torch.save` and reloads it. A
+  texturer lists the formats it understands in `accepts_states`; any other texturer gets `state=None`.
+  Built-in format `trellis2.shape_slat/v1` (TRELLIS.2 generators → native TRELLIS.2 texturer):
+  `pipeline`, `resolution`, `coords` (int32 N×4), `feats` (N×C), `seed`, `steps`, `rng_state` (CPU generator
+  state after the shape sampling). With it the native texturer reproduces the normal mode's GLB.
+- **GLB (stage 3 → post)**: binary glTF, PBR metallic-roughness. Texturers write the GLB in the frame of the mesh
+  they were given; an uploaded mesh keeps its own scale and position.
+- **Params**: `ShapeParams(seed, steps, extra)` and `TextureParams(seed, steps, texture_size, faces, simplifier,
+  normal_map, remove_hidden, extra)`. `extra` holds the model's own `Option`s by name; the UI renders them from
+  the spec. Unknown names are an error (`options_with_defaults`).
+
+## Rules every model follows
+
+- **Memory.** It must run on a 6 GB GPU: device peak ≤ 5.0 GiB (what is left on the 6 GB laptop under the
+  allocator cap) and process RSS ≤ 5 GiB at its defaults, on CUDA **and** ROCm (Radeon 780M). No model ships
+  before that is measured on both, not even as "experimental". Declare the measured peaks in `Requirements`.
+  Tools in the fork:
+  - weight streaming: `shims/streaming_models.StreamedModule(module, "x.safetensors", name)`: weights stay on the
+    `meta` device at rest, `.to("cuda")` reads them straight from the file, `.cpu()` drops them;
+  - `engine.release_memory()` (gc + empty_cache + malloc_trim) after each sub-step;
+  - `engine.Timer` / `ctx.stage(name)` to record peaks; `engine.DevicePeak` for the device peak;
+  - TRELLIS.2-based models: `runtime.engine()` gives the shared engine (streaming, lean and tiled decoders,
+    memory pool) instead of loading a second pipeline.
+- **One model on the GPU at a time.** A call leaves no weights on the GPU when it returns. RAM caches are allowed
+  within the declared `ram_gib`; `unload()` drops them (the framework calls it when another model needs room).
+- **Offline at run time.** Weights come from the local Hugging Face cache at a **pinned revision**, listed in
+  `Requirements.weights` so that the download script can fetch them. No network access in `generate()`.
+- **Deterministic.** Same input, params and seed → same output on the same machine. Record the seed in `info`.
+- **Backends and platforms** declared in `Requirements` (`cuda`, `rocm`; `linux`, `wsl`, `windows`). The UI lists
+  a model only where `ModelSpec.check()` passes (backend, platform, `available()`).
+- **Licenses.** Code and weights MIT, Apache-2.0 or BSD for anything in the default path. Anything else needs an
+  explicit decision before it is added. Record the model in `LICENSES_INVENTORY.md`. Excluded: RMBG (any
+  version), Hunyuan-licensed code or weights.
+- **Nothing private in the repository**: no local paths, host names or catalog images.
+
+## Saved artifacts (resume from any stage)
+
+The framework (`stages/artifacts.py`) saves every stage result under the job folder; the models do not write
+there themselves, except the GLB a texturer writes to `output` and files in `ctx.workdir`.
+
+```
+<job>/input.png
+<job>/background/<model>/rgba.png        meta.json
+<job>/shape/<model>-s<seed>/mesh.glb     state.pt (if any)   preview.glb   meta.json
+<job>/texture/<model>-<n>/model.glb      meta.json
+<job>/texture/<model>-<n>/post/<post>/model.glb   meta.json
+```
+
+`meta.json` records the model key, params, the parent artifact, per-step timings and memory peaks. A shape
+artifact can also come from an uploaded mesh (`shape/upload-<n>/mesh.glb`, no state).
+
+## Command line
+
+```
+python -m stages.registry                                      # list models
+python -m stages.cli background birefnet IMAGE JOB
+python -m stages.cli shape trellis2_512 JOB [--seed 42]        # uses JOB's latest background artifact
+python -m stages.cli texture trellis2_mesh JOB [--mesh FILE] [--faces 200000] [--texture-size 2048]
+python -m stages.cli post reproject JOB
+```

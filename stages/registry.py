@@ -1,0 +1,357 @@
+"""Model registry of the staged pipeline: the interface every stage model implements.
+
+Three stages, each with interchangeable models (docs/MODEL_REGISTRY.md is the human-readable spec):
+
+    1. BackgroundRemover   image            -> RGBA cut-out
+    2. ShapeGenerator      RGBA             -> mesh (+ optional generator state)
+    3. Texturer            mesh + RGBA      -> textured GLB (face budget, UVs, PBR textures, export)
+    (+) GlbPostProcess     GLB + RGBA       -> GLB (opt-in steps after stage 3, e.g. photo reprojection)
+
+A model lives in a module of the `stages` package (`stages/<name>.py` or `stages/<name>/__init__.py`) that
+defines `register(registry)`. `discover()` imports every such module and calls it. Importing a module must be
+cheap and must not fail when the model's optional dependencies or weights are missing: heavy imports go
+inside the factory, and `ModelSpec.available()` says whether the model can run here.
+
+This file has no torch/trimesh imports at module level so that the registry can be listed anywhere.
+"""
+from __future__ import annotations
+
+import dataclasses
+import importlib
+import pkgutil
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Optional, Protocol, runtime_checkable
+
+STAGES = ("background", "shape", "texture", "post")
+
+BACKENDS = ("cuda", "rocm")
+PLATFORMS = ("linux", "wsl", "windows")
+
+
+# ----------------------------------------------------------------------------- what a model declares
+
+@dataclass(frozen=True)
+class Requirements:
+    """Resources and support a model declares. Measured, not guessed: `vram_gib` is the peak device memory
+    (cudaMemGetInfo, PyTorch and non-PyTorch, as engine.DevicePeak measures it) and `ram_gib` the peak process
+    RSS, at the model's default options on the reference case named in `measured_on`."""
+    vram_gib: float                       # peak device memory at defaults (must be <= 5.0 to ship: 6 GB laptop)
+    ram_gib: float                        # peak process RSS at defaults (target <= 5)
+    backends: frozenset = frozenset(BACKENDS)      # "cuda", "rocm"
+    platforms: frozenset = frozenset(PLATFORMS)    # "linux", "wsl", "windows"
+    license: str = ""                     # e.g. "code MIT, weights MIT"
+    weights: tuple = ()                   # ((hf_repo, pinned_revision), ...) the model reads, offline
+    measured_on: str = ""                 # e.g. "RTX 3060 Laptop 6 GB (WSL2), Radeon 780M"
+
+
+@dataclass(frozen=True)
+class Option:
+    """A model-specific option the UI and the CLI render generically (stage params carry the common ones)."""
+    name: str                             # key in params.extra
+    default: Any
+    label: str = ""
+    choices: tuple = ()                   # () = free value of the default's type
+    minimum: Optional[float] = None
+    maximum: Optional[float] = None
+    info: str = ""
+
+
+@dataclass
+class ModelSpec:
+    stage: str                            # one of STAGES
+    key: str                              # unique within the stage, e.g. "trellis2_512", "triposg"
+    label: str                            # shown in the UI
+    factory: Callable[["Runtime"], Any]   # builds the implementation (heavy imports here)
+    requirements: Requirements
+    options: tuple = ()                   # Option, ...
+    default: bool = False                 # the stage's default model (exactly one per stage)
+    # shape generators: the format tag of the state they return (None = mesh only)
+    state_format: Optional[str] = None
+    # texturers: state formats they can use, and whether they texture a mesh without state (external mesh)
+    accepts_states: tuple = ()
+    accepts_external_mesh: bool = True
+    description: str = ""
+    available: Callable[[], tuple] = lambda: (True, "")   # -> (ok, reason when not ok)
+
+    def check(self) -> tuple:
+        """(ok, reason): the model's own availability plus the declared backend and platform."""
+        if current_backend() not in self.requirements.backends:
+            return False, f"not supported on {current_backend()}"
+        if current_platform() not in self.requirements.platforms:
+            return False, f"not supported on {current_platform()}"
+        try:
+            return self.available()
+        except Exception as e:  # a broken check must not break the listing
+            return False, f"availability check failed: {e}"
+
+
+# ----------------------------------------------------------------------------- data passed between stages
+
+@dataclass
+class ShapeParams:
+    seed: int = 42
+    steps: Optional[int] = None           # sampling steps; None = the model's default
+    extra: dict = field(default_factory=dict)   # model Options by name
+
+
+@dataclass
+class TextureParams:
+    seed: int = 42
+    steps: Optional[int] = None
+    texture_size: int = 2048              # 1024 / 2048 / 4096
+    faces: int = 200_000                  # face budget of the GLB
+    simplifier: str = "auto"              # "auto" | "cumesh" | "meshopt" (engine.SIMPLIFIERS)
+    normal_map: bool = True               # bake the full-resolution surface into a normal map
+    remove_hidden: bool = True            # drop the never-visible inner surface before simplifying
+    extra: dict = field(default_factory=dict)
+
+
+@dataclass
+class ShapeResult:
+    """mesh: trimesh.Trimesh in the interchange frame (see FRAME). state: None, or a dict with
+    state["format"] == the spec's state_format; only CPU tensors, numpy arrays and plain Python values
+    (it is saved with torch.save and reloaded for stage 3). info: anything worth recording (seed, steps...)."""
+    mesh: Any
+    state: Optional[dict] = None
+    info: dict = field(default_factory=dict)
+
+
+@dataclass
+class TextureResult:
+    glb: Path                             # the file written (== the `output` argument)
+    info: dict = field(default_factory=dict)    # options actually used (e.g. the simplifier "auto" chose)
+
+
+# Interchange frame for meshes between stages: glTF convention, +Y up, the subject faces +Z (towards the camera
+# of the input image), centered on the bounding-box center, longest bounding-box side 1 (inside [-0.5, 0.5]^3).
+# Generators return meshes in this frame. Texturers accept any frame and write the GLB in the frame of the
+# mesh they were given (an uploaded mesh keeps its own scale and position).
+FRAME = "gltf-y-up-front-z-unit"
+
+
+# ----------------------------------------------------------------------------- the interfaces
+
+@runtime_checkable
+class BackgroundRemover(Protocol):
+    def remove(self, image, ctx: "Context"):
+        """PIL image -> PIL RGBA cut-out, NOT cropped (generators crop and normalize themselves).
+        May downscale (TRELLIS.2: longest side <= 1024). An input that already has a non-trivial alpha
+        channel is returned with that alpha (the user's own cut-out wins)."""
+
+    def unload(self) -> None: ...
+
+
+@runtime_checkable
+class ShapeGenerator(Protocol):
+    def generate(self, rgba, params: ShapeParams, ctx: "Context") -> ShapeResult: ...
+
+    def unload(self) -> None: ...
+
+
+@runtime_checkable
+class Texturer(Protocol):
+    def texture(self, mesh, rgba, params: TextureParams, output: Path, ctx: "Context",
+                state: Optional[dict] = None) -> TextureResult:
+        """mesh: trimesh.Trimesh (any frame), rgba: the stage 1 cut-out, state: a generator state in one of
+        the spec's accepts_states, or None (external mesh). Writes the GLB to `output`."""
+
+    def unload(self) -> None: ...
+
+
+@runtime_checkable
+class GlbPostProcess(Protocol):
+    def apply(self, glb: Path, rgba, output: Path, ctx: "Context", **options) -> dict:
+        """Reads `glb`, writes `output` (a copy of the input when it decides not to change anything), returns
+        a report dict with at least {"applied": bool, "reason": str}."""
+
+    def unload(self) -> None: ...
+
+
+INTERFACES = {"background": BackgroundRemover, "shape": ShapeGenerator, "texture": Texturer,
+              "post": GlbPostProcess}
+
+
+# ----------------------------------------------------------------------------- what the framework provides
+
+class Context:
+    """Passed to every call. `ctx.stage(name)` records wall time, GPU and RSS peaks of a sub-step (engine.Timer
+    rows); `ctx.progress(fraction, text)` reports progress to the UI; `ctx.workdir` is a scratch folder of the
+    current stage output (kept with the artifact)."""
+
+    def __init__(self, timer=None, progress=None, workdir=None, verbose=False):
+        if timer is None:
+            from engine import Timer
+            timer = Timer(verbose=verbose)
+        self.timer = timer
+        self._progress = progress
+        self.workdir = Path(workdir) if workdir else None
+
+    def stage(self, name):
+        return self.timer(name)
+
+    def progress(self, fraction, text=""):
+        if self._progress is not None:
+            self._progress(fraction, text)
+
+
+class Runtime:
+    """Shared, lazily built resources: one per process. Models get it in their factory.
+    `engine(pipelines)` returns the TRELLIS.2 engine (weight streaming, lean/tiled decoders, memory pool) so that
+    TRELLIS.2-based models share one pipeline object instead of loading their own."""
+
+    def __init__(self, stream=True, verbose=False):
+        self.stream, self.verbose = stream, verbose
+        self._engine = None
+        self.cache = {}                   # models may keep shared objects here (key: their module name)
+
+    def engine(self, pipelines=None):
+        from engine import Engine, available_pipelines
+        wanted = list(pipelines or available_pipelines())
+        if self._engine is None or not set(wanted) <= set(self._engine.pipelines):
+            have = list(self._engine.pipelines) if self._engine is not None else []
+            order = ["512", "1024", "1024_cascade"]
+            union = sorted(set(have) | set(wanted), key=order.index)
+            self._engine = None
+            from engine import release_memory
+            release_memory()
+            self._engine = Engine(pipelines=union, stream=self.stream, verbose=self.verbose)
+        return self._engine
+
+    def set_engine(self, engine):
+        """Share an engine built elsewhere (the web UI builds one for the normal mode)."""
+        self._engine = engine
+
+
+def current_backend() -> str:
+    try:
+        import torch
+        return "rocm" if torch.version.hip is not None else "cuda"
+    except ImportError:
+        return "cuda"
+
+
+def current_platform() -> str:
+    if sys.platform == "win32":
+        return "windows"
+    try:
+        if "microsoft" in Path("/proc/version").read_text().lower():
+            return "wsl"
+    except OSError:
+        pass
+    return "linux"
+
+
+# ----------------------------------------------------------------------------- the registry
+
+class Registry:
+    def __init__(self):
+        self.specs = {s: {} for s in STAGES}
+        self.errors = {}                  # module name -> import/register error
+        self._instances = {}
+
+    def add(self, spec: ModelSpec):
+        if spec.stage not in STAGES:
+            raise ValueError(f"unknown stage {spec.stage!r} (one of {STAGES})")
+        if spec.key in self.specs[spec.stage]:
+            raise ValueError(f"duplicate {spec.stage} model {spec.key!r}")
+        if spec.default and any(s.default for s in self.specs[spec.stage].values()):
+            raise ValueError(f"two default {spec.stage} models")
+        self.specs[spec.stage][spec.key] = spec
+
+    def get(self, stage, key) -> ModelSpec:
+        return self.specs[stage][key]
+
+    def list(self, stage, only_available=True):
+        """Specs of a stage, the default first; with only_available, the ones that can run here."""
+        out = sorted(self.specs[stage].values(), key=lambda s: (not s.default, s.key))
+        return [s for s in out if s.check()[0]] if only_available else out
+
+    def default(self, stage) -> Optional[ModelSpec]:
+        return next((s for s in self.specs[stage].values() if s.default), None)
+
+    def instance(self, stage, key, runtime: Runtime):
+        """The model object (built once per process; `unload_others` frees the rest of the stage)."""
+        k = (stage, key)
+        if k not in self._instances:
+            obj = self.get(stage, key).factory(runtime)
+            if not isinstance(obj, INTERFACES[stage]):
+                raise TypeError(f"{stage} model {key!r} does not implement {INTERFACES[stage].__name__}")
+            self._instances[k] = obj
+        return self._instances[k]
+
+    def unload_others(self, keep=()):
+        """Call unload() on every built model not in `keep` ((stage, key) pairs), then free memory."""
+        for k, obj in self._instances.items():
+            if k not in keep:
+                obj.unload()
+        from engine import release_memory
+        release_memory()
+
+    def describe(self, only_available=False):
+        rows = []
+        for stage in STAGES:
+            for s in self.list(stage, only_available=only_available):
+                ok, why = s.check()
+                r = s.requirements
+                rows.append({"stage": stage, "key": s.key, "label": s.label, "default": s.default,
+                             "available": ok, "reason": why, "vram_gib": r.vram_gib, "ram_gib": r.ram_gib,
+                             "backends": sorted(r.backends), "platforms": sorted(r.platforms),
+                             "license": r.license, "state_format": s.state_format,
+                             "accepts_states": list(s.accepts_states),
+                             "accepts_external_mesh": s.accepts_external_mesh})
+        return rows
+
+
+REGISTRY = Registry()
+_DISCOVERED = False
+
+
+def discover(registry: Registry = REGISTRY) -> Registry:
+    """Import every module of the `stages` package that defines register(registry) (once per process)."""
+    global _DISCOVERED
+    if _DISCOVERED and registry is REGISTRY:
+        return registry
+    import stages
+    for info in sorted(pkgutil.iter_modules(stages.__path__), key=lambda i: i.name):
+        if info.name in ("registry", "artifacts", "cli") or info.name.startswith("_"):
+            continue
+        try:
+            mod = importlib.import_module(f"stages.{info.name}")
+            if hasattr(mod, "register"):
+                mod.register(registry)
+        except Exception as e:  # one broken module must not hide the others
+            registry.errors[info.name] = f"{type(e).__name__}: {e}"
+    if registry is REGISTRY:
+        _DISCOVERED = True
+    return registry
+
+
+def weights_present(repo, revision) -> bool:
+    """True when a pinned Hugging Face snapshot is in the local cache (no network)."""
+    try:
+        from huggingface_hub import snapshot_download
+        snapshot_download(repo, revision=revision, local_files_only=True)
+        return True
+    except Exception:
+        return False
+
+
+def options_with_defaults(spec: ModelSpec, extra: dict) -> dict:
+    out = {o.name: o.default for o in spec.options}
+    unknown = set(extra) - set(out)
+    if unknown:
+        raise ValueError(f"unknown options for {spec.stage}/{spec.key}: {sorted(unknown)}")
+    out.update(extra)
+    return out
+
+
+def replace(params, **changes):
+    return dataclasses.replace(params, **changes)
+
+
+if __name__ == "__main__":  # python -m stages.registry: list the models and why some are unavailable
+    import json
+    reg = discover()
+    print(json.dumps({"models": reg.describe(), "import_errors": reg.errors}, indent=1))
