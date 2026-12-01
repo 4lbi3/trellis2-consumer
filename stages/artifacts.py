@@ -137,6 +137,7 @@ class Job:
                 "seconds": round(time.perf_counter() - t0, 1), "info": info or {},
                 "stages": ctx.timer.rows if ctx else []}
         if ctx is not None and ctx.timer.rows:
+            meta["reserved_peak_gib"] = max(r.get("peak_reserved_gib", 0) for r in ctx.timer.rows)
             meta["device_peak_gib"] = max(r.get("device_peak_gib", 0) for r in ctx.timer.rows)
             meta["max_rss_gib"] = max(r.get("max_rss_gib", 0) for r in ctx.timer.rows)
         meta.update(extra or {})

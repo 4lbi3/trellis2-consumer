@@ -72,8 +72,15 @@ def register(registry):
 
 ## Rules every model follows
 
-- **Memory.** It must run on a 6 GB GPU and a 16 GB machine: device peak ≤ 5.0 GiB (what is left on the 6 GB
-  laptop under the allocator cap) and process RSS ≤ 8 GiB at its defaults, on CUDA **and** ROCm (Radeon 780M).
+- **Memory.** It must run on a 6 GB GPU and a 16 GB machine at its defaults, on CUDA **and** ROCm (Radeon 780M):
+  - **GPU: peak reserved by PyTorch's caching allocator ≤ 5.0 GiB** (`torch.cuda.max_memory_reserved()`, the
+    `peak_reserved_gib` of `engine.Timer`). That is the cap the engine sets on the 6 GB laptop (VRAM − 1 GiB, left for
+    the CUDA context and the driver), and what an allocation fails against. CuMesh and cubvh allocate from the same pool
+    (patches/cumesh-09, cubvh-02); anything a model allocates outside PyTorch counts on top and must be declared.
+  - The device peak (`cudaMemGetInfo`, `device_peak_gib`) is recorded as well, but it is not the criterion: it adds the
+    CUDA context (0.3–0.5 GiB) and, on Windows and WSL2, every other process on the GPU (the desktop), so the same run
+    reads 0.5–1 GiB higher there than on a headless Linux machine.
+  - **RAM: process RSS ≤ 8 GiB**.
   The RSS limit is per process (the whole app, with weight streaming on), the reference being TRELLIS.2
   1024_cascade at 6.2 GiB. No model ships
   before that is measured on both, not even as "experimental". Declare the measured peaks in `Requirements`.

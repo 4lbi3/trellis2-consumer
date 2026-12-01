@@ -43,6 +43,7 @@ def _summary(meta):
     if not meta:
         return ""
     lines = [f"**{meta.get('label', meta.get('model'))}** · {meta.get('seconds', '?')} s"
+             + (f" · GPU reserved peak {meta['reserved_peak_gib']} GiB" if meta.get("reserved_peak_gib") else "")
              + (f" · device peak {meta['device_peak_gib']} GiB" if meta.get("device_peak_gib") else "")
              + (f" · RSS peak {meta['max_rss_gib']} GiB" if meta.get("max_rss_gib") else "")]
     info = meta.get("info") or {}

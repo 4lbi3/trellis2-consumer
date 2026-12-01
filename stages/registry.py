@@ -34,10 +34,11 @@ PLATFORMS = ("linux", "wsl", "windows")
 
 @dataclass(frozen=True)
 class Requirements:
-    """Resources and support a model declares. Measured, not guessed: `vram_gib` is the peak device memory
-    (cudaMemGetInfo, PyTorch and non-PyTorch, as engine.DevicePeak measures it) and `ram_gib` the peak process
-    RSS, at the model's default options on the reference case named in `measured_on`."""
-    vram_gib: float                       # peak device memory at defaults (must be <= 5.0 to ship: 6 GB laptop)
+    """Resources and support a model declares. Measured, not guessed: `vram_gib` is the peak reserved by PyTorch's
+    caching allocator (torch.cuda.max_memory_reserved, plus anything allocated outside PyTorch) and `ram_gib` the peak
+    process RSS, at the model's default options on the reference case named in `measured_on`. The device peak
+    (cudaMemGetInfo) adds the CUDA context and other processes and is recorded for information only."""
+    vram_gib: float                       # allocator reserved peak at defaults (<= 5.0 to ship: the 6 GB laptop's cap)
     ram_gib: float                        # peak process RSS at defaults, streaming on (must be <= 8 to ship)
     backends: frozenset = frozenset(BACKENDS)      # "cuda", "rocm"
     platforms: frozenset = frozenset(PLATFORMS)    # "linux", "wsl", "windows"
