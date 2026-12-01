@@ -31,7 +31,9 @@ model cards. **This is not legal advice**: it is a list for whoever has to revie
   LICENSE applies), CuMesh (MIT), xatlas (MIT), FlexGEMM (MIT), utils3d (MIT), Eigen (MPL-2.0), libigl (MPL-2.0),
   cubvh at `de1badf` (MIT; after PR #34 no instant-ngp code remains: it contains `gpu_memory.h` from tiny-cuda-nn,
   BSD-3-Clause, and `pcg32.h`, Apache-2.0; `patch/eigen` holds pybind11 headers, BSD-3-Clause, not used by the build;
-  installed with `--no-deps`, so its `kiui` dependency is not installed).
+  installed with `--no-deps`, so its `kiui` dependency is not installed),
+  meshoptimizer v1.3 at `9e1f07b` (MIT; plain C++ compiled by setup into a shared library loaded with ctypes,
+  `shims/meshopt_simplify.py`; the final simplification at low face budgets; not modified).
 - **PyTorch stack**: torch (BSD-3 plus Apache-2.0/MIT/Zlib/BSL for components), torchvision (BSD), triton (MIT).
 - **ROCm 10.2 pip** (licenses in `_rocm_sdk_*/share/doc`): HIP, hipBLAS, hipBLASLt, rocBLAS, rocPRIM, rocThrust,
   MIOpen, rocFFT, rocRAND, rocSPARSE, rocSOLVER, hipCUB, ROCr, comgr, rocprofiler, amd-smi… all MIT, BSD,

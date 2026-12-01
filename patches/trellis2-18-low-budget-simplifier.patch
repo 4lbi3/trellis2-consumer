@@ -1,5 +1,5 @@
 diff --git a/o-voxel/o_voxel/postprocess.py b/o-voxel/o_voxel/postprocess.py
-index dca4e43..934749b 100644
+index dca4e43..b7e6af4 100644
 --- a/o-voxel/o_voxel/postprocess.py
 +++ b/o-voxel/o_voxel/postprocess.py
 @@ -235,6 +235,8 @@ def to_glb(
@@ -17,57 +17,36 @@ index dca4e43..934749b 100644
              acts where a hole joins the inside of a part to the outside
 +        simplifier: with remesh, a callable (vertices, faces, target) -> (vertices, faces) that makes the
 +            final reduction to decimation_target instead of CuMesh's simplify (None: CuMesh, the original).
-+            CuMesh first reduces the remeshed mesh to presimplify_faces (when larger); with remove_hidden the
-+            hidden faces are dropped at that size, before the simplifier
++            CuMesh first reduces the remeshed mesh to presimplify_faces (when larger); remove_hidden does not
++            apply (dropping hidden faces before the simplifier opens see-through holes and boundary rings)
          texture_fill: how the texels outside the UV charts are filled: "gpu" (fill_texture_gpu) or
              "telea" (cv2.inpaint, the original); the texels inside the charts are the same with both
      """
-@@ -421,18 +427,36 @@ def to_glb(
+@@ -421,7 +427,7 @@ def to_glb(
          if verbose:
              print(f"After remeshing: {mesh.num_vertices} vertices, {mesh.num_faces} faces")
          
 -        if remove_hidden:
--            # simplify first (faces large enough for the visibility test), drop hidden faces, simplify again
--            mesh.simplify(decimation_target * 3, verbose=verbose)
--            vertices, faces = vertices.cuda(), faces.cuda()
--            hidden = _hidden_faces(*mesh.read(), vertices, faces, grid=min(resolution, 512))
--            if verbose:
--                print(f"Removing {int(hidden.sum())} hidden faces of {mesh.num_faces}")
--            mesh.remove_faces((~hidden).contiguous())  # CuMesh keeps the flagged faces (the docstring says the opposite)
--            mesh.remove_unreferenced_vertices()
--            del hidden
--        # Simplify and clean the remeshed result (similar logic to above)
++        if remove_hidden and simplifier is None:
+             # simplify first (faces large enough for the visibility test), drop hidden faces, simplify again
+             mesh.simplify(decimation_target * 3, verbose=verbose)
+             vertices, faces = vertices.cuda(), faces.cuda()
+@@ -432,7 +438,17 @@ def to_glb(
+             mesh.remove_unreferenced_vertices()
+             del hidden
+         # Simplify and clean the remeshed result (similar logic to above)
 -        mesh.simplify(decimation_target, verbose=verbose)
-+        if simplifier is not None:
-+            # CuMesh down to presimplify_faces, hidden faces dropped there, the simplifier to the target
++        if simplifier is None:
++            mesh.simplify(decimation_target, verbose=verbose)
++        else:
++            # CuMesh down to presimplify_faces, then the simplifier to the target
 +            if mesh.num_faces > presimplify_faces:
 +                mesh.simplify(presimplify_faces, verbose=verbose)
-+            if remove_hidden:
-+                vertices, faces = vertices.cuda(), faces.cuda()
-+                hidden = _hidden_faces(*mesh.read(), vertices, faces, grid=min(resolution, 512))
-+                if verbose:
-+                    print(f"Removing {int(hidden.sum())} hidden faces of {mesh.num_faces}")
-+                mesh.remove_faces((~hidden).contiguous())
-+                mesh.remove_unreferenced_vertices()
-+                del hidden
 +            if mesh.num_faces > decimation_target:
 +                simple_vertices, simple_faces = simplifier(*mesh.read(), decimation_target)
 +                mesh = cumesh.CuMesh()
 +                mesh.init(simple_vertices, simple_faces)
 +                del simple_vertices, simple_faces
-+        else:
-+            if remove_hidden:
-+                # simplify first (faces large enough for the visibility test), drop hidden faces, simplify again
-+                mesh.simplify(decimation_target * 3, verbose=verbose)
-+                vertices, faces = vertices.cuda(), faces.cuda()
-+                hidden = _hidden_faces(*mesh.read(), vertices, faces, grid=min(resolution, 512))
-+                if verbose:
-+                    print(f"Removing {int(hidden.sum())} hidden faces of {mesh.num_faces}")
-+                mesh.remove_faces((~hidden).contiguous())  # CuMesh keeps the flagged faces (the docstring says the opposite)
-+                mesh.remove_unreferenced_vertices()
-+                del hidden
-+            # Simplify and clean the remeshed result (similar logic to above)
-+            mesh.simplify(decimation_target, verbose=verbose)
          if verbose:
              print(f"After simplifying: {mesh.num_vertices} vertices, {mesh.num_faces} faces")
          vertices, faces = vertices.cuda(), faces.cuda()

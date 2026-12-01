@@ -499,7 +499,7 @@ class Engine:
         vertices this fraction of the way back to the extracted surface (0 = keep the one-voxel offset of
         the remesh, the previous behavior; 1 = onto the surface). simplifier: final simplification of the
         export, "auto" (meshoptimizer at or below MESHOPT_MAX_FACES faces, else CuMesh), "cumesh" or
-        "meshopt" (forced at any budget)."""
+        "meshopt" (forced at any budget); with meshoptimizer remove_hidden is off."""
         if pipeline not in self.pipelines:
             raise ValueError(f"pipeline {pipeline} not loaded (available: {self.pipelines})")
         import cumesh.bvh
@@ -542,6 +542,15 @@ class Engine:
         normal_map = normal_map and "normal_map" in glb_params
         if normal_map:
             chart_kwargs["normal_map"] = True
+        # needs patches/trellis2-18 and the meshoptimizer library built by setup; without them CuMesh only.
+        # With meshoptimizer the hidden inner surface stays: dropping it first opens see-through holes and
+        # boundary rings, and the GLB is not better for it (README)
+        simplifier = self.resolve_simplifier(simplifier, decimation, "simplifier" in glb_params)
+        if simplifier == "meshopt":
+            import meshopt_simplify
+            chart_kwargs["simplifier"] = meshopt_simplify.simplify
+            chart_kwargs["presimplify_faces"] = max(MESHOPT_PRESIMPLIFY_FACTOR * decimation, MESHOPT_PRESIMPLIFY_MIN)
+            remove_hidden = False
         remove_hidden = remove_hidden and "remove_hidden" in glb_params
         if remove_hidden:
             chart_kwargs["remove_hidden"] = True
@@ -554,12 +563,6 @@ class Engine:
         park = "park_inputs" in glb_params
         if park:
             chart_kwargs["park_inputs"] = True
-        # needs patches/trellis2-18 and the meshoptimizer library built by setup; without them CuMesh only
-        simplifier = self.resolve_simplifier(simplifier, decimation, "simplifier" in glb_params)
-        if simplifier == "meshopt":
-            import meshopt_simplify
-            chart_kwargs["simplifier"] = meshopt_simplify.simplify
-            chart_kwargs["presimplify_faces"] = max(MESHOPT_PRESIMPLIFY_FACTOR * decimation, MESHOPT_PRESIMPLIFY_MIN)
         # needs patches/trellis2-09; without it the original cv2.inpaint (Telea) is used
         texture_fill = texture_fill if "texture_fill" in glb_params else "telea"
         if "texture_fill" in glb_params:

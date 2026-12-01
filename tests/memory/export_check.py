@@ -91,6 +91,7 @@ def main():
     ap.add_argument("--label", default="export")
     ap.add_argument("--texture-size", type=int, default=1024)
     ap.add_argument("--decimation", type=int, default=200000)
+    ap.add_argument("--simplifier", default=None, help="auto|cumesh|meshopt (builds that have it; default: auto)")
     ap.add_argument("--snapshot", action="store_true", help="record allocations; print what is live at the peak")
     ap.add_argument("--snapshot-remesh", action="store_true",
                     help="record only the remesh call, with C++ frames")
@@ -147,7 +148,8 @@ def main():
         with torch.no_grad(), timer("export_glb"), plain_segments_where_paged():
             hold = [mesh]
             del mesh
-            eng.export_glb(hold, glb, texture_size=a.texture_size, decimation=a.decimation)
+            eng.export_glb(hold, glb, texture_size=a.texture_size, decimation=a.decimation,
+                           **({} if a.simplifier is None else {"simplifier": a.simplifier}))
         ok = True
     except torch.OutOfMemoryError as e:
         ok = False
