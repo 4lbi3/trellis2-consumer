@@ -219,6 +219,10 @@ class Runtime:
             self._engine = Engine(pipelines=union, stream=self.stream, verbose=self.verbose)
         return self._engine
 
+    def current_engine(self):
+        """The engine built so far (None before the first engine() call); never builds one."""
+        return self._engine
+
     def set_engine(self, engine):
         """Share an engine built elsewhere (the web UI builds one for the normal mode)."""
         self._engine = engine

@@ -14,9 +14,12 @@ decoders, memory pool, our export).
 """
 from __future__ import annotations
 
+import os
+
 from stages.registry import ModelSpec, Option, Requirements, ShapeResult, TextureResult, options_with_defaults
 
 STATE_FORMAT = "trellis2.shape_slat/v1"
+LEAN_ENCODER = os.environ.get("TRELLIS_LEAN_ENCODER", "1") != "0"   # 0: the original encoder forward (checks)
 ENCODER = "ckpts/shape_enc_next_dc_f16c32_fp16"
 MAX_NUM_TOKENS = 49152                    # Trellis2ImageTo3DPipeline.run's default
 DEFAULT_STEPS = 12                        # the normal mode's
@@ -154,6 +157,17 @@ def subdivision_guides(slat_coords, voxels, resolution, levels):
     return guides
 
 
+def offload(pipe, *extra):
+    """Every model of the pipeline (and `extra` modules) off the GPU, also after an error: with low_vram the
+    pipeline moves a model to the GPU before use and back after, without try/finally, so an out-of-memory
+    error inside a model would otherwise leave its weights on the GPU for every later job."""
+    if pipe is None or not pipe.low_vram:
+        return
+    for m in list(pipe.models.values()) + [pipe.image_cond_model, pipe.rembg_model] + list(extra):
+        if m is not None:
+            m.cpu()
+
+
 # ----------------------------------------------------------------------------- models
 
 class BiRefNetRemover:
@@ -163,8 +177,11 @@ class BiRefNetRemover:
     def remove(self, image, ctx):
         import torch
         pipe = self.runtime.engine().pipe
-        with torch.no_grad(), ctx.stage("background"):
-            return cutout(pipe, image)
+        try:
+            with torch.no_grad(), ctx.stage("background"):
+                return cutout(pipe, image)
+        finally:
+            offload(pipe)
 
     def unload(self):
         pass
@@ -175,6 +192,13 @@ class Trellis2Shape:
         self.runtime, self.pipeline = runtime, pipeline
 
     def generate(self, rgba, params, ctx):
+        pipe = self.runtime.engine([self.pipeline]).pipe
+        try:
+            return self._generate(rgba, params, ctx)
+        finally:
+            offload(pipe)
+
+    def _generate(self, rgba, params, ctx):
         import torch
         import trimesh
         engine = self.runtime.engine([self.pipeline])
@@ -227,6 +251,12 @@ class Trellis2NativeTexturer:
         self.runtime = runtime
 
     def texture(self, mesh, rgba, params, output, ctx, state=None):
+        try:
+            return self._texture(mesh, rgba, params, output, ctx, state)
+        finally:
+            offload(getattr(self.runtime.current_engine(), 'pipe', None))
+
+    def _texture(self, mesh, rgba, params, output, ctx, state=None):
         import torch
         from engine import plain_segments_where_paged
         from trellis2.modules.sparse import SparseTensor
@@ -282,6 +312,7 @@ class Trellis2MeshTexturer:
 
     def encode(self, pipe, vertices, faces, resolution, ctx):
         """Voxelize (CPU) and encode a mesh in TRELLIS.2's frame; returns (shape latent, decoder guides)."""
+        import lean_encoder
         import o_voxel
         import torch
         from trellis2.modules.sparse import SparseTensor
@@ -293,15 +324,18 @@ class Trellis2MeshTexturer:
         with ctx.stage("encode"):
             x = SparseTensor(feats=dual * resolution - voxels,
                              coords=torch.cat([torch.zeros_like(voxels[:, 0:1]), voxels], dim=-1)).to(pipe.device)
-            hit = x.replace(intersected.to(pipe.device))
-            del dual, intersected
+            hold = [x, x.replace(intersected.to(pipe.device))]
+            del x, dual, intersected
             enc = self._encoder()
-            if pipe.low_vram:
-                enc.to(pipe.device)
-            slat = enc(x, hit)
-            if pipe.low_vram:
-                enc.cpu()
-            del x, hit
+            try:
+                if pipe.low_vram:
+                    enc.to(pipe.device)
+                # same latent as enc(x, hit), with a lower peak (shims/lean_encoder.py)
+                slat = lean_encoder.encode(enc, hold) if LEAN_ENCODER else enc(*hold)
+            finally:
+                hold.clear()
+                if pipe.low_vram:
+                    enc.cpu()
             # the encoder's caches (neighbour maps of every level) are dead: keep only the latent
             slat = SparseTensor(feats=slat.feats.clone(), coords=slat.coords.clone())
             torch.cuda.empty_cache()
@@ -310,6 +344,12 @@ class Trellis2MeshTexturer:
         return slat, guides
 
     def texture(self, mesh, rgba, params, output, ctx, state=None):
+        try:
+            return self._texture(mesh, rgba, params, output, ctx, state)
+        finally:
+            offload(getattr(self.runtime.current_engine(), 'pipe', None), self.encoder)
+
+    def _texture(self, mesh, rgba, params, output, ctx, state=None):
         import numpy as np
         import torch
         from engine import plain_segments_where_paged

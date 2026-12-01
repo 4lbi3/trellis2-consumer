@@ -62,6 +62,17 @@ model cards. **This is not legal advice**: it is a list for whoever has to revie
   brotli (MIT / BSD); python-multipart, opentelemetry-api, tzdata (Apache-2.0); click, pandas, pygments,
   python-dateutil, semantic-version (BSD); shellingham (ISC); orjson (Apache-2.0 or MIT, parts MPL-2.0).
   Gradio analytics are disabled by `app.py` (`GRADIO_ANALYTICS_ENABLED=False`).
+- **Staged mode** (`stages/`, `staged_ui.py`): no new runtime dependency in `.venv`. The TRELLIS.2 texture stage
+  on external meshes also loads the TRELLIS.2 shape encoder (`ckpts/shape_enc_next_dc_f16c32_fp16`, microsoft/TRELLIS.2-4B,
+  MIT). The photo reprojection uses PyTorch, OpenCV (Apache-2.0), trimesh and the PyTorch rasterizer shim (no
+  nvdiffrast).
+- **Face landmarks** (optional, `tools/setup_landmarks.sh`, own environment `.venv-landmarks`, off by default):
+  `mediapipe` 0.10.21 (Apache-2.0; the repository LICENSE adds a separate notice for one text-processing
+  subdirectory, not used here) and its dependencies; the model bundle `face_landmarker.task` (float16, version 1,
+  SHA-256 `64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff`) contains BlazeFace short range,
+  Face Mesh V2 and Blendshape V2, whose model cards each state "LICENSED UNDER Apache License, Version 2.0". The
+  cards list surveillance and identity recognition as out of scope; here the points only align the photo with the
+  texture.
 - **Firmware** (optional, Radeon 780M fix): AMD linux-firmware files, redistributable under AMD's firmware
   license; not stored in this repository (`firmware-gc11.0.1/fetch-firmware.sh` downloads them).
 
