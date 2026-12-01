@@ -6,8 +6,9 @@ the downsampled tensor, so the neighbour maps and downsampling maps of every lev
 the largest) stay alive until the latent itself is dropped, and each block keeps its input alive while it computes
 its output. Here, in inference only:
 - the input features are built and the raw inputs released before the first layer;
-- the downsampling block computes its skip branch first and drops its input before the wide part of its residual
-  branch, uses in-place activations and adds the skip in place;
+- the downsampling block computes its skip branch straight from the fine voxels (the same means, without the
+  zero-padded 8-children copy of its input), drops its input before the coarse level's convolution, uses in-place
+  activations and adds the skip in place;
 - after each downsampling the new level starts with an empty spatial cache (only maps of that level get built);
 - streamed weights of a level are released as soon as the level is done (shims/streaming_models.py).
 The ConvNeXt blocks use the lean forward of shims/lean_decoder.py (installed for the decoders already).
@@ -21,29 +22,50 @@ def _inference(module):
     return not module.training and not torch.is_grad_enabled()
 
 
+def _skip_from_fine(block, x, cache):
+    """skip_connection(updown(x)) without the zero-padded (coarse voxels x 8 children x channels) copy of x.
+
+    updown(x) puts each fine voxel's features in slot (parent, child) of an all-zero (N_coarse * 8, C_in) tensor; the
+    skip connection then views each coarse row (8 * C_in values) as (C_out, g) groups, g = 8 * C_in / C_out, and
+    averages each group. With C_in a multiple of g a group lies inside one child, so the same means come from
+    averaging each fine voxel's own groups and scattering them (absent children: mean of zeros = 0). Returns None
+    when the channels do not divide that way (then the caller uses the original)."""
+    new_coords, idx, subidx = cache
+    c_in, c_out = block.channels, block.out_channels
+    g = 8 * c_in // c_out
+    if 8 * c_in % c_out or c_in % g:
+        return None
+    means = x.feats.reshape(x.feats.shape[0], c_in // g, g).mean(dim=-1)
+    out = torch.zeros(new_coords.shape[0] * 8, c_in // g, device=means.device, dtype=means.dtype)
+    out[idx * 8 + subidx] = means
+    del means
+    return out.reshape(new_coords.shape[0], c_out)
+
+
 def s2c_forward(block, hold):
     """SparseResBlockS2C3d._forward: h = conv2(silu(norm2(down(conv1(silu(norm1(x))))))) + skip(down(x)).
     `hold` is a one-element list with the input, so that it can be freed inside the block."""
     x = hold.pop()
-    xd = block.updown(x)                       # registers the downsampling maps (used again for h below)
-    skip = block.skip_connection(xd)
-    skip._spatial_cache = {}                   # only its features are used: no reference to the finer maps
-    del xd
     h = x.replace(block.norm1(x.feats))
     h = h.replace(F.silu(h.feats, inplace=True))
     h = block.conv1(h)                         # full-resolution neighbour map (x's level)
+    h = block.updown(h)                        # registers the downsampling maps (x and h share the cache)
+    skip = _skip_from_fine(block, x, x.get_spatial_cache("spatial2channel_2"))
+    if skip is None:
+        xd = block.updown(x)
+        skip = block.skip_connection(xd).feats
+        del xd
     del x
-    h = block.updown(h)
-    shape = h.get_spatial_cache("shape")       # registered by the first downsampling above (this level)
+    shape = h.get_spatial_cache("shape")       # registered by the downsampling above (this level)
     h._spatial_cache = {}                      # the finer level's maps are dead from here on
     if shape is not None:
         h.register_spatial_cache("shape", shape)
     h = h.replace(block.norm2(h.feats))
     h = h.replace(F.silu(h.feats, inplace=True))
     h = block.conv2(h)
-    if h.feats.shape != skip.feats.shape or h.feats.dtype != skip.feats.dtype:
-        return h + skip
-    h.feats.add_(skip.feats)                   # `h + skip`, written into h
+    if h.feats.shape != skip.shape or h.feats.dtype != skip.dtype:
+        return h.replace(h.feats + skip)
+    h.feats.add_(skip)                         # `h + skip`, written into h
     return h
 
 
