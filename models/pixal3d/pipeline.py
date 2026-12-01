@@ -25,6 +25,20 @@ from .flow import ProjCond
 HR_RESOLUTIONS = {"1024_cascade": 1024, "1536_cascade": 1536}
 
 
+def gltf_frame_for_export(mesh):
+    """Pixal3D's voxel/mesh frame is already glTF's (+Y up, the subject faces +Z towards the input camera: ProjGrid
+    maps index (x, y, z) to Blender world (x, -z, y) with the camera on -Y). The fork's to_glb expects TRELLIS.2's
+    Z-up frame and maps p -> (p.x, p.z, -p.y). Rotate the decoded MeshWithVoxel by (x, y, z) -> (x, -z, y) -- vertices
+    and attribute voxels together, an exact proper rotation (cell k of R -> R - 1 - k) -- so that the export writes the
+    GLB in glTF's frame with the subject facing +Z. In place; returns the mesh."""
+    v = mesh.vertices
+    mesh.vertices = torch.stack([v[:, 0], -v[:, 2], v[:, 1]], dim=1)
+    c = mesh.coords
+    R = round(1 / mesh.voxel_size)
+    mesh.coords = torch.stack([c[:, 0], (R - 1) - c[:, 2], c[:, 1]], dim=1).to(c.dtype)
+    return mesh
+
+
 def distance_from_fov(camera_angle_x, mesh_scale=1.0, image_resolution=512, extend_pixel=0):
     """Pixal3D inference.py: camera distance that fits the unit cube's x extent to the image width."""
     rot = torch.tensor([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]])

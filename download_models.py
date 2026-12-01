@@ -1,8 +1,11 @@
 """Download only the TRELLIS.2 checkpoints the requested pipelines need.
 
 Model revisions are pinned (PINS) for reproducible results.
-Usage: python download_models.py --pipelines 512 [1024] [1024_cascade]
+Usage: python download_models.py --pipelines 512 [1024] [1024_cascade] [--pixal3d]
 DINOv3 is gated: run `hf auth login` with an account that accepted its license.
+--pixal3d also fetches Pixal3D (opt-in model, models/pixal3d/): its four flow models at a pinned revision, converted
+to their run dtype (bf16 blocks; exact, half the size), MoGe-2 (camera estimation) and the NAF upsampler weights,
+into cache/pixal3d/<revision>/. Its decoders, DINOv3 and BiRefNet are the TRELLIS.2 files above (byte-identical).
 """
 import argparse
 import json
@@ -43,6 +46,8 @@ def main():
                              "for characters and faces")
     parser.add_argument("--with-rmbg2", action="store_true",
                         help="also download RMBG-2.0 (CC BY-NC, gated)")
+    parser.add_argument("--pixal3d", action="store_true",
+                        help="also download Pixal3D (MIT, opt-in model): ~11 GB after conversion, ~16 GB peak")
     args = parser.parse_args()
 
     repo = "microsoft/TRELLIS.2-4B"
@@ -73,6 +78,11 @@ def main():
         snapshots[REPO] = snapshot_download(REPO, revision=REV, allow_patterns=DOWNLOAD_PATTERNS)
     for repo, path in snapshots.items():
         print(f"{repo}: {path}")
+    if args.pixal3d:
+        from pathlib import Path
+        from models.pixal3d import weights
+        out = Path(__file__).resolve().parent / "cache" / "pixal3d" / weights.REVISION
+        print("Pixal3D:", weights.download(out))
 
 
 if __name__ == "__main__":

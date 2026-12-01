@@ -13,6 +13,8 @@ from PIL import Image
 
 import engine as base
 
+from .pipeline import gltf_frame_for_export
+
 
 class Pixal3DEngine(base.Engine):
     """Same interface as engine.Engine.generate(); `pipelines` is fixed to Pixal3D's 1024_cascade."""
@@ -68,6 +70,7 @@ class Pixal3DEngine(base.Engine):
                     mesh = self.pipe.run(image, camera, seed=seed, preprocess_image=False,
                                          sparse_structure_sampler_params=sampler, shape_slat_sampler_params=sampler,
                                          tex_slat_sampler_params=sampler)[0]
+                    gltf_frame_for_export(mesh)  # GLB in glTF's frame, subject facing +Z (the input camera)
                 del image
                 with timer("export_glb"), base.plain_segments_where_paged():
                     hold = [mesh]

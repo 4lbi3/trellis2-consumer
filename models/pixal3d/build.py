@@ -4,7 +4,7 @@
 - decoders: TRELLIS.2's (Pixal3D's shape/texture/sparse-structure decoders are byte-identical to TRELLIS.2-4B's and
   TRELLIS-image-large's), built and streamed like the engine does, lean/tiled decoding installed;
 - DINOv3: the fork's DinoV3FeatureExtractor on facebook/dinov3-vitl16 (same file as Pixal3D's mirror), streamed;
-- BiRefNet (MIT) for background removal, fp16, streamed; NAF (2.6 MB) resident; MoGe-2 optional.
+- BiRefNet (MIT) for background removal, fp16, streamed; NAF (2.6 MB) resident; MoGe-2 (MIT) streamed, optional.
 """
 import json
 import os
@@ -89,11 +89,9 @@ def build_pipeline(pixal3d_dir, trellis2_dir, image_large_dir, dino_dir, birefne
         image_cond_model=dino, rembg_model=rembg_model, low_vram=True, default_pipeline_type="1024_cascade")
     pipe.cuda()  # low_vram: sets the device; models move to the GPU only while they run
     pipe.conditioner = ProjConditioner(dino, load_naf(naf_weights), pipe.device)
-    if moge_dir is not None:
-        from moge.model.v2 import MoGeModel
-        pipe.moge = MoGeModel.from_pretrained(str(Path(moge_dir) / "model.pt") if Path(moge_dir).is_dir() else moge_dir)
-        pipe.moge.eval()
-        pipe.moge.requires_grad_(False)
+    if moge_dir is not None:  # folder with moge.json + moge.safetensors (weights.convert_moge)
+        from .weights import load_moge
+        pipe.moge = load_moge(moge_dir)
     if chunk_norm:
         import lean_decoder
         lean_decoder.install_pipeline(pipe)
