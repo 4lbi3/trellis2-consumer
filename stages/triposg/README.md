@@ -48,3 +48,12 @@ hand-written bicubic resize differs by one grey level); RMS query/key normalisat
 then scaled; sigmas computed in float64 and cast to float32; the Euler step done as fp32 latents + (fp32 scalar ×
 fp16 velocity). The comparison scripts import the official code, so they are kept outside this repository (they
 ran only on the rented test machine).
+
+## Memory
+
+Each network is read from its fp32 file tensor by tensor (plain reads, no mmap), cast to fp16 and placed on the GPU
+for its stage only, then dropped: DINOv2 (0.6 GB), then the flow transformer (2.9 GB), then the VAE decoder (0.5 GB).
+Nothing stays on the GPU or in RAM between calls. Measured on an RTX 3060 12 GB with the PyTorch allocator capped at
+5.0 GiB and `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` (as the fork sets it): device peak 3.26 GiB
+(nvidia-smi, CUDA context included), PyTorch allocated peak 3.08 GiB, process RSS peak 3.3–4.5 GiB, 97–119 s per image;
+same meshes as without the cap. Still to measure: the 6 GB laptop itself and the Radeon 780M (ROCm).

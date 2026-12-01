@@ -63,64 +63,72 @@ def timesteps(steps):
     return sig * 1000.0, torch.cat([sig, torch.zeros(1)])
 
 
+def read_safetensors(path, device, dtype, keep=lambda k: True):
+    """Tensor by tensor with plain reads (no mmap, so the file does not count in the process RSS), cast and moved to
+    `device` at once: host memory peak = one fp32 tensor."""
+    import json
+    import struct
+    dt = {"F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16}
+    out = {}
+    with open(path, "rb") as f:
+        n = struct.unpack("<Q", f.read(8))[0]
+        header = json.loads(f.read(n)); base = 8 + n
+        header.pop("__metadata__", None)
+        for k, info in sorted(header.items(), key=lambda kv: kv[1]["data_offsets"][0]):
+            if not keep(k):
+                continue
+            a, b = info["data_offsets"]
+            f.seek(base + a)
+            buf = bytearray(b - a); f.readinto(buf)
+            t = torch.frombuffer(buf, dtype=dt[info["dtype"]]).reshape(info["shape"])
+            out[k] = t.to(device=device, dtype=dtype)
+            del buf, t
+    return out
+
+
 class TripoSG:
-    """Loads lazily; `device` = 'cuda' on NVIDIA and AMD (ROCm) builds of PyTorch."""
+    """Each network is read from its file straight to `device` for its stage and dropped afterwards (one model on
+    the GPU at a time, nothing kept in RAM). `device` = 'cuda' on NVIDIA and on AMD (ROCm) builds of PyTorch."""
 
-    def __init__(self, weights_dir, device="cuda", dtype=torch.float16, block_hook_factory=None, log=print):
+    def __init__(self, weights_dir, device="cuda", dtype=torch.float16, log=print):
         self.dir, self.device, self.dtype, self.log = weights_dir, device, dtype, log
-        self.block_hook_factory = block_hook_factory   # (module) -> block_hook for streaming, or None
-        self.dino = self.dit = self.vae = None
 
-    # ---------------------------------------------------------------- loading
-    def _load_dino(self):
-        if self.dino is None:
-            from transformers import Dinov2Model
-            self.dino = Dinov2Model.from_pretrained(os.path.join(self.dir, "image_encoder_dinov2"),
-                                                    torch_dtype=self.dtype).eval()
-        return self.dino
+    def _dino(self):
+        # transformers' own loader: the checkpoint's key names differ between transformers versions and it maps them.
+        # The fp16 CPU copy (0.6 GB) lives only until it is moved to the device.
+        from transformers import Dinov2Model
+        m = Dinov2Model.from_pretrained(os.path.join(self.dir, "image_encoder_dinov2"), torch_dtype=self.dtype)
+        return m.to(self.device).eval()
 
-    def _read(self, path, keep=lambda k: True):
-        """Tensor by tensor from the fp32 file, cast at once: RAM peak = the cast model + one tensor."""
-        from safetensors import safe_open
-        sd = {}
-        with safe_open(path, framework="pt", device="cpu") as f:
-            for k in f.keys():
-                if keep(k):
-                    sd[k] = f.get_tensor(k).to(self.dtype)
-        return sd
+    def _dit(self):
+        with torch.device("meta"):
+            m = M.FlowTransformer()
+        m.load_state_dict(read_safetensors(os.path.join(self.dir, "transformer", "diffusion_pytorch_model.safetensors"),
+                                           self.device, self.dtype), assign=True)
+        return m.eval()
 
-    def _load_dit(self):
-        if self.dit is None:
-            with torch.device("meta"):
-                m = M.FlowTransformer()
-            m.load_state_dict(self._read(os.path.join(self.dir, "transformer", "diffusion_pytorch_model.safetensors")),
-                              assign=True)
-            self.dit = m.eval()
-        return self.dit
-
-    def _load_vae(self):
-        if self.vae is None:
-            with torch.device("meta"):
-                m = M.ShapeVAE()
-            m.load_state_dict(self._read(os.path.join(self.dir, "vae", "diffusion_pytorch_model.safetensors"),
-                                         keep=lambda k: k.startswith(("post_quant.", "decoder."))), assign=True)
-            self.vae = m.eval()
-        return self.vae
-
-    def unload(self):
-        self.dino = self.dit = self.vae = None
+    def _vae(self):
+        with torch.device("meta"):
+            m = M.ShapeVAE()
+        m.load_state_dict(read_safetensors(os.path.join(self.dir, "vae", "diffusion_pytorch_model.safetensors"),
+                                           self.device, self.dtype, keep=lambda k: k.startswith(("post_quant.", "decoder."))),
+                          assign=True)
+        return m.eval()
 
     @contextlib.contextmanager
-    def _on_gpu(self, module, whole=True):
-        """Module (or only its non-block parts when whole=False) on the GPU for the duration, then back."""
+    def _stage_model(self, build):
+        m = build()
         try:
-            if whole:
-                module.to(self.device)
-            yield module
+            yield m
         finally:
-            module.to("cpu")
+            del m
+            import gc
+            gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+
+    def unload(self):
+        """Nothing is kept between calls."""
 
     # ---------------------------------------------------------------- steps
     def _pixels(self, img):
@@ -135,14 +143,12 @@ class TripoSG:
 
     @torch.no_grad()
     def encode_image(self, img):
-        dino = self._load_dino()
-        with self._on_gpu(dino):
+        with self._stage_model(self._dino) as dino:
             emb = dino(self._pixels(img).to(self.device, self.dtype)).last_hidden_state
         return emb
 
     @torch.no_grad()
     def sample(self, emb, seed=42, steps=50, guidance=7.0, latents=None, generator_device=None):
-        dit = self._load_dit()
         gen = torch.Generator(device=generator_device or self.device).manual_seed(int(seed))
         if latents is None:
             latents = torch.randn((1, 2048, 64), generator=gen, device=generator_device or self.device, dtype=self.dtype)
@@ -150,13 +156,10 @@ class TripoSG:
         cond = torch.cat([torch.zeros_like(emb), emb], 0)           # [uncond, cond]
         ts, sig = timesteps(steps)
         ts, sig = ts.to(self.device), sig.to(self.device)
-        hook = self.block_hook_factory(dit) if self.block_hook_factory else None
-        with self._on_gpu(dit, whole=hook is None):
-            if hook is not None:
-                dit.proj_in.to(self.device); dit.time_proj.to(self.device); dit.norm_out.to(self.device); dit.proj_out.to(self.device)
+        with self._stage_model(self._dit) as dit:
             for i, t in enumerate(ts):
                 x = torch.cat([latents, latents], 0)
-                v = dit(x, t.expand(2), cond, block_hook=hook)
+                v = dit(x, t.expand(2), cond)
                 v_u, v_c = v.chunk(2)
                 v = v_u + guidance * (v_c - v_u)
                 # Euler step: the 0-dim float32 step times the fp16 velocity stays fp16; added to the float32
@@ -167,14 +170,9 @@ class TripoSG:
     @torch.no_grad()
     def decode(self, latents, dense_depth=8, fine_depth=9, chunk=50000, band=1.0):
         """Signed distance grid (hierarchical, like the reference's non-flash path) -> (verts, faces) numpy."""
-        vae = self._load_vae()
         dev = self.device
-        hook = self.block_hook_factory(vae.decoder) if self.block_hook_factory else None
-        with self._on_gpu(vae, whole=hook is None):
-            if hook is not None:
-                vae.post_quant.to(dev); vae.decoder.proj_query.to(dev); vae.decoder.norm_out.to(dev)
-                vae.decoder.proj_out.to(dev); vae.decoder.blocks[-1].to(dev)
-            tokens = vae.decoder.tokens(latents.to(dev, self.dtype), vae.post_quant, block_hook=hook)
+        with self._stage_model(self._vae) as vae:
+            tokens = vae.decoder.tokens(latents.to(dev, self.dtype), vae.post_quant)
             kv = vae.decoder.blocks[-1].attn2.project_kv(tokens)
             del tokens
 
@@ -213,8 +211,9 @@ class TripoSG:
         g = grid.float().cpu().numpy()
         del grid
         verts, faces, _, _ = measure.marching_cubes(g, 0, method="lewiner")
+        del g
         verts = verts / (2 ** fine_depth) * (2 * BOUNDS) - BOUNDS
-        return verts.astype(np.float32), np.ascontiguousarray(faces), g
+        return verts.astype(np.float32), np.ascontiguousarray(faces), None
 
     def generate(self, rgba, seed=42, steps=50, guidance=7.0):
         t0 = time.time()

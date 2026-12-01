@@ -24,6 +24,9 @@ GELU_APPROX = "none"          # exact GELU in the MLPs and in the time MLP
 SKIP_ORDER = "skip_hidden"    # [skip, hidden] before skip_linear
 
 
+_HIP = getattr(torch.version, "hip", None) is not None
+
+
 class _Linear(nn.Linear):
     """nn.Linear that runs in the dtype of its weight (inputs cast on the fly)."""
 
@@ -97,7 +100,10 @@ class Attention(nn.Module):
             k, v = kv if kv is not None else self.project_kv(context)
         if self.norm_q is not None:
             q = self.norm_q(q)
-        o = F.scaled_dot_product_attention(q, k.to(q.dtype), v.to(q.dtype))
+        k, v = k.to(q.dtype), v.to(q.dtype)
+        if _HIP:  # ROCm: contiguous q/k/v before SDPA (same reason as the fork's patch trellis2-13); same values
+            q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+        o = F.scaled_dot_product_attention(q, k, v)
         return self.to_out[0](o.transpose(1, 2).reshape(B, N, -1))
 
     def project_kv(self, context):
