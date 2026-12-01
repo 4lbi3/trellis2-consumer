@@ -56,4 +56,12 @@ for its stage only, then dropped: DINOv2 (0.6 GB), then the flow transformer (2.
 Nothing stays on the GPU or in RAM between calls. Measured on an RTX 3060 12 GB with the PyTorch allocator capped at
 5.0 GiB and `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True` (as the fork sets it): device peak 3.26 GiB
 (nvidia-smi, CUDA context included), PyTorch allocated peak 3.08 GiB, process RSS peak 3.3–4.5 GiB, 97–119 s per image;
-same meshes as without the cap. Still to measure: the 6 GB laptop itself and the Radeon 780M (ROCm).
+same meshes as without the cap. On 12 character images: device peak 3.26 GiB, RSS peak ≤ 4.93 GiB, 78–125 s each;
+shapes match the official default (FlashVDM) output (mean surface distance 0.013–0.015 in the [−1, 1] frame, 0.024–0.039
+on two face close-ups; the difference is the extraction method, not the network).
+
+**ROCm (Radeon 780M, PyTorch 2.15 + ROCm 10.2, same code)**, 5.0 GiB cap, expandable segments: device peak 3.42–3.97 GiB
+(above the idle baseline), PyTorch allocated 3.09 GiB, RSS peak 2.6–3.7 GiB, 541–746 s per image. Results are valid but
+not bit-identical to CUDA: ROCm's random generator gives different initial noise for the same seed, the DINOv2
+embedding differs by up to 0.1, and from the same noise and embedding the fp16 latents drift apart over 50 steps (max
+abs 2.8–3.1) — a different sample of the same quality. Still to measure: the 6 GB laptop itself.
