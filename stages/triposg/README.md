@@ -1,0 +1,50 @@
+# TripoSG shape generator (optional, not in the default path)
+
+Image → mesh with the published TripoSG weights ([VAST-AI/TripoSG](https://huggingface.co/VAST-AI/TripoSG), MIT),
+run by our own implementation in pure PyTorch. It is meant for characters and faces, where TRELLIS.2's shape is weak
+(close-up portraits come out as cubes or flat cards). Textures come from the fork's texturers (`trellis2_mesh`).
+
+**Status: work in progress, not shipped.** It will be selectable only after it fits a 6 GB GPU (device peak ≤ 5.0 GiB)
+and runs on AMD (ROCm), both measured; see `docs/MODEL_REGISTRY.md`.
+
+## How this implementation was written (clean room)
+
+The official TripoSG repository contains a transformer file that states it is based on HunyuanDiT and carries the
+Tencent Hunyuan Community License. That file was **never read**, and no official TripoSG code is in this repository
+or in anything shipped from it.
+
+- **Architecture from the weights.** The structure of the flow transformer and of the VAE decoder was derived from
+  the parameter names and shapes in the published safetensors files and from the model configs.
+- **Black-box probes.** Ambiguities (time embedding, head layout of the attention projections, normalisation epsilons,
+  activation functions, which block feeds which skip connection, sampler update) were settled by running the
+  official modules on fixed inputs on a rented test machine and recording their inputs and outputs with forward hooks,
+  without reading their source, then matching our modules to those recordings.
+- **Only MIT parts read.** From the official repository only the MIT-licensed files without HunyuanDiT code were read:
+  the pipeline, the VAE wrapper, the frequency embedding and the grid extraction helpers.
+- The official code is used **only as a reference** in the equivalence tests on that test machine.
+
+## What it does
+
+1. RGBA cut-out (BiRefNet, stage 1) → crop to the foreground, composite on white, square with a 10% margin.
+2. DINOv2-large (transformers `Dinov2Model`, Apache-2.0) with TripoSG's weights on a 224 px centre crop.
+3. 50 Euler steps of rectified flow, t = 1000 → 20, classifier-free guidance 7.0 against a zero image embedding.
+4. Signed distances on a 256³ grid, refined to 512³ in the band near the surface, marching cubes with scikit-image
+   (BSD, CPU). No FlashVDM, no CUDA-only kernels (no `diso`), no hard-coded `.cuda()`.
+
+## Equivalence with the official implementation
+
+Measured on an RTX 3060 12 GB against the official TripoSG pipeline with `use_flash_decoder=False` (its path without
+FlashVDM), same pre-cropped image, seed 42, 50 steps, guidance 7.0:
+
+| Case | dtype | Final latents, max abs diff | Mesh |
+|---|---|---|---|
+| braids bust | fp32 | 0.0 | identical (1,976,022 faces, vertices diff 0.0) |
+| braids bust | fp16 | 0.0 | identical (1,984,492 faces) |
+| blonde portrait | fp16 | 0.0 | identical (2,182,034 faces) |
+| face close-up | fp16 | 0.0 | identical (3,917,900 faces) |
+
+Bit-identical results needed: transformers' `BitImageProcessor` with the config shipped with the weights (a
+hand-written bicubic resize differs by one grey level); RMS query/key normalisation computed in float32, cast back,
+then scaled; sigmas computed in float64 and cast to float32; the Euler step done as fp32 latents + (fp32 scalar ×
+fp16 velocity). The comparison scripts import the official code, so they are kept outside this repository (they
+ran only on the rented test machine).

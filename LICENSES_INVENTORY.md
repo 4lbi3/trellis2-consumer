@@ -12,6 +12,7 @@ model cards. **This is not legal advice**: it is a list for whoever has to revie
 | BiRefNet (`ZhengPeng7/BiRefNet@e2bf8e4`) | MIT | background removal | MIT weights, trained on academic datasets (e.g. DIS5K) that have their own terms. |
 | TRELLIS.2-4B / TRELLIS-image-large | MIT | 3D models | Trained on data with mixed licenses (a general risk of generative models). |
 | CuMesh HIP build fixes (`patches/cumesh-01`: clean_up.cu, dtypes.cuh) | — | build | Small mechanical changes, first published in a ROCm install script that declares no license. |
+| TripoSG (`VAST-AI/TripoSG`, weights only) — optional shape model `stages/triposg/`, branch `triposg-port`, not in the default path | weights MIT; our code MIT | optional stage-2 shape generator | **Clean-room reimplementation.** The official TripoSG repository's transformer file (`triposg_transformer.py`) states that it is based on HunyuanDiT under the Tencent Hunyuan Community License; it was **never read** and no official TripoSG code is in this repository. The network structure was derived from the weight names and shapes, and checked with black-box input/output probes of the official modules (forward hooks; source unread), only on a rented test machine as an equivalence reference. Only the MIT-licensed parts of the official repository were read (pipeline, VAE wrapper, frequency embedding, grid extraction helpers). The image encoder runs with transformers' `Dinov2Model` (Apache-2.0) on TripoSG's DINOv2 weights (MIT). No FlashVDM, no RMBG (BiRefNet is used). See `stages/triposg/README.md`. |
 | `utils3d` | MIT | geometry utilities | Its metadata still requires `plyfile` (GPL); it imports it only inside PLY functions we do not use. `setup.sh` installs it with `--no-deps`. |
 
 ## Excluded or removed (non-commercial or copyleft)
@@ -51,7 +52,8 @@ model cards. **This is not legal advice**: it is a list for whoever has to revie
 - **Native Windows** (`setup.ps1`): `triton-windows` 3.2 (MIT, community build of Triton for FlexGEMM's kernels);
   the CUDA Toolkit and Visual Studio Build Tools are only used to compile the extensions.
 - **Python**: transformers, timm, kornia, kornia_rs, huggingface_hub, hf-xet, safetensors, tokenizers, requests,
-  opencv-python-headless, regex, ninja (Apache-2.0); numpy, scipy, sympy, mpmath, networkx, fsspec, idna, Jinja2,
+  opencv-python-headless, regex, ninja (Apache-2.0); scikit-image (BSD-3-Clause; marching cubes of the optional TripoSG
+  module, CPU); numpy, scipy, sympy, mpmath, networkx, fsspec, idna, Jinja2,
   MarkupSafe, imageio, imageio-ffmpeg, prompt_toolkit, zstandard (BSD); trimesh, einops, PyYAML, setuptools, wheel,
   urllib3, filelock, charset-normalizer, moderngl, glcontext, inquirerpy, pfzy, wcwidth, rocm-bootstrap (MIT);
   certifi, tqdm (MPL-2.0 / MIT); pillow (MIT-CMU); typing_extensions (PSF-2.0); packaging (Apache-2.0 or BSD-2).
