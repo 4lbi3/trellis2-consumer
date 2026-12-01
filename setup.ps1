@@ -34,7 +34,9 @@ $Sources = @(
     @{ Name = "CuMesh"; Url = "https://github.com/JeffreyXiang/CuMesh.git"; Commit = "12289e1062f0603f2f0d0771b02e1395d247f26f"; Prefix = "cumesh-" },
     @{ Name = "FlexGEMM"; Url = "https://github.com/JeffreyXiang/FlexGEMM.git"; Commit = "6dd94a859c26ee8246888502eada3dd8ad85532e"; Prefix = "flexgemm-" },
     # MIT cubvh (GPU BVH for the export; its NVIDIA research-only code was replaced in PR #34)
-    @{ Name = "cubvh"; Url = "https://github.com/ashawkey/cubvh.git"; Commit = "de1badf89b54975d407c42a02a47d41fa149e486"; Prefix = "cubvh-" }
+    @{ Name = "cubvh"; Url = "https://github.com/ashawkey/cubvh.git"; Commit = "de1badf89b54975d407c42a02a47d41fa149e486"; Prefix = "cubvh-" },
+    # MIT meshoptimizer v1.3 (CPU simplifier of the export at low face budgets, shims\meshopt_simplify.py)
+    @{ Name = "meshoptimizer"; Url = "https://github.com/zeux/meshoptimizer.git"; Commit = "9e1f07b159d3cb777f1c67ed31fc11fd117986f4"; Prefix = "meshoptimizer-" }
 )
 
 function Step($msg) { Write-Host ""; Write-Host "==> $msg" }
@@ -140,6 +142,20 @@ foreach ($name in @("CuMesh", "FlexGEMM", "TRELLIS.2\o-voxel", "cubvh")) {
         $ErrorActionPreference = "Stop"
         Write-Warning "cubvh did not build: the export will use libigl on the CPU (same result, slower)"
     }
+}
+
+# meshoptimizer: optional, plain C++ (no CUDA); without it CuMesh also simplifies at low face budgets.
+# UNTESTED on Windows (built and tested on Linux only).
+Write-Host "   meshoptimizer (untested on Windows)"
+$Mo = Join-Path $Src "meshoptimizer"
+New-Item -ItemType Directory -Force (Join-Path $Mo "build") | Out-Null
+$cmd = "call `"$Vcvars`" >nul && cd /d `"$Mo`" && cl /nologo /O2 /LD /EHsc /fp:precise " +
+       "`"/DMESHOPTIMIZER_API=__declspec(dllexport)`" src\*.cpp /Fobuild\ /Febuild\meshoptimizer.dll"
+$ErrorActionPreference = "Continue"
+cmd /c $cmd | Out-Null
+$ErrorActionPreference = "Stop"
+if ($LASTEXITCODE -ne 0 -or -not (Test-Path (Join-Path $Mo "build\meshoptimizer.dll"))) {
+    Write-Warning "meshoptimizer did not build: CuMesh will simplify at every face budget"
 }
 
 Step "import paths (nvdiffrast/BVH/streaming shims + TRELLIS.2)"

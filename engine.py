@@ -49,6 +49,17 @@ MAIN_REPO = "microsoft/TRELLIS.2-4B"
 # 340k output vertices), higher UV utilization (0.550 vs 0.540) and more uniform texel density.
 MAX_CHART_FACES = int(os.environ.get("TRELLIS_MAX_CHART_FACES", "10000"))
 
+# Final simplification at low face budgets: at or below MESHOPT_MAX_FACES the export reduces the remeshed
+# mesh with CuMesh to max(MESHOPT_PRESIMPLIFY_FACTOR x target, MESHOPT_PRESIMPLIFY_MIN) faces, then with
+# meshoptimizer (CPU, shims/meshopt_simplify.py) to the target. CuMesh's simplifier opens gaps in the thin
+# double-layer shell of the remesh at these budgets; meshoptimizer keeps the surface closer to the
+# full-resolution one (fewer gaps, lower distance, sharper texture). Above the threshold the export is
+# CuMesh only, unchanged.
+MESHOPT_MAX_FACES = 50_000
+MESHOPT_PRESIMPLIFY_FACTOR = 10
+MESHOPT_PRESIMPLIFY_MIN = 200_000
+SIMPLIFIERS = ("auto", "cumesh", "meshopt")
+
 
 def _malloc_trim():
     if sys.platform != "linux":
@@ -477,7 +488,7 @@ class Engine:
     def generate(self, image, output, pipeline="512", seed=42, steps=12, texture_size=1024,
                  decimation=200000, preprocessed=False, max_chart_faces=MAX_CHART_FACES, normal_map=True,
                  remove_hidden=True, bvh=None, texture_fill="gpu", one_sided=False,
-                 remesh_project=0.0):
+                 remesh_project=0.0, simplifier="auto"):
         """Image (path or PIL) -> GLB at `output`. Returns a report dict with per-stage stats.
 
         bvh: "gpu" (MIT cubvh) or "cpu" (libigl) for the closest-point queries of the export; None keeps
@@ -486,7 +497,9 @@ class Engine:
         side of the band, without the inner surface built inside thick parts (needs patches/cumesh-05 and
         trellis2-10). remesh_project: move the remeshed
         vertices this fraction of the way back to the extracted surface (0 = keep the one-voxel offset of
-        the remesh, the previous behavior; 1 = onto the surface)."""
+        the remesh, the previous behavior; 1 = onto the surface). simplifier: final simplification of the
+        export, "auto" (meshoptimizer at or below MESHOPT_MAX_FACES faces, else CuMesh), "cumesh" or
+        "meshopt" (forced at any budget)."""
         if pipeline not in self.pipelines:
             raise ValueError(f"pipeline {pipeline} not loaded (available: {self.pipelines})")
         import cumesh.bvh
@@ -509,16 +522,16 @@ class Engine:
         try:
             return self._generate(timer, image, output, pipeline, seed, steps, texture_size, decimation,
                                   preprocessed, max_chart_faces, normal_map, remove_hidden, bvh, texture_fill,
-                                  one_sided, remesh_project, sampler, bvh_stats)
+                                  one_sided, remesh_project, simplifier, sampler, bvh_stats)
         finally:
             self.pipe.decode_shape_slat, self.pipe.decode_tex_slat, cumesh.remeshing.remesh_narrow_band_dc = saved
 
     def export_glb(self, hold, output, texture_size, decimation, max_chart_faces=MAX_CHART_FACES,
                    normal_map=True, remove_hidden=True, bvh=None, texture_fill="gpu", one_sided=False,
-                   remesh_project=0.0):
+                   remesh_project=0.0, simplifier="auto"):
         """Decoded mesh (MeshWithVoxel, in a one-element list so that it can be released here) -> GLB
         at `output`. Returns the options actually used (normal_map, remove_hidden, one_sided,
-        texture_fill, bvh backend)."""
+        texture_fill, bvh backend, simplifier)."""
         import cumesh.bvh
         import o_voxel
         mesh = hold.pop()
@@ -541,6 +554,12 @@ class Engine:
         park = "park_inputs" in glb_params
         if park:
             chart_kwargs["park_inputs"] = True
+        # needs patches/trellis2-18 and the meshoptimizer library built by setup; without them CuMesh only
+        simplifier = self.resolve_simplifier(simplifier, decimation, "simplifier" in glb_params)
+        if simplifier == "meshopt":
+            import meshopt_simplify
+            chart_kwargs["simplifier"] = meshopt_simplify.simplify
+            chart_kwargs["presimplify_faces"] = max(MESHOPT_PRESIMPLIFY_FACTOR * decimation, MESHOPT_PRESIMPLIFY_MIN)
         # needs patches/trellis2-09; without it the original cv2.inpaint (Telea) is used
         texture_fill = texture_fill if "texture_fill" in glb_params else "telea"
         if "texture_fill" in glb_params:
@@ -579,11 +598,29 @@ class Engine:
         write_glb(glb, output)
         if normal_map:
             o_voxel.postprocess.glb_promote_tangents(str(output))
-        return normal_map, remove_hidden, one_sided, texture_fill, bvh_used
+        return normal_map, remove_hidden, one_sided, texture_fill, bvh_used, simplifier
+
+    @staticmethod
+    def resolve_simplifier(simplifier, decimation, supported=True):
+        """"auto" / "cumesh" / "meshopt" -> the simplifier the export uses ("cumesh" or "meshopt")."""
+        if simplifier not in SIMPLIFIERS:
+            raise ValueError(f"simplifier must be one of {SIMPLIFIERS}, not {simplifier!r}")
+        if simplifier == "cumesh" or (simplifier == "auto" and decimation > MESHOPT_MAX_FACES):
+            return "cumesh"
+        import meshopt_simplify
+        if supported and meshopt_simplify.available():
+            return "meshopt"
+        why = ("this TRELLIS.2 build lacks patches/trellis2-18" if not supported else
+               f"meshoptimizer library not found at {meshopt_simplify.library_path()} (re-run setup)")
+        if simplifier == "meshopt":
+            raise RuntimeError(f"simplifier meshopt requested, but {why}")
+        print(f"WARNING: {why}: CuMesh simplifies at {decimation} faces (more gaps at low face budgets)",
+              file=sys.stderr)
+        return "cumesh"
 
     def _generate(self, timer, image, output, pipeline, seed, steps, texture_size, decimation, preprocessed,
                   max_chart_faces, normal_map, remove_hidden, bvh, texture_fill, one_sided, remesh_project,
-                  sampler, bvh_stats):
+                  simplifier, sampler, bvh_stats):
         import tiled_decoder
         with torch.no_grad():
             if not preprocessed:
@@ -597,14 +634,15 @@ class Engine:
             with timer("export_glb"), plain_segments_where_paged():
                 hold = [mesh]
                 del mesh
-                normal_map, remove_hidden, one_sided, texture_fill, bvh_used = self.export_glb(
+                normal_map, remove_hidden, one_sided, texture_fill, bvh_used, simplifier = self.export_glb(
                     hold, output, texture_size=texture_size, decimation=decimation, max_chart_faces=max_chart_faces,
                     normal_map=normal_map, remove_hidden=remove_hidden, bvh=bvh, texture_fill=texture_fill,
-                    one_sided=one_sided, remesh_project=remesh_project)
+                    one_sided=one_sided, remesh_project=remesh_project, simplifier=simplifier)
         return {
             "output": str(output),
             "params": {"pipeline": pipeline, "seed": seed, "steps": steps, "texture_size": texture_size,
                        "decimation": decimation, "max_chart_faces": max_chart_faces, "normal_map": normal_map, "remove_hidden": remove_hidden, "one_sided": one_sided, "remesh_project": remesh_project,
+                       "simplifier": simplifier,
                        "bvh": bvh_used, "texture_fill": texture_fill,
                        "stream": self.stream, "profile": self.profile,
                        "rembg": self.rembg, "rembg_dtype": self.rembg_dtype},

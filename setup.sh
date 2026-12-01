@@ -50,6 +50,8 @@ SOURCES=(
   "FlexGEMM|https://github.com/JeffreyXiang/FlexGEMM.git|6dd94a859c26ee8246888502eada3dd8ad85532e|flexgemm-"
   # MIT cubvh (GPU BVH for the export; its NVIDIA research-only code was replaced in PR #34, ROCm port)
   "cubvh|https://github.com/ashawkey/cubvh.git|de1badf89b54975d407c42a02a47d41fa149e486|cubvh-"
+  # MIT meshoptimizer v1.3 (CPU simplifier of the export at low face budgets, shims/meshopt_simplify.py)
+  "meshoptimizer|https://github.com/zeux/meshoptimizer.git|9e1f07b159d3cb777f1c67ed31fc11fd117986f4|meshoptimizer-"
 )
 UTILS3D="git+https://github.com/EasternJournalist/utils3d.git@9a4eb15e4021b67b12c460c7057d642626897ec8"
 
@@ -167,6 +169,15 @@ rm -rf "$SRC/cubvh/build" "$SRC/cubvh"/*.egg-info
 if ! uv pip install -q -p "$PY" --no-build-isolation --reinstall --no-deps --no-cache "$SRC/cubvh"; then
   uv pip uninstall -q -p "$PY" cubvh 2>/dev/null || true
   echo "   WARNING: cubvh did not build: the export will use libigl on the CPU (same result, slower)" >&2
+fi
+# Optional: without it CuMesh also makes the final simplification at low face budgets (more gaps in thin
+# parts). Plain C++ (no GPU); -ffp-contract=off: the same result on every CPU (no fused multiply-add)
+echo "   meshoptimizer"
+mkdir -p "$SRC/meshoptimizer/build"
+if ! "${CXX:-c++}" -O3 -ffp-contract=off -std=c++11 -shared -fPIC "$SRC/meshoptimizer"/src/*.cpp \
+     -o "$SRC/meshoptimizer/build/libmeshoptimizer.so"; then
+  rm -f "$SRC/meshoptimizer/build/libmeshoptimizer.so"
+  echo "   WARNING: meshoptimizer did not build: CuMesh will simplify at every face budget" >&2
 fi
 
 step "import paths (nvdiffrast/BVH/streaming shims + TRELLIS.2)"

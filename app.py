@@ -24,7 +24,7 @@ from pathlib import Path
 
 import gradio as gr
 
-from engine import ROOT, Engine, Timer, available_pipelines
+from engine import MESHOPT_MAX_FACES, ROOT, Engine, Timer, available_pipelines
 
 MAX_SEED = 2**31 - 1
 THUMBS = ROOT / "cache" / "thumbnails"
@@ -39,7 +39,7 @@ PIPELINE_HELP = {
 
 def make_generate(engine, out_root):
     def generate(image, pipeline, seed, randomize, steps, texture_size, decimation, normal_map, remove_hidden,
-                 export_device, progress=gr.Progress(track_tqdm=True)):
+                 export_device, simplifier, progress=gr.Progress(track_tqdm=True)):
         if image is None:
             raise gr.Error("Upload an image first.")
         if randomize:
@@ -60,7 +60,8 @@ def make_generate(engine, out_root):
                                  decimation=int(decimation), normal_map=bool(normal_map),
                                  remove_hidden=bool(remove_hidden), preprocessed=True,
                                  bvh=None if export_device == "gpu" else "cpu",
-                                 texture_fill="gpu" if export_device == "gpu" else "telea")
+                                 texture_fill="gpu" if export_device == "gpu" else "telea",
+                                 simplifier=simplifier)
         report["stages"] = timer.rows + report["stages"]
         report["total_seconds"] = round(sum(r["seconds"] for r in report["stages"]), 1)
         (job / "report.json").write_text(json.dumps(report, indent=1))
@@ -80,6 +81,7 @@ def summary(report):
              f"{p.get('decimation', '?')} faces target"
              + (" · normal map" if p.get('normal_map') else "")
              + (" · hidden faces dropped" if p.get('remove_hidden') else "")
+             + (" · meshoptimizer simplification" if p.get('simplifier') == "meshopt" else "")
              + (f" · export BVH {p['bvh']}, texture fill {p['texture_fill']}" if p.get('bvh') else ""),
              "", "| Stage | Seconds | GPU peak (GiB) | Process RAM (GiB) |", "|---|---|---|---|"]
     for r in report.get("stages", []):
@@ -171,6 +173,10 @@ def build_ui(engine, out_root, gallery_dirs):
                         export_device = gr.Radio([("GPU (faster)", "gpu"), ("CPU (previous behavior)", "cpu")],
                                                  value="gpu", label="Export: closest-point queries and texture fill",
                                                  info="Same surface; CPU = libigl + cv2 inpainting")
+                        simplifier = gr.Radio([("Auto", "auto"), ("CuMesh", "cumesh"), ("meshoptimizer", "meshopt")],
+                                              value="auto", label="Final simplification",
+                                              info=f"Auto: meshoptimizer (CPU) at or below {MESHOPT_MAX_FACES // 1000}k faces, "
+                                                   "fewer gaps in thin parts; CuMesh above")
                     run = gr.Button("Generate", variant="primary")
                 with gr.Column(scale=2):
                     with gr.Row():
@@ -181,7 +187,7 @@ def build_ui(engine, out_root, gallery_dirs):
                                        clear_color=(0.92, 0.92, 0.92, 1.0))
                     download = gr.File(label="Download GLB", interactive=False)
             run.click(generate, [image, pipeline, seed, randomize, steps, texture, decimation, normal_map,
-                       remove_hidden, export_device],
+                       remove_hidden, export_device, simplifier],
                       [processed, model, download, stats, seed])
 
         with gr.Tab("Gallery") as gallery_tab:

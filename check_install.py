@@ -21,6 +21,24 @@ assert not bad, f"copyleft modules loaded: {bad}"
 print("OK: extensions import, CuMesh's cubvh absent, no copyleft module loaded")
 print("BVH for the export:", "GPU (MIT cubvh)" if bvh == "gpu" else "CPU (libigl): cubvh not available")
 
+import inspect
+import numpy as np
+import meshopt_simplify
+if not meshopt_simplify.available():
+    print("Low face budgets: CuMesh (meshoptimizer library not built: re-run setup)")
+elif "simplifier" not in inspect.signature(o_voxel.postprocess.to_glb).parameters:
+    print("Low face budgets: CuMesh (o_voxel built without patches/trellis2-18: re-run setup)")
+else:
+    # a flat 5x5 grid (32 faces) simplified to 2: checks that the library loads and runs
+    g = np.stack(np.meshgrid(*[np.linspace(0, 1, 5)] * 2, indexing="ij"), -1).reshape(-1, 2).astype(np.float32)
+    plane = np.concatenate([g, np.zeros((len(g), 1), np.float32)], 1)
+    idx = np.arange(25).reshape(5, 5)
+    tris = np.concatenate([np.stack([idx[:-1, :-1], idx[1:, :-1], idx[1:, 1:]], -1).reshape(-1, 3),
+                           np.stack([idx[:-1, :-1], idx[1:, 1:], idx[:-1, 1:]], -1).reshape(-1, 3)])
+    v, f = meshopt_simplify.simplify_arrays(plane, tris, 2)
+    assert 0 < len(f) <= 2 and np.abs(v[:, 2]).max() == 0, f"meshoptimizer returned {len(f)} faces"
+    print(f"Low face budgets: meshoptimizer {meshopt_simplify.VERSION} (engine.MESHOPT_MAX_FACES)")
+
 from trellis2.modules.attention import config as attn_config
 from trellis2.modules.sparse import config as sparse_config
 used = {attn_config.BACKEND, sparse_config.ATTN}

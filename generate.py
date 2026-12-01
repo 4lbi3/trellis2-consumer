@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 from download_models import PIPELINES
-from engine import MAX_CHART_FACES, REMBG, ROOT, Engine
+from engine import MAX_CHART_FACES, MESHOPT_MAX_FACES, REMBG, ROOT, SIMPLIFIERS, Engine
 
 
 def main():
@@ -43,6 +43,9 @@ def main():
     ap.add_argument("--remesh-project", type=float, default=0.0, metavar="F",
                     help="move the remeshed surface the fraction F (0-1) of the way back from its one-voxel "
                          "offset onto the extracted surface (default 0: keep the offset, previous behavior)")
+    ap.add_argument("--simplifier", default="auto", choices=SIMPLIFIERS,
+                    help="final simplification of the export: auto (default) = meshoptimizer (CPU) at or below "
+                         "%d faces, CuMesh above; cumesh or meshopt force one at any budget" % MESHOPT_MAX_FACES)
     ap.add_argument("--bvh", default=None, choices=["gpu", "cpu"],
                     help="closest-point queries of the export: gpu = MIT cubvh (default), cpu = libigl "
                          "(the previous behavior; also used when cubvh is not installed)")
@@ -82,6 +85,7 @@ def main():
     report = engine.generate(args.image, args.output, pipeline=args.pipeline, seed=args.seed, steps=args.steps,
                              texture_size=args.texture_size, decimation=args.decimation, normal_map=args.normal_map,
                              remove_hidden=args.remove_hidden, one_sided=args.one_sided_remesh, remesh_project=args.remesh_project, bvh=args.bvh, texture_fill=args.texture_fill,
+                             simplifier=args.simplifier,
                              **({} if args.max_chart_faces is None else {"max_chart_faces": args.max_chart_faces}))
     report = {"image": args.image, **report, "args": vars(args)}
     report["stages"] = [engine.load_row] + report["stages"]
