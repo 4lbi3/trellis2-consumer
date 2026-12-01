@@ -72,8 +72,10 @@ def register(registry):
 
 ## Rules every model follows
 
-- **Memory.** It must run on a 6 GB GPU: device peak ≤ 5.0 GiB (what is left on the 6 GB laptop under the
-  allocator cap) and process RSS ≤ 5 GiB at its defaults, on CUDA **and** ROCm (Radeon 780M). No model ships
+- **Memory.** It must run on a 6 GB GPU and a 16 GB machine: device peak ≤ 5.0 GiB (what is left on the 6 GB
+  laptop under the allocator cap) and process RSS ≤ 8 GiB at its defaults, on CUDA **and** ROCm (Radeon 780M).
+  The RSS limit is per process (the whole app, with weight streaming on), the reference being TRELLIS.2
+  1024_cascade at 6.2 GiB. No model ships
   before that is measured on both, not even as "experimental". Declare the measured peaks in `Requirements`.
   Tools in the fork:
   - weight streaming: `shims/streaming_models.StreamedModule(module, "x.safetensors", name)`: weights stay on the

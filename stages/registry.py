@@ -38,7 +38,7 @@ class Requirements:
     (cudaMemGetInfo, PyTorch and non-PyTorch, as engine.DevicePeak measures it) and `ram_gib` the peak process
     RSS, at the model's default options on the reference case named in `measured_on`."""
     vram_gib: float                       # peak device memory at defaults (must be <= 5.0 to ship: 6 GB laptop)
-    ram_gib: float                        # peak process RSS at defaults (target <= 5)
+    ram_gib: float                        # peak process RSS at defaults, streaming on (must be <= 8 to ship)
     backends: frozenset = frozenset(BACKENDS)      # "cuda", "rocm"
     platforms: frozenset = frozenset(PLATFORMS)    # "linux", "wsl", "windows"
     license: str = ""                     # e.g. "code MIT, weights MIT"
