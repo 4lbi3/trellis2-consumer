@@ -178,6 +178,44 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## Pixal3D (adapted in `models/pixal3d/`)
+
+https://github.com/TencentARC/Pixal3D — commit `f7cf38429b0bd264f1995f0f8743a88b1c728b94`. The opt-in Pixal3D model
+re-implements its pipeline, projection attention and view-aligned conditioning on the fork's TRELLIS.2 code
+(`models/pixal3d/flow.py`, `cond.py`, `pipeline.py`). Weights: `TencentARC/Pixal3D` (MIT, NOTICE: "code, parameters,
+weights").
+
+```
+MIT License
+
+Copyright (c) 2026 Tencent.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## NAF (vendored in `models/pixal3d/naf.py`)
+
+https://github.com/valeoai/NAF — commit `37f2dfc`, Apache License 2.0 (full text: `models/pixal3d/LICENSE-NAF`).
+`naf.py` contains NAF's image/query/key encoders and convolution blocks (`src/model/naf.py`, `src/layers/convolutions.py`),
+modified as described at the top of the file; the attention is re-implemented in `models/pixal3d/neighborhood.py`.
+Weights `naf_release.pth` from the NAF GitHub release (Apache-2.0).
+
 ## Runtime dependencies
 
 Python packages, ROCm libraries and model weights are downloaded by `setup.sh` and

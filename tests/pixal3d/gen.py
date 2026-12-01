@@ -19,6 +19,9 @@ ap.add_argument("--steps", type=int, default=12)
 ap.add_argument("--texture-size", type=int, default=2048)
 ap.add_argument("--decimation", type=int, default=200000)
 ap.add_argument("--report", default=None)
+ap.add_argument("--remove-hidden", action=argparse.BooleanOptionalAction, default=True)
+ap.add_argument("--normal-map", action=argparse.BooleanOptionalAction, default=True)
+ap.add_argument("--rembg-dtype", default="fp32", choices=["fp16", "fp32"])
 a = ap.parse_args()
 import os
 import torch
@@ -26,9 +29,9 @@ if os.environ.get("VRAM_CAP_GIB"):  # 6 GB check on a larger GPU: cap PyTorch's 
     torch.cuda.set_per_process_memory_fraction(
         min(1.0, float(os.environ["VRAM_CAP_GIB"]) * 2**30 / torch.cuda.get_device_properties(0).total_memory))
 from models.pixal3d.engine import Pixal3DEngine
-eng = Pixal3DEngine(json.loads(Path(a.paths).read_text()))
+eng = Pixal3DEngine(json.loads(Path(a.paths).read_text()), rembg_dtype=a.rembg_dtype)
 rep = eng.generate(a.image, a.output, seed=a.seed, steps=a.steps, texture_size=a.texture_size,
-                   decimation=a.decimation, fov=a.fov)
+                   decimation=a.decimation, fov=a.fov, remove_hidden=a.remove_hidden, normal_map=a.normal_map)
 rep = {"image": a.image, **rep, "args": vars(a), "vram_cap_gib": os.environ.get("VRAM_CAP_GIB")}
 rep["stages"] = [eng.load_row] + rep["stages"]
 rep["total_seconds"] = round(sum(r["seconds"] for r in rep["stages"]), 1)

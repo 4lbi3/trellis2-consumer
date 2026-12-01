@@ -13,13 +13,16 @@ from PIL import Image
 
 import engine as base
 
-from .pipeline import gltf_frame_for_export
+from .pipeline import rotate_glb_to_gltf
 
 
 class Pixal3DEngine(base.Engine):
     """Same interface as engine.Engine.generate(); `pipelines` is fixed to Pixal3D's 1024_cascade."""
 
-    def __init__(self, paths, stream=True, rembg_dtype="fp16", session=None, verbose=True):
+    # BiRefNet in fp32, as Pixal3D runs it: with the fork's fp16 mask (equivalent for TRELLIS.2) the slightly different
+    # soft edges and crop gave visibly worse Pixal3D textures on 3 of 3 checked faces (dark or see-through eyes, a
+    # pale patch); fp32 reproduces the original's camera and look. Costs memory only during preprocessing.
+    def __init__(self, paths, stream=True, rembg_dtype="fp32", session=None, verbose=True):
         from .build import build_pipeline
         self.pipelines = ["pixal3d_1024"]
         self.stream, self.profile, self.rembg, self.rembg_dtype = stream, "low-vram", "birefnet", rembg_dtype
@@ -36,6 +39,16 @@ class Pixal3DEngine(base.Engine):
                                        rembg_fp16=rembg_dtype == "fp16")
             base.release_memory()
         self.load_row = self.timer.rows[-1]
+
+    def export_glb(self, hold, output, *args, **kwargs):
+        """The fork's export, with the written mesh rotated into glTF's frame (subject facing +Z): Pixal3D's voxels
+        are already in that frame, the export assumes TRELLIS.2's Z-up one (rotate_glb_to_gltf)."""
+        write = base.write_glb
+        base.write_glb = lambda mesh, path: write(rotate_glb_to_gltf(mesh), path)
+        try:
+            return super().export_glb(hold, output, *args, **kwargs)
+        finally:
+            base.write_glb = write
 
     def generate(self, image, output, pipeline="pixal3d_1024", seed=42, steps=12, texture_size=1024,
                  decimation=200000, preprocessed=False, max_chart_faces=base.MAX_CHART_FACES, normal_map=True,
@@ -70,7 +83,6 @@ class Pixal3DEngine(base.Engine):
                     mesh = self.pipe.run(image, camera, seed=seed, preprocess_image=False,
                                          sparse_structure_sampler_params=sampler, shape_slat_sampler_params=sampler,
                                          tex_slat_sampler_params=sampler)[0]
-                    gltf_frame_for_export(mesh)  # GLB in glTF's frame, subject facing +Z (the input camera)
                 del image
                 with timer("export_glb"), base.plain_segments_where_paged():
                     hold = [mesh]

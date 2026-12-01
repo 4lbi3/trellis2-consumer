@@ -25,17 +25,26 @@ from .flow import ProjCond
 HR_RESOLUTIONS = {"1024_cascade": 1024, "1536_cascade": 1536}
 
 
-def gltf_frame_for_export(mesh):
-    """Pixal3D's voxel/mesh frame is already glTF's (+Y up, the subject faces +Z towards the input camera: ProjGrid
-    maps index (x, y, z) to Blender world (x, -z, y) with the camera on -Y). The fork's to_glb expects TRELLIS.2's
-    Z-up frame and maps p -> (p.x, p.z, -p.y). Rotate the decoded MeshWithVoxel by (x, y, z) -> (x, -z, y) -- vertices
-    and attribute voxels together, an exact proper rotation (cell k of R -> R - 1 - k) -- so that the export writes the
-    GLB in glTF's frame with the subject facing +Z. In place; returns the mesh."""
-    v = mesh.vertices
-    mesh.vertices = torch.stack([v[:, 0], -v[:, 2], v[:, 1]], dim=1)
-    c = mesh.coords
-    R = round(1 / mesh.voxel_size)
-    mesh.coords = torch.stack([c[:, 0], (R - 1) - c[:, 2], c[:, 1]], dim=1).to(c.dtype)
+# Pixal3D's voxel/mesh frame is already glTF's (+Y up, the subject faces +Z towards the input camera: ProjGrid maps
+# index (x, y, z) to Blender world (x, -z, y) with the camera on -Y). The fork's to_glb expects TRELLIS.2's Z-up frame
+# and writes (p.x, p.z, -p.y); this rotation, applied to the exported mesh, turns that back into Pixal3D's own frame
+# (p.x, p.y, p.z). It is applied AFTER the bake: rotating the voxels before it would move every texture lookup by
+# one voxel along the mirrored axes (the attribute volume is sampled on the voxel lattice, see the 2026-12-01 notes).
+TRELLIS_GLB_TO_GLTF = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, -1.0], [0.0, 1.0, 0.0]])
+
+
+def rotate_glb_to_gltf(mesh):
+    """Rotate a trimesh written by the fork's to_glb (vertices, normals, tangents xyz) into glTF's frame with the
+    subject facing +Z. A proper rotation: winding, UVs and tangent handedness are unchanged. In place."""
+    R = TRELLIS_GLB_TO_GLTF
+    normals = mesh.vertex_normals.copy()
+    tangents = mesh.vertex_attributes.get("TANGENT")
+    mesh.vertices = mesh.vertices @ R.T
+    mesh.vertex_normals = normals @ R.T
+    if tangents is not None:
+        t = tangents.copy()
+        t[:, :3] = t[:, :3] @ R.T
+        mesh.vertex_attributes["TANGENT"] = t.astype(tangents.dtype)
     return mesh
 
 
