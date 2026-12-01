@@ -1,5 +1,8 @@
 """Web UI for TRELLIS.2 on AMD GPUs: generate GLBs from images and browse every GLB produced.
 
+Tabs: Generate (the normal mode: image -> GLB in one go), Staged (background removal -> shape -> texture, a model per
+stage and every result saved, staged_ui.py) and Gallery.
+
 Built on engine.py (weight streaming, BiRefNet, per-pipeline model selection). The 3D viewer renders
 in the browser of whoever is looking, so the server does no preview rendering; gallery thumbnails
 are rendered on the CPU.
@@ -37,13 +40,18 @@ PIPELINE_HELP = {
 
 # ----------------------------------------------------------------------------- generation
 
-def make_generate(engine, out_root):
+def make_generate(engine, out_root, registry=None, runtime=None):
     def generate(image, pipeline, seed, randomize, steps, texture_size, decimation, normal_map, remove_hidden,
                  export_device, simplifier, progress=gr.Progress(track_tqdm=True)):
         if image is None:
             raise gr.Error("Upload an image first.")
         if randomize:
             seed = random.randint(0, MAX_SEED)
+        if pipeline.startswith("model:"):
+            # another registered shape model: background removal, that model, then TRELLIS.2's texture on its mesh
+            yield from generate_staged(image, pipeline[len("model:"):], seed, steps, texture_size, decimation,
+                                       normal_map, remove_hidden, simplifier, progress)
+            return
         job = out_root / datetime.now().strftime("%Y%m%d-%H%M%S")
         job.mkdir(parents=True, exist_ok=True)
         image.save(job / "input.png")
@@ -71,6 +79,26 @@ def make_generate(engine, out_root):
         except Exception as e:  # a missing thumbnail must not lose the GLB
             print("thumbnail failed:", e)
         yield processed, str(job / "model.glb"), str(job / "model.glb"), summary(report), seed
+
+    def generate_staged(image, key, seed, steps, texture_size, decimation, normal_map, remove_hidden, simplifier,
+                        progress):
+        from stages.artifacts import Job, read_meta
+        from stages.registry import ShapeParams, TextureParams
+        job = Job.create(out_root, image, registry, runtime)
+        bg = job.run_background(registry.default("background").key)
+        processed = str(bg / "rgba.png")
+        yield processed, None, None, "Background removed. Generating the shape…", seed
+        shape = job.run_shape(key, ShapeParams(seed=int(seed)), background=bg,
+                              progress=lambda f, t: progress(f * 0.5, desc=t))
+        tex = job.run_texture("trellis2_mesh", TextureParams(seed=int(seed), steps=int(steps), texture_size=int(texture_size),
+                                                             faces=int(decimation), simplifier=simplifier,
+                                                             normal_map=bool(normal_map), remove_hidden=bool(remove_hidden)),
+                              shape=shape, background=bg, progress=lambda f, t: progress(0.5 + f * 0.5, desc=t))
+        glb = str(tex / "model.glb")
+        metas = [read_meta(bg), read_meta(shape), read_meta(tex)]
+        text = "\n\n".join(f"**{m.get('label')}**: {m.get('seconds')} s, device peak {m.get('device_peak_gib', '?')} GiB"
+                            for m in metas)
+        yield processed, glb, glb, text, seed
     return generate
 
 
@@ -118,7 +146,8 @@ def thumb_for(glb):
 
 def make_gallery(dirs):
     def scan(progress=gr.Progress()):
-        glbs = sorted({p.resolve() for d in dirs for p in Path(d).rglob("*.glb")},
+        # staged jobs: the untextured shapes (shape/*) are intermediates, not models to browse
+        glbs = sorted({p.resolve() for d in dirs for p in Path(d).rglob("*.glb") if p.parent.parent.name != "shape"},
                       key=lambda p: p.stat().st_mtime, reverse=True)
         items, paths = [], []
         for glb in progress.tqdm(glbs, desc="Thumbnails"):
@@ -145,9 +174,15 @@ def make_gallery(dirs):
 
 # ----------------------------------------------------------------------------- UI
 
-def build_ui(engine, out_root, gallery_dirs):
+def build_ui(engine, out_root, gallery_dirs, staged_root=None):
+    from stages.registry import REGISTRY, Runtime, discover
     pipelines = engine.pipelines
-    generate = make_generate(engine, out_root)
+    registry = discover(REGISTRY)
+    runtime = Runtime(stream=engine.stream)
+    runtime.set_engine(engine)
+    # normal mode: TRELLIS.2's pipelines, then any other shape model registered and runnable here (stages/)
+    others = [s for s in registry.list("shape") if not s.key.startswith("trellis2_")]
+    generate = make_generate(engine, out_root, registry, runtime)
     scan, select = make_gallery(gallery_dirs)
 
     with gr.Blocks(title="TRELLIS.2 on ROCm") as demo:
@@ -156,7 +191,8 @@ def build_ui(engine, out_root, gallery_dirs):
             with gr.Row():
                 with gr.Column(scale=1):
                     image = gr.Image(label="Input image", type="pil", image_mode="RGBA", height=360)
-                    pipeline = gr.Radio([(PIPELINE_HELP.get(p, p), p) for p in pipelines],
+                    pipeline = gr.Radio([(PIPELINE_HELP.get(p, p), p) for p in pipelines]
+                                        + [(f"{s.label} + TRELLIS.2 texture", f"model:{s.key}") for s in others],
                                         value=pipelines[0], label="Pipeline")
                     with gr.Row():
                         seed = gr.Number(value=42, precision=0, label="Seed", minimum=0, maximum=MAX_SEED)
@@ -188,7 +224,13 @@ def build_ui(engine, out_root, gallery_dirs):
                     download = gr.File(label="Download GLB", interactive=False)
             run.click(generate, [image, pipeline, seed, randomize, steps, texture, decimation, normal_map,
                        remove_hidden, export_device, simplifier],
-                      [processed, model, download, stats, seed])
+                      [processed, model, download, stats, seed], concurrency_id="gpu", concurrency_limit=1)
+
+        with gr.Tab("Staged"):
+            from staged_ui import build_staged_tab
+            from stages.reproject.core import landmarks_model, landmarks_python
+            build_staged_tab(registry, runtime, staged_root or out_root.parent / "staged",
+                             landmarks_ready=landmarks_python() is not None and landmarks_model() is not None)
 
         with gr.Tab("Gallery") as gallery_tab:
             paths = gr.State([])
@@ -218,6 +260,8 @@ def main():
     ap.add_argument("--pipelines", nargs="+", default=None,
                     help="pipeline types to offer (default: every type whose checkpoints are downloaded)")
     ap.add_argument("--outputs", default=str(ROOT / "outputs" / "app"), help="where new jobs are saved")
+    ap.add_argument("--staged-outputs", default=str(ROOT / "outputs" / "staged"),
+                    help="where the jobs of the Staged tab are saved")
     ap.add_argument("--gallery", nargs="+", default=None,
                     help="folders scanned (recursively) for GLBs (default: ./outputs)")
     ap.add_argument("--no-stream", action="store_true", help="disable weight streaming")
@@ -239,11 +283,11 @@ def main():
     engine = Engine(pipelines=pipelines, stream=not args.no_stream, verbose=False)
     print(f"Engine ready in {time.time() - t0:.1f} s · pipelines {pipelines} · models {sorted(engine.pipe.models)}")
 
-    demo = build_ui(engine, out_root, gallery_dirs)
+    demo = build_ui(engine, out_root, gallery_dirs, Path(args.staged_outputs))
     demo.queue(default_concurrency_limit=1)  # one GPU: one generation at a time, others wait in line
     auth = tuple(args.auth.split(":", 1)) if args.auth else None
     demo.launch(server_name=args.host, server_port=args.port, auth=auth, ssr_mode=False,
-                allowed_paths=[str(out_root), str(THUMBS)] + [str(d) for d in gallery_dirs])
+                allowed_paths=[str(out_root), str(THUMBS), args.staged_outputs] + [str(d) for d in gallery_dirs])
 
 
 if __name__ == "__main__":

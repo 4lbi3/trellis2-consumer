@@ -533,10 +533,15 @@ class Engine:
 
     def export_glb(self, hold, output, texture_size, decimation, max_chart_faces=MAX_CHART_FACES,
                    normal_map=True, remove_hidden=True, bvh=None, texture_fill="gpu", one_sided=False,
-                   remesh_project=0.0, simplifier="auto"):
+                   remesh_project=0.0, simplifier="auto", remesh=True, transform=None):
         """Decoded mesh (MeshWithVoxel, in a one-element list so that it can be released here) -> GLB
         at `output`. Returns the options actually used (normal_map, remove_hidden, one_sided,
-        texture_fill, bvh backend, simplifier)."""
+        texture_fill, bvh backend, simplifier).
+
+        remesh=False (external meshes whose topology is kept, stages/): no dual-contouring remesh, CuMesh
+        simplification of the given surface instead (remove_hidden, one_sided and meshoptimizer only apply
+        to the remesh). transform: a 4x4 matrix applied to the GLB mesh before it is written (stages/:
+        back to the frame of an external mesh). The defaults are the normal pipeline's export."""
         import cumesh.bvh
         import o_voxel
         mesh = hold.pop()
@@ -549,17 +554,17 @@ class Engine:
             chart_kwargs["normal_map"] = True
         # needs patches/trellis2-18 and the meshoptimizer library built by setup; without them CuMesh only.
         # remove_hidden: the hidden faces are dropped before meshoptimizer, from MESHOPT_HIDDEN_MIN_FACES up
-        simplifier = self.resolve_simplifier(simplifier, decimation, "simplifier" in glb_params)
+        simplifier = self.resolve_simplifier(simplifier, decimation, "simplifier" in glb_params) if remesh else "cumesh"
         if simplifier == "meshopt":
             import meshopt_simplify
             chart_kwargs["simplifier"] = meshopt_simplify.simplify
             chart_kwargs["presimplify_faces"] = max(MESHOPT_PRESIMPLIFY_FACTOR * decimation, MESHOPT_PRESIMPLIFY_MIN)
             remove_hidden = remove_hidden and decimation >= MESHOPT_HIDDEN_MIN_FACES
-        remove_hidden = remove_hidden and "remove_hidden" in glb_params
+        remove_hidden = remove_hidden and remesh and "remove_hidden" in glb_params
         if remove_hidden:
             chart_kwargs["remove_hidden"] = True
         # needs patches/trellis2-10 + cumesh-05; without them the remesh keeps both sides
-        one_sided = one_sided and "remesh_one_sided" in glb_params
+        one_sided = one_sided and remesh and "remesh_one_sided" in glb_params
         if one_sided:
             chart_kwargs["remesh_one_sided"] = True
         # needs patches/trellis2-14: the attribute volume waits in RAM until the bake, and the original
@@ -593,7 +598,7 @@ class Engine:
                 coords=inputs.pop(), attr_volume=inputs.pop(), faces=inputs.pop(), vertices=inputs.pop(),
                 attr_layout=self.pipe.pbr_attr_layout, grid_size=round(1 / mesh.voxel_size),
                 aabb=[[-0.5] * 3, [0.5] * 3], decimation_target=decimation,
-                texture_size=texture_size, remesh=True, remesh_band=1, remesh_project=remesh_project,
+                texture_size=texture_size, remesh=remesh, remesh_band=1, remesh_project=remesh_project,
                 use_tqdm=False, **chart_kwargs)
         finally:
             if bvh_env is None:
@@ -601,6 +606,8 @@ class Engine:
             else:
                 os.environ["TRELLIS_BVH"] = bvh_env
         del mesh
+        if transform is not None:
+            glb.apply_transform(transform)
         Path(output).parent.mkdir(parents=True, exist_ok=True)
         write_glb(glb, output)
         if normal_map:

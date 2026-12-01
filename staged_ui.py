@@ -1,0 +1,303 @@
+"""Staged tab of the web UI: background removal -> shape -> texture (+ photo reprojection), each stage with its own
+model and saved result, so a job can stop, be inspected, switch model and resume from any stage.
+
+Models come from the registry (stages/, docs/MODEL_REGISTRY.md); only the ones that can run here are listed. Jobs
+are folders under the staged output directory (layout in stages/artifacts.py).
+"""
+import json
+import random
+from datetime import datetime
+from pathlib import Path
+
+import gradio as gr
+
+from stages.artifacts import Job, read_meta
+from stages.registry import ShapeParams, TextureParams
+
+MAX_SEED = 2**31 - 1
+
+
+def _label_artifact(job_root, folder):
+    meta = read_meta(folder)
+    rel = Path(folder).relative_to(job_root)
+    bits = [meta.get("label") or meta.get("model", "?")]
+    p = meta.get("params") or {}
+    if "seed" in p:
+        bits.append(f"seed {p['seed']}")
+    if meta.get("faces"):
+        bits.append(f"{meta['faces'] / 1e6:.2f}M faces" if meta["faces"] >= 1e5 else f"{meta['faces']} faces")
+    if meta.get("stage") == "texture":
+        bits.append(f"{p.get('faces', '?')} faces target, texture {p.get('texture_size', '?')}")
+    if meta.get("created"):
+        bits.append(meta["created"].replace("T", " ")[5:16])
+    return f"{rel} · " + " · ".join(bits)
+
+
+def _choices(job, stage):
+    if job is None:
+        return []
+    return [(_label_artifact(job.root, f), str(f)) for f in job.artifacts(stage)]
+
+
+def _summary(meta):
+    if not meta:
+        return ""
+    lines = [f"**{meta.get('label', meta.get('model'))}** · {meta.get('seconds', '?')} s"
+             + (f" · device peak {meta['device_peak_gib']} GiB" if meta.get("device_peak_gib") else "")
+             + (f" · RSS peak {meta['max_rss_gib']} GiB" if meta.get("max_rss_gib") else "")]
+    info = meta.get("info") or {}
+    shown = {k: v for k, v in info.items() if k not in ("log", "camera") and not isinstance(v, (dict, list))}
+    if shown:
+        lines.append(" · ".join(f"{k} {v}" for k, v in shown.items()))
+    if meta.get("stages"):
+        lines += ["", "| Step | Seconds | GPU peak (GiB) | Device peak (GiB) | RSS (GiB) |", "|---|---|---|---|---|"]
+        for r in meta["stages"]:
+            lines.append(f"| {r['stage']} | {r['seconds']} | {r['peak_alloc_gib']} | {r.get('device_peak_gib', '')} "
+                         f"| {r['rss_now_gib']} |")
+    return "\n".join(lines)
+
+
+def _option_widget(opt, visible):
+    label = opt.label or opt.name
+    if isinstance(opt.default, bool):
+        return gr.Checkbox(value=opt.default, label=label, info=opt.info or None, visible=visible)
+    if opt.choices:
+        return gr.Radio(list(opt.choices), value=opt.default, label=label, info=opt.info or None, visible=visible)
+    if isinstance(opt.default, (int, float)) and opt.minimum is not None and opt.maximum is not None:
+        step = 1 if isinstance(opt.default, int) else (opt.maximum - opt.minimum) / 100
+        return gr.Slider(opt.minimum, opt.maximum, value=opt.default, step=step, label=label,
+                         info=opt.info or None, visible=visible)
+    if isinstance(opt.default, (int, float)):
+        return gr.Number(value=opt.default, label=label, info=opt.info or None, visible=visible)
+    return gr.Textbox(value=str(opt.default), label=label, info=opt.info or None, visible=visible)
+
+
+class OptionPanel:
+    """One widget per option of every model of a stage; only the selected model's are visible."""
+
+    def __init__(self, specs, selected):
+        self.slots = []          # (model key, option name, widget)
+        for spec in specs:
+            for opt in spec.options:
+                self.slots.append((spec.key, opt.name, _option_widget(opt, spec.key == selected)))
+
+    @property
+    def widgets(self):
+        return [w for _, _, w in self.slots]
+
+    def values(self, key, values):
+        return {name: v for (k, name, _), v in zip(self.slots, values) if k == key}
+
+    def show(self, key):
+        return [gr.update(visible=k == key) for k, _, _ in self.slots]
+
+
+def build_staged_tab(registry, runtime, jobs_root, landmarks_ready):
+    jobs_root = Path(jobs_root)
+    jobs_root.mkdir(parents=True, exist_ok=True)
+    bg_specs = registry.list("background")
+    shape_specs = registry.list("shape")
+    tex_specs = registry.list("texture")
+    post_specs = {s.key: s for s in registry.list("post")}
+    shape_default = shape_specs[0].key if shape_specs else None
+    tex_default = tex_specs[0].key if tex_specs else None
+
+    def job_of(path):
+        return Job(path, registry, runtime) if path else None
+
+    def list_jobs():
+        jobs = sorted((p for p in jobs_root.iterdir() if (p / "input.png").exists()), key=lambda p: p.name, reverse=True)
+        return [(p.name, str(p)) for p in jobs]
+
+    def refresh(path):
+        job = job_of(path)
+        bg, sh, tx = _choices(job, "background"), _choices(job, "shape"), _choices(job, "texture")
+        return (gr.update(choices=list_jobs(), value=path),
+                gr.update(choices=bg, value=bg[0][1] if bg else None),
+                gr.update(choices=sh, value=sh[0][1] if sh else None),
+                gr.update(choices=tx, value=tx[0][1] if tx else None),
+                str(job.root / "input.png") if job else None)
+
+    # ------------------------------------------------------------------ actions
+
+    def new_job(image):
+        if image is None:
+            raise gr.Error("Upload an image first.")
+        job = Job.create(jobs_root, image, registry, runtime)
+        return (str(job.root),) + refresh(str(job.root))
+
+    def open_job(path):
+        return (path,) + refresh(path)
+
+    def run_background(path, key, progress=gr.Progress(track_tqdm=True)):
+        job = job_of(path)
+        if job is None:
+            raise gr.Error("Start a job first: upload an image and press New job.")
+        folder = job.run_background(key, progress=lambda f, t: progress(f, desc=t))
+        ch = _choices(job, "background")
+        return gr.update(choices=ch, value=str(folder)), str(folder / "rgba.png"), _summary(read_meta(folder))
+
+    def show_background(folder):
+        if not folder:
+            return None, ""
+        return str(Path(folder) / "rgba.png"), _summary(read_meta(folder))
+
+    def run_shape(path, background, key, seed, randomize, steps, *opt_values, progress=gr.Progress(track_tqdm=True)):
+        job = job_of(path)
+        if job is None:
+            raise gr.Error("Start a job first.")
+        if not background:
+            raise gr.Error("Run stage 1 first (or pick its result).")
+        if randomize:
+            seed = random.randint(0, MAX_SEED)
+        params = ShapeParams(seed=int(seed), steps=int(steps) or None, extra=shape_opts.values(key, opt_values))
+        folder = job.run_shape(key, params, background=background, progress=lambda f, t: progress(f, desc=t))
+        ch = _choices(job, "shape")
+        return (gr.update(choices=ch, value=str(folder)), str(folder / "preview.glb"), _summary(read_meta(folder)),
+                seed)
+
+    def upload_mesh(path, file):
+        job = job_of(path)
+        if job is None or file is None:
+            raise gr.Error("Start a job and choose a mesh file (.glb, .obj, .ply).")
+        folder = job.add_mesh(file if isinstance(file, str) else file.name)
+        ch = _choices(job, "shape")
+        return gr.update(choices=ch, value=str(folder)), str(folder / "preview.glb"), _summary(read_meta(folder))
+
+    def show_shape(folder):
+        if not folder:
+            return None, ""
+        return str(Path(folder) / "preview.glb"), _summary(read_meta(folder))
+
+    def run_texture(path, shape, key, seed, steps, texture_size, faces, simplifier, normal_map, remove_hidden,
+                    reproject, landmarks, *opt_values, progress=gr.Progress(track_tqdm=True)):
+        job = job_of(path)
+        if job is None:
+            raise gr.Error("Start a job first.")
+        if not shape:
+            raise gr.Error("Run stage 2 first, upload a mesh, or pick a shape result.")
+        params = TextureParams(seed=int(seed), steps=int(steps) or None, texture_size=int(texture_size),
+                               faces=int(faces), simplifier=simplifier, normal_map=bool(normal_map),
+                               remove_hidden=bool(remove_hidden), extra=tex_opts.values(key, opt_values))
+        try:
+            folder = job.run_texture(key, params, shape=shape, progress=lambda f, t: progress(f, desc=t))
+        except ValueError as e:
+            raise gr.Error(str(e))
+        glb, meta = folder / "model.glb", read_meta(folder)
+        text = _summary(meta)
+        if reproject:
+            progress(0.95, desc="Reprojecting the photo")
+            post = job.run_post("reproject", texture=folder, landmarks=bool(landmarks))
+            pmeta = read_meta(post)
+            info = pmeta.get("info") or {}
+            text += "\n\n" + ("**Photo reprojected.** " if info.get("applied") else "**Photo not reprojected:** ") \
+                + str(info.get("reason", "")) + f" ({pmeta.get('seconds', '?')} s)"
+            glb = post / "model.glb"
+        ch = _choices(job, "texture")
+        return gr.update(choices=ch, value=str(folder)), str(glb), str(glb), text
+
+    def show_texture(folder):
+        if not folder:
+            return None, None, ""
+        folder = Path(folder)
+        post = folder / "post" / "reproject" / "model.glb"
+        glb = post if post.exists() else folder / "model.glb"
+        return str(glb), str(glb), _summary(read_meta(folder))
+
+    def texturer_changed(key):
+        return tex_opts.show(key)
+
+    def shape_changed(key):
+        return shape_opts.show(key)
+
+    # ------------------------------------------------------------------ layout
+
+    gr.Markdown("Each stage saves its result: stop, look, change model and continue from any stage. "
+                "Jobs are kept in the staged output folder.")
+    job_path = gr.State(None)
+    with gr.Row():
+        with gr.Column(scale=1):
+            image = gr.Image(label="Input image", type="pil", image_mode="RGBA", height=260)
+            with gr.Row():
+                new = gr.Button("New job", variant="primary")
+                jobs = gr.Dropdown(list_jobs(), label="Or open a job", value=None, scale=2)
+        with gr.Column(scale=2):
+            with gr.Group():
+                gr.Markdown("### 1 · Background removal")
+                with gr.Row():
+                    bg_model = gr.Dropdown([(s.label, s.key) for s in bg_specs],
+                                           value=bg_specs[0].key if bg_specs else None, label="Model")
+                    bg_run = gr.Button("Remove background", scale=0)
+                bg_pick = gr.Dropdown([], label="Result used by stage 2")
+                with gr.Row():
+                    bg_view = gr.Image(label="Cut-out", height=220, interactive=False)
+                    bg_stats = gr.Markdown()
+
+    with gr.Group():
+        gr.Markdown("### 2 · Shape")
+        with gr.Row():
+            with gr.Column(scale=1):
+                sh_model = gr.Dropdown([(s.label, s.key) for s in shape_specs], value=shape_default, label="Model")
+                with gr.Row():
+                    sh_seed = gr.Number(value=42, precision=0, label="Seed", minimum=0, maximum=MAX_SEED)
+                    sh_random = gr.Checkbox(value=False, label="Random seed")
+                sh_steps = gr.Slider(0, 100, value=0, step=1, label="Sampling steps (0 = the model's default)")
+                shape_opts = OptionPanel(shape_specs, shape_default)
+                sh_run = gr.Button("Generate shape", variant="primary")
+                sh_upload = gr.File(label="…or upload a mesh (.glb, .obj, .ply)", file_types=[".glb", ".obj", ".ply"])
+                sh_pick = gr.Dropdown([], label="Shape used by stage 3")
+                sh_stats = gr.Markdown()
+            with gr.Column(scale=2):
+                sh_view = gr.Model3D(label="Shape (preview)", height=420, display_mode="solid",
+                                     clear_color=(0.92, 0.92, 0.92, 1.0))
+
+    with gr.Group():
+        gr.Markdown("### 3 · Texture and export")
+        with gr.Row():
+            with gr.Column(scale=1):
+                tx_model = gr.Dropdown([(s.label, s.key) for s in tex_specs], value=tex_default, label="Model",
+                                       info="Native TRELLIS.2 needs a TRELLIS.2 shape; the other works on any mesh")
+                with gr.Row():
+                    tx_seed = gr.Number(value=42, precision=0, label="Seed", minimum=0, maximum=MAX_SEED,
+                                        info="Native: same seed as the shape = the normal mode's result")
+                    tx_steps = gr.Slider(0, 100, value=0, step=1, label="Sampling steps (0 = default)")
+                tx_size = gr.Radio([1024, 2048, 4096], value=2048, label="Texture size")
+                tx_faces = gr.Slider(5_000, 1_000_000, value=500_000, step=5_000, label="Target faces")
+                tx_simpl = gr.Radio([("Auto", "auto"), ("CuMesh", "cumesh"), ("meshoptimizer", "meshopt")],
+                                    value="auto", label="Final simplification")
+                with gr.Row():
+                    tx_normal = gr.Checkbox(value=True, label="Bake normal map")
+                    tx_hidden = gr.Checkbox(value=True, label="Drop hidden inner surface")
+                tex_opts = OptionPanel(tex_specs, tex_default)
+                with gr.Accordion("Photo reprojection (experimental, off by default)", open=False):
+                    tx_reproj = gr.Checkbox(value=False, label="Project the photo onto the front",
+                                            info="Sharper front detail where the shape matches the photo; the photo's "
+                                                 "lighting goes into the texture. Skipped when the camera fit is unsure.",
+                                            interactive="reproject" in post_specs)
+                    tx_lm = gr.Checkbox(value=False, label="Align faces with landmarks (MediaPipe, Apache-2.0)",
+                                        interactive=landmarks_ready,
+                                        info=None if landmarks_ready else "Not installed: run tools/setup_landmarks.sh")
+                tx_run = gr.Button("Texture and export", variant="primary")
+                tx_pick = gr.Dropdown([], label="Results")
+            with gr.Column(scale=2):
+                tx_view = gr.Model3D(label="Result", height=480, display_mode="solid",
+                                     clear_color=(0.92, 0.92, 0.92, 1.0))
+                tx_file = gr.File(label="Download GLB", interactive=False)
+                tx_stats = gr.Markdown()
+
+    gpu = dict(concurrency_id="gpu", concurrency_limit=1)
+    pickers = [jobs, bg_pick, sh_pick, tx_pick, image]
+    new.click(new_job, [image], [job_path] + pickers)
+    jobs.input(open_job, [jobs], [job_path] + pickers)
+    bg_run.click(run_background, [job_path, bg_model], [bg_pick, bg_view, bg_stats], **gpu)
+    bg_pick.change(show_background, [bg_pick], [bg_view, bg_stats])
+    sh_model.change(shape_changed, [sh_model], shape_opts.widgets)
+    sh_run.click(run_shape, [job_path, bg_pick, sh_model, sh_seed, sh_random, sh_steps] + shape_opts.widgets,
+                 [sh_pick, sh_view, sh_stats, sh_seed], **gpu)
+    sh_upload.upload(upload_mesh, [job_path, sh_upload], [sh_pick, sh_view, sh_stats], **gpu)
+    sh_pick.change(show_shape, [sh_pick], [sh_view, sh_stats])
+    tx_model.change(texturer_changed, [tx_model], tex_opts.widgets)
+    tx_run.click(run_texture, [job_path, sh_pick, tx_model, tx_seed, tx_steps, tx_size, tx_faces, tx_simpl, tx_normal,
+                               tx_hidden, tx_reproj, tx_lm] + tex_opts.widgets,
+                 [tx_pick, tx_view, tx_file, tx_stats], **gpu)
+    tx_pick.change(show_texture, [tx_pick], [tx_view, tx_file, tx_stats])

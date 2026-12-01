@@ -1,0 +1,235 @@
+"""Jobs of the staged pipeline: every stage result saved under the job folder, so that a run can stop, be
+inspected, switch model and resume from any stage (layout in docs/MODEL_REGISTRY.md).
+
+    <job>/input.png
+    <job>/background/<model>/rgba.png                     meta.json
+    <job>/shape/<model>-s<seed>[-<n>]/mesh.glb  state.pt  preview.glb  meta.json
+    <job>/shape/upload-<n>/mesh.glb                      meta.json
+    <job>/texture/<model>-<n>/model.glb                   meta.json
+    <job>/texture/<model>-<n>/post/<model>/model.glb      meta.json
+"""
+from __future__ import annotations
+
+import dataclasses
+import json
+import time
+from datetime import datetime
+from pathlib import Path
+
+from stages.registry import REGISTRY, Context, Runtime, ShapeParams, TextureParams, discover
+
+PREVIEW_FACES = 200_000                   # the shape preview shown in the browser
+
+
+def _free(path: Path) -> Path:
+    """`path`, or path-2, path-3... when it exists."""
+    if not path.exists():
+        return path
+    n = 2
+    while path.with_name(f"{path.name}-{n}").exists():
+        n += 1
+    return path.with_name(f"{path.name}-{n}")
+
+
+def _write_meta(folder: Path, meta: dict):
+    (folder / "meta.json").write_text(json.dumps(meta, indent=1, default=str))
+
+
+def read_meta(folder) -> dict:
+    try:
+        return json.loads((Path(folder) / "meta.json").read_text())
+    except Exception:
+        return {}
+
+
+def save_mesh(mesh, path: Path):
+    from engine import write_glb
+    write_glb(mesh, path)
+
+
+def preview(mesh, max_faces=PREVIEW_FACES):
+    """A lighter copy of a large mesh for the browser viewer (CuMesh on the GPU; the mesh itself if small)."""
+    import numpy as np
+    import trimesh
+    if len(mesh.faces) <= max_faces:
+        return mesh
+    try:
+        import cumesh
+        import torch
+        m = cumesh.CuMesh()
+        m.init(torch.from_numpy(np.asarray(mesh.vertices, np.float32)).cuda(),
+               torch.from_numpy(np.asarray(mesh.faces, np.int32)).cuda())
+        m.simplify(max_faces)
+        v, f = m.read()
+        out = trimesh.Trimesh(vertices=v.cpu().numpy(), faces=f.cpu().numpy(), process=False)
+        del m, v, f
+        torch.cuda.empty_cache()
+        return out
+    except Exception as e:  # the preview is a convenience
+        print("preview simplification failed:", e)
+        return mesh
+
+
+def load_mesh(path):
+    import trimesh
+    mesh = trimesh.load(str(path), force="mesh", process=False)
+    if not isinstance(mesh, trimesh.Trimesh) or len(mesh.faces) == 0:
+        raise ValueError(f"{path}: no triangle mesh found")
+    return mesh
+
+
+class Job:
+    """One input image and everything made from it."""
+
+    def __init__(self, root, registry=None, runtime=None):
+        self.root = Path(root)
+        self.registry = registry or discover(REGISTRY)
+        self.runtime = runtime or Runtime()
+
+    @classmethod
+    def create(cls, out_root, image, registry=None, runtime=None, name=None):
+        root = _free(Path(out_root) / (name or datetime.now().strftime("%Y%m%d-%H%M%S")))
+        root.mkdir(parents=True)
+        image.save(root / "input.png")
+        return cls(root, registry, runtime)
+
+    # ------------------------------------------------------------------ listing
+
+    def artifacts(self, stage):
+        """Artifact folders of a stage, newest first (post-processes: inside the texture folders)."""
+        pattern = {"background": "background/*", "shape": "shape/*", "texture": "texture/*",
+                   "post": "texture/*/post/*"}[stage]
+        found = [p for p in self.root.glob(pattern) if (p / "meta.json").exists()]
+        return sorted(found, key=lambda p: (p / "meta.json").stat().st_mtime, reverse=True)
+
+    def latest(self, stage):
+        a = self.artifacts(stage)
+        return a[0] if a else None
+
+    def input_image(self):
+        from PIL import Image
+        return Image.open(self.root / "input.png")
+
+    @staticmethod
+    def rgba(folder):
+        from PIL import Image
+        return Image.open(Path(folder) / "rgba.png")
+
+    @staticmethod
+    def state(folder):
+        p = Path(folder) / "state.pt"
+        if not p.exists():
+            return None
+        import torch
+        return torch.load(p, weights_only=False)
+
+    # ------------------------------------------------------------------ stages
+
+    def _context(self, folder, progress, verbose):
+        return Context(progress=progress, workdir=folder, verbose=verbose)
+
+    def _meta(self, stage, key, params, parent, ctx, t0, info=None, extra=None):
+        spec = self.registry.get(stage, key) if key != "upload" else None
+        meta = {"stage": stage, "model": key, "label": spec.label if spec else "uploaded mesh",
+                "params": dataclasses.asdict(params) if dataclasses.is_dataclass(params) else params,
+                "parent": str(Path(parent).relative_to(self.root)) if parent else None,
+                "created": datetime.now().isoformat(timespec="seconds"),
+                "seconds": round(time.perf_counter() - t0, 1), "info": info or {},
+                "stages": ctx.timer.rows if ctx else []}
+        if ctx is not None and ctx.timer.rows:
+            meta["device_peak_gib"] = max(r.get("device_peak_gib", 0) for r in ctx.timer.rows)
+            meta["max_rss_gib"] = max(r.get("max_rss_gib", 0) for r in ctx.timer.rows)
+        meta.update(extra or {})
+        return meta
+
+    def run_background(self, key, image=None, progress=None, verbose=False):
+        image = image if image is not None else self.input_image()
+        folder = self.root / "background" / key
+        folder.mkdir(parents=True, exist_ok=True)
+        ctx, t0 = self._context(folder, progress, verbose), time.perf_counter()
+        model = self._model("background", key)
+        rgba = model.remove(image, ctx)
+        rgba.save(folder / "rgba.png")
+        _write_meta(folder, self._meta("background", key, {}, None, ctx, t0))
+        return folder
+
+    def run_shape(self, key, params: ShapeParams, background=None, progress=None, verbose=False):
+        background = Path(background or self.latest("background") or self._missing("background"))
+        folder = _free(self.root / "shape" / f"{key}-s{params.seed}")
+        folder.mkdir(parents=True)
+        ctx, t0 = self._context(folder, progress, verbose), time.perf_counter()
+        model = self._model("shape", key)
+        result = model.generate(self.rgba(background), params, ctx)
+        with ctx.stage("save"):
+            save_mesh(result.mesh, folder / "mesh.glb")
+            save_mesh(preview(result.mesh), folder / "preview.glb")
+            if result.state is not None:
+                import torch
+                torch.save(result.state, folder / "state.pt")
+        extra = {"faces": int(len(result.mesh.faces)),
+                 "state_format": result.state.get("format") if result.state else None}
+        _write_meta(folder, self._meta("shape", key, params, background, ctx, t0, result.info, extra))
+        return folder
+
+    def add_mesh(self, path):
+        """An uploaded mesh as a shape artifact (no state)."""
+        mesh = load_mesh(path)
+        folder = _free(self.root / "shape" / "upload")
+        folder.mkdir(parents=True)
+        save_mesh(mesh, folder / "mesh.glb")
+        save_mesh(preview(mesh), folder / "preview.glb")
+        _write_meta(folder, self._meta("shape", "upload", {"source": Path(path).name}, None, None,
+                                       time.perf_counter(), extra={"faces": int(len(mesh.faces)),
+                                                                   "state_format": None}))
+        return folder
+
+    def run_texture(self, key, params: TextureParams, shape=None, background=None, progress=None, verbose=False):
+        shape = Path(shape or self.latest("shape") or self._missing("shape"))
+        smeta = read_meta(shape)
+        if background is None:
+            parent = smeta.get("parent")
+            background = self.root / parent if parent else self.latest("background")
+        background = Path(background or self._missing("background"))
+        spec = self.registry.get("texture", key)
+        state = self.state(shape) if spec.accepts_states else None
+        if state is not None and state.get("format") not in spec.accepts_states:
+            state = None
+        if state is None and not spec.accepts_external_mesh:
+            raise ValueError(f"{spec.label} needs a shape made by a generator with state "
+                             f"{', '.join(spec.accepts_states)}; this shape has none")
+        folder = _free(self.root / "texture" / key)
+        folder.mkdir(parents=True)
+        ctx, t0 = self._context(folder, progress, verbose), time.perf_counter()
+        model = self._model("texture", key)
+        mesh = None if state is not None and not spec.accepts_external_mesh else load_mesh(shape / "mesh.glb")
+        result = model.texture(mesh, self.rgba(background), params, folder / "model.glb", ctx, state=state)
+        del mesh, state
+        _write_meta(folder, self._meta("texture", key, params, shape, ctx, t0, result.info,
+                                       {"background": str(background.relative_to(self.root)),
+                                        "glb_bytes": (folder / "model.glb").stat().st_size}))
+        return folder
+
+    def run_post(self, key, texture=None, background=None, progress=None, verbose=False, **options):
+        texture = Path(texture or self.latest("texture") or self._missing("texture"))
+        tmeta = read_meta(texture)
+        background = Path(background or self.root / tmeta["background"])
+        folder = texture / "post" / key
+        folder.mkdir(parents=True, exist_ok=True)
+        ctx, t0 = self._context(folder, progress, verbose), time.perf_counter()
+        ctx.input_image = self.input_image()       # the photo at full resolution (the cut-out may be smaller)
+        model = self._model("post", key)
+        report = model.apply(texture / "model.glb", self.rgba(background), folder / "model.glb", ctx, **options)
+        _write_meta(folder, self._meta("post", key, options, texture, ctx, t0, report,
+                                       {"background": str(background.relative_to(self.root))}))
+        return folder
+
+    def _model(self, stage, key):
+        spec = self.registry.get(stage, key)
+        ok, why = spec.check()
+        if not ok:
+            raise RuntimeError(f"{spec.label}: {why}")
+        self.registry.unload_others(keep={(stage, key)} | {k for k in self.registry._instances if k[0] != stage})
+        return self.registry.instance(stage, key, self.runtime)
+
+    def _missing(self, stage):
+        raise FileNotFoundError(f"{self.root}: no {stage} result yet (run that stage first)")
