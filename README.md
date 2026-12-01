@@ -106,7 +106,7 @@ platform (`.gitattributes`), whatever `core.autocrlf` says; before that file exi
 the Git for Windows default (`autocrlf=true`) got CRLF patches and `setup.ps1` stopped at the first
 one. `setup.ps1` now applies an LF copy of each patch, so such an older clone also works after `git pull`.
 
-**WSL2**: keep the repository and the models inside the Linux filesystem (e.g. `~/trellis2-rocm`), not
+**WSL2**: keep the repository and the models inside the Linux filesystem (e.g. `~/trellis2-consumer`), not
 under `/mnt/c`: weight streaming reads the checkpoints at every generation, and Windows drives are
 much slower from WSL. The virtual disk of WSL grows with use; `wsl --manage <distro> --set-sparse true`
 lets Windows reclaim the space freed inside it.
