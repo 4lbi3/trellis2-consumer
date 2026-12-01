@@ -64,4 +64,16 @@ on two face close-ups; the difference is the extraction method, not the network)
 (above the idle baseline), PyTorch allocated 3.09 GiB, RSS peak 2.6–3.7 GiB, 541–746 s per image. Results are valid but
 not bit-identical to CUDA: ROCm's random generator gives different initial noise for the same seed, the DINOv2
 embedding differs by up to 0.1, and from the same noise and embedding the fp16 latents drift apart over 50 steps (max
-abs 2.8–3.1) — a different sample of the same quality. Still to measure: the 6 GB laptop itself.
+abs 2.8–3.1) — a different sample of the same quality.
+
+**6 GB laptop (RTX 3060 Laptop 6 GB, native Windows, commit 05a7ba0, fp32 weights)**, 5.0 GiB cap, Windows allocator
+settings of the fork (`garbage_collection_threshold:0.8,max_split_size_mb:256`, no expandable segments), no OOM:
+
+| Image | Total | Sampling | Decoding | Device peak | PyTorch reserved | PyTorch allocated | Faces (Linux) |
+|---|---|---|---|---|---|---|---|
+| face close-up | 137.7 s | 44.4 s | 87.7 s | 4.37 GiB | 4.34 GiB | 3.08 GiB | 3,917,950 (3,917,900) |
+| braids bust | 124.4 s | 46.5 s | 76.8 s | 4.37 GiB | 4.34 GiB | 3.08 GiB | 1,966,782 (1,984,492) |
+
+Cross-platform: Windows and Linux CUDA builds are not bit-identical either; the braids bust differs by 0.9% in face
+count, the expected fp16 drift (the network and the code are the same). Process RSS on the laptop is still to be
+measured (the first probe reported 0: fixed in `tests/triposg/laptop/run_laptop.py`).
