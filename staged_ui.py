@@ -165,13 +165,15 @@ def build_staged_tab(registry, runtime, jobs_root, landmarks_ready):
         ch = _choices(job, "shape")
         return gr.update(choices=ch, value=str(folder)), str(folder / "preview.glb"), _summary(read_meta(folder))
 
-    def show_shape(folder):
+    def show_shape(path, folder):
         if not folder:
-            return None, ""
-        return str(Path(folder) / "preview.glb"), _summary(read_meta(folder))
+            return None, "", gr.update()
+        job = job_of(path)
+        alpha = job.export_default(folder, "alpha_mask", False) if job else False
+        return str(Path(folder) / "preview.glb"), _summary(read_meta(folder)), gr.update(value=alpha)
 
     def run_texture(path, shape, key, seed, steps, texture_size, faces, simplifier, normal_map, remove_hidden,
-                    reproject, landmarks, *opt_values, progress=gr.Progress(track_tqdm=True)):
+                    alpha_mask, reproject, landmarks, *opt_values, progress=gr.Progress(track_tqdm=True)):
         job = job_of(path)
         if job is None:
             raise gr.Error("Start a job first.")
@@ -179,7 +181,8 @@ def build_staged_tab(registry, runtime, jobs_root, landmarks_ready):
             raise gr.Error("Run stage 2 first, upload a mesh, or pick a shape result.")
         params = TextureParams(seed=int(seed), steps=int(steps) or None, texture_size=int(texture_size),
                                faces=int(faces), simplifier=simplifier, normal_map=bool(normal_map),
-                               remove_hidden=bool(remove_hidden), extra=tex_opts.values(key, opt_values))
+                               remove_hidden=bool(remove_hidden), alpha_mask=bool(alpha_mask),
+                               extra=tex_opts.values(key, opt_values))
         try:
             folder = job.run_texture(key, params, shape=shape, progress=lambda f, t: progress(f, desc=t))
         except ValueError as e:
@@ -269,6 +272,10 @@ def build_staged_tab(registry, runtime, jobs_root, landmarks_ready):
                 with gr.Row():
                     tx_normal = gr.Checkbox(value=True, label="Bake normal map")
                     tx_hidden = gr.Checkbox(value=True, label="Drop hidden inner surface")
+                tx_alpha = gr.Checkbox(value=False, label="Remove transparent backdrops",
+                                       info="Transparent texels become cut-outs (glTF alpha mask, cutoff 0.1) instead "
+                                            "of black planes in viewers; may also remove very transparent glass. "
+                                            "The default follows the shape's model.")
                 tex_opts = OptionPanel(tex_specs, tex_default)
                 with gr.Accordion("Photo reprojection (experimental, off by default)", open=False):
                     tx_reproj = gr.Checkbox(value=False, label="Project the photo onto the front",
@@ -296,9 +303,9 @@ def build_staged_tab(registry, runtime, jobs_root, landmarks_ready):
     sh_run.click(run_shape, [job_path, bg_pick, sh_model, sh_seed, sh_random, sh_steps] + shape_opts.widgets,
                  [sh_pick, sh_view, sh_stats, sh_seed], **gpu)
     sh_upload.upload(upload_mesh, [job_path, sh_upload], [sh_pick, sh_view, sh_stats], **gpu)
-    sh_pick.change(show_shape, [sh_pick], [sh_view, sh_stats])
+    sh_pick.change(show_shape, [job_path, sh_pick], [sh_view, sh_stats, tx_alpha])
     tx_model.change(texturer_changed, [tx_model], tex_opts.widgets)
     tx_run.click(run_texture, [job_path, sh_pick, tx_model, tx_seed, tx_steps, tx_size, tx_faces, tx_simpl, tx_normal,
-                               tx_hidden, tx_reproj, tx_lm] + tex_opts.widgets,
+                               tx_hidden, tx_alpha, tx_reproj, tx_lm] + tex_opts.widgets,
                  [tx_pick, tx_view, tx_file, tx_stats], **gpu)
     tx_pick.change(show_texture, [tx_pick], [tx_view, tx_file, tx_stats])

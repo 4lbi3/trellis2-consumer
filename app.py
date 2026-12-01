@@ -42,7 +42,7 @@ PIPELINE_HELP = {
 
 def make_generate(engine, out_root, registry=None, runtime=None):
     def generate(image, pipeline, seed, randomize, steps, texture_size, decimation, normal_map, remove_hidden,
-                 export_device, simplifier, progress=gr.Progress(track_tqdm=True)):
+                 export_device, simplifier, alpha_mask=False, progress=gr.Progress(track_tqdm=True)):
         if image is None:
             raise gr.Error("Upload an image first.")
         if randomize:
@@ -50,7 +50,7 @@ def make_generate(engine, out_root, registry=None, runtime=None):
         if pipeline.startswith("model:"):
             # another registered shape model: background removal, that model, then TRELLIS.2's texture on its mesh
             yield from generate_staged(image, pipeline[len("model:"):], seed, steps, texture_size, decimation,
-                                       normal_map, remove_hidden, simplifier, progress)
+                                       normal_map, remove_hidden, simplifier, alpha_mask, progress)
             return
         job = out_root / datetime.now().strftime("%Y%m%d-%H%M%S")
         job.mkdir(parents=True, exist_ok=True)
@@ -69,7 +69,7 @@ def make_generate(engine, out_root, registry=None, runtime=None):
                                  remove_hidden=bool(remove_hidden), preprocessed=True,
                                  bvh=None if export_device == "gpu" else "cpu",
                                  texture_fill="gpu" if export_device == "gpu" else "telea",
-                                 simplifier=simplifier)
+                                 simplifier=simplifier, alpha_mask=bool(alpha_mask))
         report["stages"] = timer.rows + report["stages"]
         report["total_seconds"] = round(sum(r["seconds"] for r in report["stages"]), 1)
         (job / "report.json").write_text(json.dumps(report, indent=1))
@@ -81,7 +81,7 @@ def make_generate(engine, out_root, registry=None, runtime=None):
         yield processed, str(job / "model.glb"), str(job / "model.glb"), summary(report), seed
 
     def generate_staged(image, key, seed, steps, texture_size, decimation, normal_map, remove_hidden, simplifier,
-                        progress):
+                        alpha_mask, progress):
         from stages.artifacts import Job, read_meta
         from stages.registry import ShapeParams, TextureParams
         job = Job.create(out_root, image, registry, runtime)
@@ -92,7 +92,8 @@ def make_generate(engine, out_root, registry=None, runtime=None):
                               progress=lambda f, t: progress(f * 0.5, desc=t))
         tex = job.run_texture("trellis2_mesh", TextureParams(seed=int(seed), steps=int(steps), texture_size=int(texture_size),
                                                              faces=int(decimation), simplifier=simplifier,
-                                                             normal_map=bool(normal_map), remove_hidden=bool(remove_hidden)),
+                                                             normal_map=bool(normal_map), remove_hidden=bool(remove_hidden),
+                                                             alpha_mask=bool(alpha_mask)),
                               shape=shape, background=bg, progress=lambda f, t: progress(0.5 + f * 0.5, desc=t))
         glb = str(tex / "model.glb")
         metas = [read_meta(bg), read_meta(shape), read_meta(tex)]
@@ -110,6 +111,7 @@ def summary(report):
              + (" · normal map" if p.get('normal_map') else "")
              + (" · hidden faces dropped" if p.get('remove_hidden') else "")
              + (" · meshoptimizer simplification" if p.get('simplifier') == "meshopt" else "")
+             + (" · transparent backdrops removed (alpha mask)" if p.get('alpha_mask') else "")
              + (f" · export BVH {p['bvh']}, texture fill {p['texture_fill']}" if p.get('bvh') else ""),
              "", "| Stage | Seconds | GPU peak (GiB) | Process RAM (GiB) |", "|---|---|---|---|"]
     for r in report.get("stages", []):
@@ -213,6 +215,10 @@ def build_ui(engine, out_root, gallery_dirs, staged_root=None):
                                               value="auto", label="Final simplification",
                                               info=f"Auto: meshoptimizer (CPU) at or below {MESHOPT_MAX_FACES // 1000}k faces, "
                                                    "fewer gaps in thin parts; CuMesh above")
+                        alpha_mask = gr.Checkbox(value=False, label="Remove transparent backdrops",
+                                                 info="Transparent texels become cut-outs (glTF alpha mask, cutoff 0.1) "
+                                                      "instead of black planes in viewers; may also remove very "
+                                                      "transparent glass")
                     run = gr.Button("Generate", variant="primary")
                 with gr.Column(scale=2):
                     with gr.Row():
@@ -223,8 +229,12 @@ def build_ui(engine, out_root, gallery_dirs, staged_root=None):
                                        clear_color=(0.92, 0.92, 0.92, 1.0))
                     download = gr.File(label="Download GLB", interactive=False)
             run.click(generate, [image, pipeline, seed, randomize, steps, texture, decimation, normal_map,
-                       remove_hidden, export_device, simplifier],
+                       remove_hidden, export_device, simplifier, alpha_mask],
                       [processed, model, download, stats, seed], concurrency_id="gpu", concurrency_limit=1)
+
+            # a shape model may default "remove transparent backdrops" on (ModelSpec.export_defaults)
+            defaults = {f"model:{s.key}": s.export_defaults.get("alpha_mask", False) for s in others}
+            pipeline.change(lambda p: gr.update(value=defaults.get(p, False)), [pipeline], [alpha_mask])
 
         with gr.Tab("Staged"):
             from staged_ui import build_staged_tab

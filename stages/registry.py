@@ -73,6 +73,9 @@ class ModelSpec:
     # texturers: state formats they can use, and whether they texture a mesh without state (external mesh)
     accepts_states: tuple = ()
     accepts_external_mesh: bool = True
+    # shape generators: defaults of the common export options for their shapes, e.g. {"alpha_mask": True} for a
+    # model whose textures carry transparent backdrops (TextureParams fields left at None take these)
+    export_defaults: dict = field(default_factory=dict)
     description: str = ""
     available: Callable[[], tuple] = lambda: (True, "")   # -> (ok, reason when not ok)
 
@@ -106,6 +109,8 @@ class TextureParams:
     simplifier: str = "auto"              # "auto" | "cumesh" | "meshopt" (engine.SIMPLIFIERS)
     normal_map: bool = True               # bake the full-resolution surface into a normal map
     remove_hidden: bool = True            # drop the never-visible inner surface before simplifying
+    alpha_mask: Optional[bool] = None     # remove transparent backdrops (alphaMode MASK, cutoff 0.1); None = the
+                                          # shape model's export_defaults, else off
     extra: dict = field(default_factory=dict)
 
 

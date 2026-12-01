@@ -133,6 +133,7 @@ python preview_glb.py OUT.glb OUT_preview.png      # 4 views, no OpenGL needed
 | `--decimation` | target face count (default 200000) | only affects the export (~20 s), not the generation |
 | `--normal-map` / `--no-normal-map` | default on | bake the full-resolution surface into a normal map (below) |
 | `--remove-hidden` / `--no-remove-hidden` | default on | drop the inner surface built by remeshing, never seen from outside (below) |
+| `--alpha-mask` / `--no-alpha-mask` | default off | remove transparent backdrops: glTF alpha mask, cutoff 0.1 (below) |
 | `--simplifier` | `auto` (default), `cumesh`, `meshopt` | final simplification: `auto` = meshoptimizer at or below 50k faces, CuMesh above (below) |
 | `--one-sided-remesh` / `--no-one-sided-remesh` | default off | remesh only the outer side of the band: no inner surface inside thick parts (below) |
 | `--remesh-project F` | 0 (default) to 1 | move the remeshed surface back from its one-voxel offset onto the extracted surface (below) |
@@ -608,6 +609,20 @@ meshoptimizer is compiled by `setup.sh` without `-march=native` and with `-ffp-c
 result does not depend on the CPU. `setup.ps1` builds it with MSVC (verified on native Windows 11); that
 build can end a few faces apart from the gcc one (20 000 against 19 993 on the same mesh at 20k), and each
 build always gives the same result. Without the library, `auto` falls back to CuMesh with a warning.
+
+### Transparent backdrops (opt-in)
+
+TRELLIS.2 and the models derived from it bake an alpha channel into the base color, but the GLB declares the
+material `OPAQUE`, so viewers ignore it: texels with alpha near 0 are drawn as solid, usually black, surfaces. Some
+generations carry a transparent backdrop as part of the mesh, a plane or shell behind the subject (on generated
+characters up to 41% of the surface), which then shows as a black panel. *Remove transparent backdrops*
+(`--alpha-mask`; a checkbox in the web UI) declares the material `MASK` with `alphaCutoff` 0.1 when the base
+color has transparent texels: texels below 10% opacity are cut out, and the rest stays opaque. The cutoff is low
+enough to keep tinted glass (a goblet, a watch glass), whose alpha is well above it. It is **off by default**
+because some objects are generated with painted glass at alpha≈0 (an alarm clock's dial glass disappears with
+it). With it off, the GLB is not touched (byte-identical to before); with it on, only the material in the GLB's
+JSON changes. A shape model whose outputs often carry backdrops can switch it on by default for its shapes
+(`ModelSpec.export_defaults`).
 
 ### Hidden inner surface
 

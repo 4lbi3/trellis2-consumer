@@ -40,15 +40,15 @@ def main():
     bg = step("background", lambda: c.predict("birefnet", api_name="/run_background"))
     sh = step("shape", lambda: c.predict(val(bg[0]), "trellis2_512", 42, False, 0, api_name="/run_shape"))
     step("texture_native", lambda: c.predict(val(sh[0]), "trellis2", 42, 0, 1024, 200000, "auto", True, True, False,
-                                                 False, 1024, True, api_name="/run_texture"))
+                                                 False, False, 1024, True, api_name="/run_texture"))
     if mesh:
         step("new_job_mesh", lambda: c.predict(handle_file(mesh_image), api_name="/new_job"))
         step("background_mesh", lambda: c.predict("birefnet", api_name="/run_background"))
         up = step("upload_mesh", lambda: c.predict(handle_file(mesh), api_name="/upload_mesh"))
         step("texture_mesh_reproject", lambda: c.predict(val(up[0]), "trellis2_mesh", 42, 0, 2048, 200000, "auto", True,
-                                                         True, True, True, 1024, True, api_name="/run_texture"))
+                                                         True, False, True, True, 1024, True, api_name="/run_texture"))
     step("normal_512", lambda: c.predict(handle_file(image), "512", 42, False, 12, 1024, 200000, True, True, "gpu",
-                                         "auto", api_name="/generate"))
+                                         "auto", False, api_name="/generate"))
     return 0
 
 

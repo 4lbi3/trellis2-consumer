@@ -234,11 +234,12 @@ class Trellis2Shape:
 
 def _export_kwargs(params):
     return dict(texture_size=int(params.texture_size), decimation=int(params.faces), normal_map=bool(params.normal_map),
-                remove_hidden=bool(params.remove_hidden), simplifier=params.simplifier)
+                remove_hidden=bool(params.remove_hidden), simplifier=params.simplifier,
+                alpha_mask=bool(params.alpha_mask))
 
 
 def _used(values):
-    keys = ("normal_map", "remove_hidden", "one_sided", "texture_fill", "bvh", "simplifier")
+    keys = ("normal_map", "remove_hidden", "one_sided", "texture_fill", "bvh", "simplifier", "alpha_mask")
     return dict(zip(keys, values))
 
 

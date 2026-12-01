@@ -46,6 +46,9 @@ def main():
     ap.add_argument("--simplifier", default="auto", choices=SIMPLIFIERS,
                     help="final simplification of the export: auto (default) = meshoptimizer (CPU) at or below "
                          "%d faces, CuMesh above; cumesh or meshopt force one at any budget" % MESHOPT_MAX_FACES)
+    ap.add_argument("--alpha-mask", action=argparse.BooleanOptionalAction, default=False,
+                    help="remove transparent backdrops: glTF alphaMode MASK with cutoff 0.1 when the base color has "
+                         "transparent texels (default off: the GLB is not touched)")
     ap.add_argument("--bvh", default=None, choices=["gpu", "cpu"],
                     help="closest-point queries of the export: gpu = MIT cubvh (default), cpu = libigl "
                          "(the previous behavior; also used when cubvh is not installed)")
@@ -85,7 +88,7 @@ def main():
     report = engine.generate(args.image, args.output, pipeline=args.pipeline, seed=args.seed, steps=args.steps,
                              texture_size=args.texture_size, decimation=args.decimation, normal_map=args.normal_map,
                              remove_hidden=args.remove_hidden, one_sided=args.one_sided_remesh, remesh_project=args.remesh_project, bvh=args.bvh, texture_fill=args.texture_fill,
-                             simplifier=args.simplifier,
+                             simplifier=args.simplifier, alpha_mask=args.alpha_mask,
                              **({} if args.max_chart_faces is None else {"max_chart_faces": args.max_chart_faces}))
     report = {"image": args.image, **report, "args": vars(args)}
     report["stages"] = [engine.load_row] + report["stages"]

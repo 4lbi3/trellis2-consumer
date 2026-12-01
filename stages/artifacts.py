@@ -198,6 +198,8 @@ class Job:
         if state is None and not spec.accepts_external_mesh:
             raise ValueError(f"{spec.label} needs a shape made by a generator with state "
                              f"{', '.join(spec.accepts_states)}; this shape has none")
+        if params.alpha_mask is None:
+            params = dataclasses.replace(params, alpha_mask=self.export_default(shape, "alpha_mask", False))
         folder = _free(self.root / "texture" / key)
         folder.mkdir(parents=True)
         ctx, t0 = self._context(folder, progress, verbose), time.perf_counter()
@@ -223,6 +225,12 @@ class Job:
         _write_meta(folder, self._meta("post", key, options, texture, ctx, t0, report,
                                        {"background": str(background.relative_to(self.root))}))
         return folder
+
+    def export_default(self, shape, name, fallback):
+        """The export default `name` declared by the model that made `shape` (ModelSpec.export_defaults)."""
+        key = read_meta(shape).get("model")
+        specs = self.registry.specs["shape"]
+        return specs[key].export_defaults.get(name, fallback) if key in specs else fallback
 
     def _model(self, stage, key):
         spec = self.registry.get(stage, key)

@@ -64,6 +64,52 @@ MESHOPT_PRESIMPLIFY_MIN = 200_000
 MESHOPT_HIDDEN_MIN_FACES = 10_000
 SIMPLIFIERS = ("auto", "cumesh", "meshopt")
 
+# "Remove transparent backdrops" (off by default): glTF alphaMode MASK with this cutoff, written only when the base
+# color has texels with alpha below 1. Viewers draw alpha≈0 texels of an OPAQUE material as black planes (generated
+# characters can carry a transparent backdrop over a large part of the surface); 0.1 keeps tinted glass, whose alpha
+# is well above it. Off by default: some painted glass is generated with alpha≈0 and would disappear.
+ALPHA_CUTOFF = 0.1
+
+
+def glb_alpha_mask(path, cutoff=ALPHA_CUTOFF):
+    """Set alphaMode MASK (alphaCutoff `cutoff`) on the materials of a GLB whose base color texture has texels with
+    alpha below 1, in place. Only the JSON chunk changes (geometry, textures and every other byte stay).
+    Returns True when the file was changed."""
+    import struct
+    from io import BytesIO
+    import numpy as np
+    data = Path(path).read_bytes()
+    n = int.from_bytes(data[12:16], "little")
+    js = json.loads(data[20:20 + n])
+    rest = data[20 + n:]                                  # BIN chunk (header + data), unchanged
+    bin_ = rest[8:8 + int.from_bytes(rest[0:4], "little")]
+    changed = False
+    for mat in js.get("materials", []):
+        ref = mat.get("pbrMetallicRoughness", {}).get("baseColorTexture")
+        if ref is None:
+            continue
+        tex = js["textures"][ref["index"]]
+        src = tex.get("source")
+        for ext in ("EXT_texture_webp", "KHR_texture_basisu"):
+            src = tex.get("extensions", {}).get(ext, {}).get("source", src)
+        bv = js["bufferViews"][js["images"][src]["bufferView"]]
+        off = bv.get("byteOffset", 0)
+        img = Image.open(BytesIO(bin_[off:off + bv["byteLength"]]))
+        if "A" not in img.getbands() or np.asarray(img.getchannel("A")).min() == 255:
+            continue
+        mat["alphaMode"], mat["alphaCutoff"] = "MASK", cutoff
+        changed = True
+    if not changed:
+        return False
+    jb = json.dumps(js, separators=(",", ":")).encode("utf-8")
+    jb += b" " * (-len(jb) % 4)
+    with open(path, "wb") as f:
+        f.write(struct.pack("<III", 0x46546C67, 2, 12 + 8 + len(jb) + len(rest)))
+        f.write(struct.pack("<II", len(jb), 0x4E4F534A))
+        f.write(jb)
+        f.write(rest)
+    return True
+
 
 def _malloc_trim():
     if sys.platform != "linux":
@@ -492,7 +538,7 @@ class Engine:
     def generate(self, image, output, pipeline="512", seed=42, steps=12, texture_size=1024,
                  decimation=200000, preprocessed=False, max_chart_faces=MAX_CHART_FACES, normal_map=True,
                  remove_hidden=True, bvh=None, texture_fill="gpu", one_sided=False,
-                 remesh_project=0.0, simplifier="auto"):
+                 remesh_project=0.0, simplifier="auto", alpha_mask=False):
         """Image (path or PIL) -> GLB at `output`. Returns a report dict with per-stage stats.
 
         bvh: "gpu" (MIT cubvh) or "cpu" (libigl) for the closest-point queries of the export; None keeps
@@ -504,7 +550,8 @@ class Engine:
         the remesh, the previous behavior; 1 = onto the surface). simplifier: final simplification of the
         export, "auto" (meshoptimizer at or below MESHOPT_MAX_FACES faces, else CuMesh), "cumesh" or
         "meshopt" (forced at any budget). With meshoptimizer, remove_hidden applies from
-        MESHOPT_HIDDEN_MIN_FACES faces up (the report records what was used)."""
+        MESHOPT_HIDDEN_MIN_FACES faces up (the report records what was used). alpha_mask: "remove transparent
+        backdrops", glb_alpha_mask() on the GLB (off: the GLB is not touched after the export)."""
         if pipeline not in self.pipelines:
             raise ValueError(f"pipeline {pipeline} not loaded (available: {self.pipelines})")
         import cumesh.bvh
@@ -527,13 +574,13 @@ class Engine:
         try:
             return self._generate(timer, image, output, pipeline, seed, steps, texture_size, decimation,
                                   preprocessed, max_chart_faces, normal_map, remove_hidden, bvh, texture_fill,
-                                  one_sided, remesh_project, simplifier, sampler, bvh_stats)
+                                  one_sided, remesh_project, simplifier, sampler, bvh_stats, alpha_mask)
         finally:
             self.pipe.decode_shape_slat, self.pipe.decode_tex_slat, cumesh.remeshing.remesh_narrow_band_dc = saved
 
     def export_glb(self, hold, output, texture_size, decimation, max_chart_faces=MAX_CHART_FACES,
                    normal_map=True, remove_hidden=True, bvh=None, texture_fill="gpu", one_sided=False,
-                   remesh_project=0.0, simplifier="auto", remesh=True, transform=None):
+                   remesh_project=0.0, simplifier="auto", remesh=True, transform=None, alpha_mask=False):
         """Decoded mesh (MeshWithVoxel, in a one-element list so that it can be released here) -> GLB
         at `output`. Returns the options actually used (normal_map, remove_hidden, one_sided,
         texture_fill, bvh backend, simplifier).
@@ -541,7 +588,8 @@ class Engine:
         remesh=False (external meshes whose topology is kept, stages/): no dual-contouring remesh, CuMesh
         simplification of the given surface instead (remove_hidden, one_sided and meshoptimizer only apply
         to the remesh). transform: a 4x4 matrix applied to the GLB mesh before it is written (stages/:
-        back to the frame of an external mesh). The defaults are the normal pipeline's export."""
+        back to the frame of an external mesh). alpha_mask: glb_alpha_mask() on the written GLB (the 7th value
+        returned says whether it changed anything). The defaults are the normal pipeline's export."""
         import cumesh.bvh
         import o_voxel
         mesh = hold.pop()
@@ -612,7 +660,8 @@ class Engine:
         write_glb(glb, output)
         if normal_map:
             o_voxel.postprocess.glb_promote_tangents(str(output))
-        return normal_map, remove_hidden, one_sided, texture_fill, bvh_used, simplifier
+        alpha_masked = bool(alpha_mask) and glb_alpha_mask(output)
+        return normal_map, remove_hidden, one_sided, texture_fill, bvh_used, simplifier, alpha_masked
 
     @staticmethod
     def resolve_simplifier(simplifier, decimation, supported=True):
@@ -634,7 +683,7 @@ class Engine:
 
     def _generate(self, timer, image, output, pipeline, seed, steps, texture_size, decimation, preprocessed,
                   max_chart_faces, normal_map, remove_hidden, bvh, texture_fill, one_sided, remesh_project,
-                  simplifier, sampler, bvh_stats):
+                  simplifier, sampler, bvh_stats, alpha_mask=False):
         import tiled_decoder
         with torch.no_grad():
             if not preprocessed:
@@ -648,15 +697,15 @@ class Engine:
             with timer("export_glb"), plain_segments_where_paged():
                 hold = [mesh]
                 del mesh
-                normal_map, remove_hidden, one_sided, texture_fill, bvh_used, simplifier = self.export_glb(
+                normal_map, remove_hidden, one_sided, texture_fill, bvh_used, simplifier, alpha_masked = self.export_glb(
                     hold, output, texture_size=texture_size, decimation=decimation, max_chart_faces=max_chart_faces,
                     normal_map=normal_map, remove_hidden=remove_hidden, bvh=bvh, texture_fill=texture_fill,
-                    one_sided=one_sided, remesh_project=remesh_project, simplifier=simplifier)
+                    one_sided=one_sided, remesh_project=remesh_project, simplifier=simplifier, alpha_mask=alpha_mask)
         return {
             "output": str(output),
             "params": {"pipeline": pipeline, "seed": seed, "steps": steps, "texture_size": texture_size,
                        "decimation": decimation, "max_chart_faces": max_chart_faces, "normal_map": normal_map, "remove_hidden": remove_hidden, "one_sided": one_sided, "remesh_project": remesh_project,
-                       "simplifier": simplifier,
+                       "simplifier": simplifier, "alpha_mask": alpha_masked,
                        "bvh": bvh_used, "texture_fill": texture_fill,
                        "stream": self.stream, "profile": self.profile,
                        "rembg": self.rembg, "rembg_dtype": self.rembg_dtype},
