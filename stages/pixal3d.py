@@ -171,8 +171,10 @@ class Pixal3DTexturer:
             offload(eng)
 
     def _texture(self, eng, params, output, ctx, state):
+        import inspect
         import torch
         from PIL import Image
+        import engine as base_engine
         from engine import plain_segments_where_paged
         from trellis2.modules.sparse import SparseTensor
         pipe = eng.pipe
@@ -193,10 +195,15 @@ class Pixal3DTexturer:
                 del slat, tex
             ctx.progress(0.7, "Exporting the GLB")
             with ctx.stage("export_glb"), plain_segments_where_paged():
-                used = eng.export_glb(out, output, texture_size=int(params.texture_size), decimation=int(params.faces),
-                                      normal_map=bool(params.normal_map), remove_hidden=bool(params.remove_hidden),
-                                      simplifier=params.simplifier)
-        keys = ("normal_map", "remove_hidden", "one_sided", "texture_fill", "bvh", "simplifier")
+                kw = dict(texture_size=int(params.texture_size), decimation=int(params.faces),
+                          normal_map=bool(params.normal_map), remove_hidden=bool(params.remove_hidden),
+                          simplifier=params.simplifier)
+                if "alpha_mask" in inspect.signature(base_engine.Engine.export_glb).parameters:
+                    # "remove transparent backdrops": None -> the shape model's export_defaults (ON for Pixal3D)
+                    am = getattr(params, "alpha_mask", None)
+                    kw["alpha_mask"] = True if am is None else bool(am)
+                used = eng.export_glb(out, output, **kw)
+        keys = ("normal_map", "remove_hidden", "one_sided", "texture_fill", "bvh", "simplifier", "alpha_mask")
         return TextureResult(glb=output, info={"seed": params.seed, "steps": sampler["steps"], **dict(zip(keys, used))})
 
     def unload(self):
@@ -209,6 +216,8 @@ def register(registry):
     registry.add(ModelSpec(
         stage="shape", key="pixal3d", label="Pixal3D — faces and portraits, pixel-aligned to the photo",
         factory=Pixal3DShape, state_format=STATE_FORMAT,
+        # Pixal3D's textures carry alpha≈0 patches (the cheek of one face, measured 2026-12-01): "remove transparent backdrops" ON
+        export_defaults={"alpha_mask": True},
         # ROCm is supported by the code (no CUDA-only kernel) but not listed until measured on the Radeon 780M
         requirements=Requirements(vram_gib=PEAK_VRAM_GIB, ram_gib=PEAK_RAM_GIB, backends=frozenset({"cuda"}),
                                   license=LICENSE, weights=weights, measured_on=measured),
