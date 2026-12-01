@@ -33,6 +33,9 @@ AUX_PATTERNS = ["*.json", "*.py", "*.safetensors", "*.md", "LICENSE*"]
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--pipelines", nargs="+", default=["512"], choices=PIPELINES)
+    parser.add_argument("--with-shape-encoder", action="store_true",
+                        help="also download TRELLIS.2's shape encoder (0.7 GB): the staged mode's texture stage on "
+                             "external meshes needs it")
     parser.add_argument("--with-rmbg2", action="store_true",
                         help="also download RMBG-2.0 (CC BY-NC, gated)")
     args = parser.parse_args()
@@ -45,6 +48,8 @@ def main():
             if name in EXCLUDED[pipeline] or not path.startswith("ckpts/"):
                 continue
             needed.add(path)
+    if args.with_shape_encoder:
+        needed.add("ckpts/shape_enc_next_dc_f16c32_fp16")
     patterns = ["pipeline.json"] + [f"{p}.json" for p in sorted(needed)] + [f"{p}.safetensors" for p in sorted(needed)]
     snapshots = {repo: snapshot_download(repo, revision=PINS[repo], allow_patterns=patterns)}
     print("TRELLIS.2-4B:", sorted(needed))

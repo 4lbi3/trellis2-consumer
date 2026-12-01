@@ -229,6 +229,9 @@ Process RAM 4.4–5.3 GiB. The textures look the same as upstream's from four si
 number of voxels the mesh covers at resolution 1024 (the encoder's first level); a mesh much denser than the face
 close-up may not fit 6 GB (use latent resolution 512).
 
+It needs TRELLIS.2's shape encoder: `python download_models.py --pipelines 1024_cascade --with-shape-encoder`
+(0.7 GB; latent resolution 1024 uses the 1024 or 1024_cascade texture model, 512 the 512 one).
+
 **Photo reprojection (opt-in).** The input photo is projected onto the texels its camera sees and blended into the
 base color (screened Poisson on the texture atlas; metallic, roughness, normal map and geometry untouched). The
 camera is fitted to the silhouette and to the generated texture; with *Align faces with landmarks* (MediaPipe Face
