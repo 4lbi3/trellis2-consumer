@@ -81,7 +81,9 @@ def read_safetensors(path, device, dtype, keep=lambda k: True):
             f.seek(base + a)
             buf = bytearray(b - a); f.readinto(buf)
             t = torch.frombuffer(buf, dtype=dt[info["dtype"]]).reshape(info["shape"])
-            out[k] = t.to(device=device, dtype=dtype)
+            # cast on the CPU first: no float32 temporary on the device (less fragmentation without expandable
+            # segments, e.g. on Windows); same values (IEEE round-to-nearest either way)
+            out[k] = t.to(dtype).to(device)
             del buf, t
     return out
 
