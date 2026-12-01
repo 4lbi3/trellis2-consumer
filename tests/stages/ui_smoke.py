@@ -26,6 +26,11 @@ def step(name, fn):
     return out
 
 
+def val(x):
+    """A dropdown output comes back as its update dict: the selected value."""
+    return x["value"] if isinstance(x, dict) and "value" in x else x
+
+
 def main():
     url, image = sys.argv[1], sys.argv[2]
     mesh, mesh_image = (sys.argv[3], sys.argv[4]) if len(sys.argv) > 4 else (None, None)
@@ -33,14 +38,14 @@ def main():
     print(c.view_api(return_format="str")[:3000], flush=True)
     job = step("new_job", lambda: c.predict(handle_file(image), api_name="/new_job"))
     bg = step("background", lambda: c.predict("birefnet", api_name="/run_background"))
-    sh = step("shape", lambda: c.predict(bg[0], "trellis2_512", 42, False, 0, api_name="/run_shape"))
-    tx = step("texture_native", lambda: c.predict(sh[0], "trellis2", 42, 0, 1024, 200000, "auto", True, True, False,
+    sh = step("shape", lambda: c.predict(val(bg[0]), "trellis2_512", 42, False, 0, api_name="/run_shape"))
+    step("texture_native", lambda: c.predict(val(sh[0]), "trellis2", 42, 0, 1024, 200000, "auto", True, True, False,
                                                  False, 1024, True, api_name="/run_texture"))
     if mesh:
         step("new_job_mesh", lambda: c.predict(handle_file(mesh_image), api_name="/new_job"))
-        bg2 = step("background_mesh", lambda: c.predict("birefnet", api_name="/run_background"))
+        step("background_mesh", lambda: c.predict("birefnet", api_name="/run_background"))
         up = step("upload_mesh", lambda: c.predict(handle_file(mesh), api_name="/upload_mesh"))
-        step("texture_mesh_reproject", lambda: c.predict(up[0], "trellis2_mesh", 42, 0, 2048, 200000, "auto", True,
+        step("texture_mesh_reproject", lambda: c.predict(val(up[0]), "trellis2_mesh", 42, 0, 2048, 200000, "auto", True,
                                                          True, True, True, 1024, True, api_name="/run_texture"))
     step("normal_512", lambda: c.predict(handle_file(image), "512", 42, False, 12, 1024, 200000, True, True, "gpu",
                                          "auto", api_name="/generate"))

@@ -159,6 +159,10 @@ python app.py --host 0.0.0.0 --auth user:pass   # from other devices on the loca
   image after background removal, progress, the resulting GLB in an interactive 3D viewer, a download
   button and per-stage time and memory. Advanced also holds the final simplification (auto, CuMesh or
   meshoptimizer).
+- **Staged**: the same job in three stages, each with its own model and its result saved: background
+  removal → shape → texture and export (plus an opt-in photo reprojection). Stop after any stage, look at the
+  result, change model or settings and continue from there; upload your own mesh to texture it. See
+  [Staged mode](#staged-mode).
 - **Gallery**: every GLB under `outputs/` (newest first) with thumbnails; select one to inspect it in
   3D, download it and see the parameters of its run.
 
@@ -168,6 +172,89 @@ the server does no preview rendering; gallery thumbnails are rendered on the CPU
 at a time; further requests wait in a queue. Jobs are saved in `outputs/app/<timestamp>/`
 (input, background-removed image, GLB, report, thumbnail). Gradio usage statistics are disabled.
 Without `--auth`, anyone who can reach the port can generate: bind to `0.0.0.0` only on trusted networks.
+
+## Staged mode
+
+The normal mode turns an image into a GLB in one go. The staged mode (the **Staged** tab of the web UI, or
+`python -m stages.cli`) splits the same work into stages, each with a choice of models:
+
+| Stage | Models | Saved result |
+|---|---|---|
+| 1. Background removal | BiRefNet (MIT, the normal mode's) | `background/<model>/rgba.png` |
+| 2. Shape | TRELLIS.2 `512`, `1024`, `1024_cascade`; or an uploaded mesh (`.glb`, `.obj`, `.ply`) | `shape/<model>-s<seed>/mesh.glb` (+ `state.pt`, `preview.glb`) |
+| 3. Texture and export | TRELLIS.2 native (for TRELLIS.2 shapes); TRELLIS.2 on any mesh | `texture/<model>/model.glb` |
+| + Photo reprojection (opt-in, off by default) | front view of the photo blended into the texture, optional face landmarks | `texture/<model>/post/reproject/model.glb` |
+
+Every stage writes its result and a `meta.json` (model, parameters, parent result, time, GPU and RAM peaks) into
+the job folder (`outputs/staged/<timestamp>/`). A later stage takes any earlier result, so you can generate three
+shapes with different seeds and texture the one you like, or texture the same shape at two face budgets. The face
+budget, the simplifier (meshoptimizer at or below 50k faces), the normal map, the hidden-surface removal and the
+texture size are the normal mode's export options, now in stage 3.
+
+**Same result as the normal mode.** TRELLIS.2 shape + native texture gives the normal mode's GLB byte for byte for
+the same image, pipeline, seed and export options: stage 2 keeps the shape latent, the texture conditioning and the
+random generator's state, stage 3 continues from there with the same calls (`tests/stages/native_equivalence.py`;
+verified at `512` and `1024_cascade` on the RTX 3060, the same GPU peak as the normal mode). A different seed in
+stage 3 samples another texture on the same shape.
+
+**TRELLIS.2's texture on any mesh.** The mesh (from another image-to-3D model, or modelled by hand) is voxelized and
+encoded with TRELLIS.2's shape encoder, TRELLIS.2 samples a texture latent on it from the image, and the export bakes
+it onto the mesh. Upstream TRELLIS.2 has a pipeline for this (`Trellis2TexturingPipeline`); here it runs on this
+fork's engine instead:
+- weight streaming and the memory pool, as in the normal mode;
+- a lean shape encoder (`shims/lean_encoder.py`): the same latent bit for bit (checked on 6 meshes,
+  `tests/stages/encoder_check.py`), 30–40% lower peak: the original keeps the neighbour maps of every resolution
+  level until the end and builds a zero-padded copy of its input for the skip connection;
+- the texture decoder gets its subdivision from the mesh's own voxels, so it decodes tile by tile like the normal
+  mode's (shims/tiled_decoder.py);
+- this fork's export (face budget, meshoptimizer, normal map, hidden faces): on a remesh of the given surface by
+  default, or on the surface itself (option *Remesh before simplifying* off). The GLB comes back in the mesh's own
+  position and scale.
+
+6 meshes made by other image-to-3D systems (Step1X-3D, TripoSG: two objects of the regression suite, two product
+photos, two character portraits including a face close-up), 200k faces, texture 2048, latent resolution 1024, on an
+RTX 3060 with the PyTorch allocator capped at 5.0 GiB (the 6 GB laptop's budget):
+
+| Mesh | Voxels | Upstream pipeline: reserved peak | This fork: device peak | Time upstream → here |
+|---|---|---|---|---|
+| shoe | 2.2M | 3.8 GiB | 3.1 GiB | 52 → 50 s |
+| product photo 1 | 3.8M | 5.9 GiB | 3.5 GiB | 104 → 73 s |
+| portrait (braids) | 4.4M | 7.0 GiB | 3.6 GiB | 108 → 91 s |
+| product photo 2 | 6.0M | 9.4 GiB | 3.9 GiB | 161 → 128 s |
+| bonsai | 6.7M | 9.7 GiB | 4.1 GiB | 140 → 143 s |
+| face close-up | 7.6M | 7.3 GiB | 4.7 GiB | 131 → 121 s |
+
+Upstream's times come from other RTX 3060 machines (the same meshes and settings), so they compare only roughly.
+Process RAM 4.4–5.3 GiB. The textures look the same as upstream's from four sides. The device peak grows with the
+number of voxels the mesh covers at resolution 1024 (the encoder's first level); a mesh much denser than the face
+close-up may not fit 6 GB (use latent resolution 512).
+
+**Photo reprojection (opt-in).** The input photo is projected onto the texels its camera sees and blended into the
+base color (screened Poisson on the texture atlas; metallic, roughness, normal map and geometry untouched). The
+camera is fitted to the silhouette and to the generated texture; with *Align faces with landmarks* (MediaPipe Face
+Landmarker, Apache-2.0, installed separately by `tools/setup_landmarks.sh` / `.ps1` in its own environment) 478
+face points place the camera and warp the photo's face onto the mesh's. When the fit is not trusted (silhouette IoU
+below 0.88 or texture correlation below 0.12, unless the landmarks agree; a subject that fills the whole frame
+without landmarks; landmarks that disagree by more than a quarter of the eye distance) the GLB is left unchanged and
+the reason is reported. It sharpens fronts and faces where the shape matches the photo (portraits made with
+TripoSG geometry: eyes, skin and make-up from the photo); it does not remove the photo's lighting, which ends up in
+the texture; sides and back keep the generated texture. Time: 20–30 s per GLB, GPU peak about 1.6 GiB.
+
+**Command line.**
+
+```bash
+python -m stages.registry                                            # models, and why some are unavailable
+python -m stages.cli background birefnet JOB --image IMAGE.png      # creates JOB
+python -m stages.cli shape trellis2_512 JOB --seed 42
+python -m stages.cli texture trellis2 JOB --faces 200000 --texture-size 2048
+python -m stages.cli texture trellis2_mesh JOB --mesh MESH.glb --opt resolution=1024
+python -m stages.cli post reproject JOB --opt landmarks=true
+```
+
+**More models.** Each stage's models are modules of the `stages` package, registered at start-up; a model is listed
+only where it can run (backend, platform, weights downloaded). The interface, the memory rules (6 GB GPU, 8 GiB
+RAM, CUDA and ROCm) and the license rules a model must meet are in [docs/MODEL_REGISTRY.md](docs/MODEL_REGISTRY.md).
+The normal mode's model choice lists any other shape model registered here (its shape, then TRELLIS.2's texture).
 
 ## What changes compared with TRELLIS.2
 
@@ -758,6 +845,10 @@ own license). This is not legal advice: check for your own use case. Model weigh
   against the same cap, and bonsai's export fits the laptop (4.4 GiB). Its remeshed mesh (54M vertices)
   is what grows with the object now.
 - `1536_cascade` untested. No preview/video rendering (nvdiffrec not included).
+- Staged mode: the texture stage on external meshes and the photo reprojection are measured on an RTX 3060 with a
+  5.0 GiB allocator cap; the Radeon 780M and the 6 GB laptop are not yet. The photo reprojection is verified on
+  three portraits and earlier, as a prototype, on 24 characters and 4 objects: it can make a face worse where the
+  mesh's face differs much from the photo's, and it bakes the photo's lighting into the texture.
 - `--remesh-project` is verified on three objects at `512` on an RTX 3060 (CUDA) only.
 - The deterministic export is verified with the CUDA build; the ROCm and MSVC builds of `cumesh-07` are
   not yet.
