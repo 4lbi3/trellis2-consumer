@@ -1,5 +1,5 @@
 diff --git a/o-voxel/o_voxel/postprocess.py b/o-voxel/o_voxel/postprocess.py
-index dca4e43..b7e6af4 100644
+index dca4e43..5236fa1 100644
 --- a/o-voxel/o_voxel/postprocess.py
 +++ b/o-voxel/o_voxel/postprocess.py
 @@ -235,6 +235,8 @@ def to_glb(
@@ -17,21 +17,25 @@ index dca4e43..b7e6af4 100644
              acts where a hole joins the inside of a part to the outside
 +        simplifier: with remesh, a callable (vertices, faces, target) -> (vertices, faces) that makes the
 +            final reduction to decimation_target instead of CuMesh's simplify (None: CuMesh, the original).
-+            CuMesh first reduces the remeshed mesh to presimplify_faces (when larger); remove_hidden does not
-+            apply (dropping hidden faces before the simplifier opens see-through holes and boundary rings)
++            CuMesh first reduces the remeshed mesh to presimplify_faces (when larger); with remove_hidden the
++            hidden faces are dropped at that size, then the simplifier reduces the rest
          texture_fill: how the texels outside the UV charts are filled: "gpu" (fill_texture_gpu) or
              "telea" (cv2.inpaint, the original); the texels inside the charts are the same with both
      """
-@@ -421,7 +427,7 @@ def to_glb(
-         if verbose:
-             print(f"After remeshing: {mesh.num_vertices} vertices, {mesh.num_faces} faces")
+@@ -423,7 +429,11 @@ def to_glb(
          
--        if remove_hidden:
-+        if remove_hidden and simplifier is None:
+         if remove_hidden:
              # simplify first (faces large enough for the visibility test), drop hidden faces, simplify again
-             mesh.simplify(decimation_target * 3, verbose=verbose)
+-            mesh.simplify(decimation_target * 3, verbose=verbose)
++            # (with a simplifier: CuMesh down to presimplify_faces, the simplifier reduces after the drop)
++            if simplifier is None:
++                mesh.simplify(decimation_target * 3, verbose=verbose)
++            elif mesh.num_faces > presimplify_faces:
++                mesh.simplify(presimplify_faces, verbose=verbose)
              vertices, faces = vertices.cuda(), faces.cuda()
-@@ -432,7 +438,17 @@ def to_glb(
+             hidden = _hidden_faces(*mesh.read(), vertices, faces, grid=min(resolution, 512))
+             if verbose:
+@@ -432,7 +442,17 @@ def to_glb(
              mesh.remove_unreferenced_vertices()
              del hidden
          # Simplify and clean the remeshed result (similar logic to above)
