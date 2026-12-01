@@ -204,8 +204,9 @@ it onto the mesh. Upstream TRELLIS.2 has a pipeline for this (`Trellis2Texturing
 fork's engine instead:
 - weight streaming and the memory pool, as in the normal mode;
 - a lean shape encoder (`shims/lean_encoder.py`): the same latent bit for bit (checked on 6 meshes,
-  `tests/stages/encoder_check.py`), 30–40% lower peak: the original keeps the neighbour maps of every resolution
-  level until the end and builds a zero-padded copy of its input for the skip connection;
+  `tests/stages/encoder_check.py`), 37–46% lower peak (face close-up 6.1 → 3.3 GiB): the original keeps the
+  neighbour maps of every resolution level until the end, builds a zero-padded copy of its input for the skip
+  connection and keeps its input next to the normalized copy;
 - the texture decoder gets its subdivision from the mesh's own voxels, so it decodes tile by tile like the normal
   mode's (shims/tiled_decoder.py);
 - this fork's export (face budget, meshoptimizer, normal map, hidden faces): on a remesh of the given surface by
@@ -216,19 +217,22 @@ fork's engine instead:
 photos, two character portraits including a face close-up), 200k faces, texture 2048, latent resolution 1024, on an
 RTX 3060 with the PyTorch allocator capped at 5.0 GiB (the 6 GB laptop's budget):
 
-| Mesh | Voxels | Upstream pipeline: reserved peak | This fork: device peak | Time upstream → here |
+| Mesh | Voxels | Upstream pipeline: GPU reserved peak | This fork: GPU reserved peak | Time upstream → here |
 |---|---|---|---|---|
-| shoe | 2.2M | 3.8 GiB | 3.1 GiB | 52 → 50 s |
-| product photo 1 | 3.8M | 5.9 GiB | 3.5 GiB | 104 → 73 s |
-| portrait (braids) | 4.4M | 7.0 GiB | 3.6 GiB | 108 → 91 s |
-| product photo 2 | 6.0M | 9.4 GiB | 3.9 GiB | 161 → 128 s |
-| bonsai | 6.7M | 9.7 GiB | 4.1 GiB | 140 → 143 s |
-| face close-up | 7.6M | 7.3 GiB | 4.7 GiB | 131 → 121 s |
+| shoe | 2.2M | 3.8 GiB | 3.0 GiB | 52 → 50 s |
+| product photo 1 | 3.8M | 5.9 GiB | 3.3 GiB | 104 → 73 s |
+| portrait (braids) | 4.4M | 7.0 GiB | 3.5 GiB | 108 → 91 s |
+| product photo 2 | 6.0M | 9.4 GiB | 3.8 GiB | 161 → 126 s |
+| bonsai | 6.7M | 9.7 GiB | 3.9 GiB | 140 → 141 s |
+| face close-up | 7.6M | 7.3 GiB | 4.1 GiB | 131 → 121 s |
 
+Reserved peak: PyTorch's caching allocator (the budget the 6 GB cap enforces); the device peak adds the CUDA
+context, 0.15–0.3 GiB more here. On the 6 GB laptop under native Windows (earlier encoder build) the face
+close-up stayed within the cap, with the reprojection, in 247 s.
 Upstream's times come from other RTX 3060 machines (the same meshes and settings), so they compare only roughly.
-Process RAM 4.4–5.3 GiB. The textures look the same as upstream's from four sides. The device peak grows with the
-number of voxels the mesh covers at resolution 1024 (the encoder's first level); a mesh much denser than the face
-close-up may not fit 6 GB (use latent resolution 512).
+Process RAM 4.4–5.3 GiB. The textures look the same as upstream's from four sides. The peak grows with the number of
+voxels the mesh covers at resolution 1024 (the encoder's first level); a mesh much denser than the face close-up
+may not fit 6 GB (use latent resolution 512).
 
 It needs TRELLIS.2's shape encoder: `python download_models.py --pipelines 1024_cascade --with-shape-encoder`
 (0.7 GB; latent resolution 1024 uses the 1024 or 1024_cascade texture model, 512 the 512 one).
@@ -864,7 +868,8 @@ own license). This is not legal advice: check for your own use case. Model weigh
   is what grows with the object now.
 - `1536_cascade` untested. No preview/video rendering (nvdiffrec not included).
 - Staged mode: the texture stage on external meshes and the photo reprojection are measured on an RTX 3060 with a
-  5.0 GiB allocator cap; the Radeon 780M and the 6 GB laptop are not yet. The photo reprojection is verified on
+  5.0 GiB allocator cap (6 cases) and checked on the 6 GB laptop under native Windows (staged = normal mode byte for
+  byte; the face close-up with reprojection within the cap); the Radeon 780M is not yet. The photo reprojection is verified on
   three portraits and earlier, as a prototype, on 24 characters and 4 objects: it can make a face worse where the
   mesh's face differs much from the photo's, and it bakes the photo's lighting into the texture.
 - `--remesh-project` is verified on three objects at `512` on an RTX 3060 (CUDA) only.
