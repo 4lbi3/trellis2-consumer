@@ -75,5 +75,6 @@ settings of the fork (`garbage_collection_threshold:0.8,max_split_size_mb:256`, 
 | braids bust | 124.4 s | 46.5 s | 76.8 s | 4.37 GiB | 4.34 GiB | 3.08 GiB | 1,966,782 (1,984,492) |
 
 Cross-platform: Windows and Linux CUDA builds are not bit-identical either; the braids bust differs by 0.9% in face
-count, the expected fp16 drift (the network and the code are the same). Process RSS on the laptop is still to be
-measured (the first probe reported 0: fixed in `tests/triposg/laptop/run_laptop.py`).
+count, the expected fp16 drift (the network and the code are the same). Process RSS peak on the laptop: 2.33 GiB
+(face close-up, rerun with commit 4616cdb: 144 s, same device peaks, same 3,917,950 faces as the first run, so the
+result is deterministic on Windows too).
