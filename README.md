@@ -181,6 +181,9 @@ The engine is loaded once with all downloaded pipeline types: with streaming, id
 the server does no preview rendering; gallery thumbnails are rendered on the CPU. One generation runs
 at a time; further requests wait in a queue. Jobs are saved in `outputs/app/<timestamp>/`
 (input, background-removed image, GLB, report, thumbnail). Gradio usage statistics are disabled.
+The API (the "Use via API" link) follows the page: `/open_job` is gone with the list of jobs (History replaces it), and
+`/start_shape` and `/start_texture` work on the cut-out and the mesh that the session uses, which are no longer parameters
+(`tests/stages/ui_smoke.py` is an example).
 Without `--auth`, anyone who can reach the port can generate: bind to `0.0.0.0` only on trusted networks.
 
 ## Staged mode
