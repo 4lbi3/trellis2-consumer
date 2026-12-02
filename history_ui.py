@@ -10,7 +10,7 @@ from pathlib import Path
 import gradio as gr
 
 from stages.artifacts import read_meta, shape_preview, thumbnail
-from staged_ui import caption, headline
+from staged_ui import caption, generated, headline
 
 KINDS = (("Textured models", "texture"), ("Shapes", "shape"), ("Cut-outs", "background"))
 CSS = """
@@ -89,6 +89,11 @@ class Library:
             path.parent.name if path.name == "model.glb" else path.stem
         return str(self.glb_thumbnail(path)), f"{made} · {when(path)}"
 
+    def opens(self, path, folder):
+        """What the Staged tab opens for a result: its folder, the job of a TRELLIS.2 run of Generate, or None."""
+        job = Path(path).resolve().parent
+        return folder or (job if job.parent in self.roots and generated(job) else None)
+
     def input_of(self, path, folder):
         """The photo a result comes from, when it is known."""
         for job in ([folder.parents[1]] if folder is not None else []) + [Path(path).parent]:
@@ -118,10 +123,13 @@ def build_history_tab(library, staged, summary):
             report = find_report(path)
             text = summary(report) if report else ""
         file = folder / "mesh.glb" if kind == "shape" else path
+        target = library.opens(path, folder)
+        if folder is None and target is not None:
+            text += "\n\nOpens in the Staged tab with these settings; its shape is made again there, from the photo."
         text += f"\n\n`{file}` · {file.stat().st_size / 2**20:.1f} MiB"
         mesh = None if kind == "background" else shape_preview(folder) if kind == "shape" else str(path)
         return (str(path) if kind == "background" else None, mesh, str(file), text, library.input_of(path, folder),
-                gr.update(interactive=folder is not None), str(folder) if folder is not None else None)
+                gr.update(interactive=target is not None), str(target) if target is not None else None)
 
     def clear():
         return None, None, None, "", None, gr.update(interactive=False), None
@@ -156,7 +164,7 @@ def build_history_tab(library, staged, summary):
     # the Staged tab is opened first, then filled: Gradio 6.15 misbehaves when a tab never opened gets updates
     # (an event without a function on the server starts no chain, hence the empty one)
     opened = go.click(lambda: None, None, None, js=click_tab("Staged"), **quiet)
-    staged.open_result(opened.then, chosen, kind)
+    staged.open_result(opened.then, chosen)
     return lambda event: event(scan, [kind], [gallery, rows, count], api_name=False)
 
 
