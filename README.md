@@ -314,7 +314,7 @@ registered here (its shape, then TRELLIS.2's texture).
 | `patches/trellis2-09` | texels outside the UV charts filled on the GPU instead of OpenCV's Telea inpainting | export time (below) |
 | `patches/cumesh-05`, `trellis2-10` | one-sided remesh (`--one-sided-remesh`): no inner surface inside thick parts | face budget (below) |
 | `patches/cumesh-06` | remesh projection (`--remesh-project`) that never flips or collapses a face | accuracy (below) |
-| `patches/flexgemm-02`, `engine.write_glb` | fixed launch configuration of the texture-bake kernel; textures encoded in parallel | export time, identical output (below) |
+| `patches/flexgemm-02`, `engine.write_glb` | fixed launch configuration of the texture-bake kernel; textures encoded in parallel, normal map lossless | export time, identical output except the normal map (below) |
 | `patches/flexgemm-03` | fixed launch configuration of the sparse convolutions, no autotuning and no autotune cache | same output on every install, no tuning wait on first use (below) |
 | `patches/trellis2-19` | normal-map normals of the full-resolution mesh that do not depend on the winding of its faces | fewer pits and speckles in the normal map (below) |
 | `patches/cumesh-07`, `trellis2-11` | deterministic export: the same state gives the same GLB, byte for byte | reproducibility (below) |
@@ -604,7 +604,18 @@ same frame). It adds 2–3 seconds to the export.
   (CPU, seconds) flips half of the faces of two meshes at random and checks that the baked normals stay the same.
 - A pair of boots at `512`: generation 4:28 (the same image at `1024` took 40 minutes), export ~20 s.
   At 20k faces with the normal map, seams, wrinkles and laces are sharper than at 100k faces without
-  it, in a 2.4 MB GLB.
+  it, in a 2.4 MB GLB (measured with the normal map still lossy).
+- The normal map is stored as lossless WebP (`engine.write_glb`); base color and metallic-roughness stay lossy.
+  Lossy WebP halves the chroma resolution, and a normal map's channels are a direction, not a color: at texture
+  1024 it turned the normals by 1.7°, 3.0° and 21.6° on average on the three objects below, with visible smudges on smooth
+  surfaces; now the pixels read back are identical. The file is larger and takes longer to write (RTX 3060, 200k
+  faces, the bake of `patches/trellis2-19`, median of three exports, lossy → lossless):
+
+  | object | GLB at 1024 | write at 1024 | GLB at 2048 | write at 2048 |
+  |---|---|---|---|---|
+  | bronze cat, `512` | 8.6 → 9.5 MB | 0.33 → 0.78 s | 9.3 → 11.9 MB | 0.76 → 2.28 s |
+  | metal object, `512` | 8.2 → 9.4 MB | 0.37 → 0.77 s | 9.2 → 13.4 MB | 0.80 → 2.44 s |
+  | bonsai, `1024` | 17.7 → 19.8 MB | 0.63 → 0.62 s | 20.8 → 29.3 MB | 1.97 → 2.51 s |
 
 ### Low face budgets: meshoptimizer
 
@@ -825,7 +836,9 @@ Two more savings with byte-identical output (RTX 3060, `512`, 200k faces, textur
   bit-identical results. The autotune cache also stopped growing by one entry per export (since
   `patches/flexgemm-03` there is no autotune cache);
 - the WebP textures (base color, metallic-roughness, normal map) are encoded in parallel before trimesh
-  writes the GLB (`engine.write_glb`), with the same PIL call: 0.45–0.6 → 0.36–0.41 s.
+  writes the GLB (`engine.write_glb`): 0.45–0.6 → 0.36–0.41 s, measured when all three were lossy. Base color
+  and metallic-roughness still use the same PIL call as trimesh (same bytes); the normal map is now lossless, a
+  deliberate change of the output (see "Low-poly output with a normal map").
 
 Checked end to end: with the simplification replayed (it is not deterministic) and the vertex normals and
 tangents accumulated in float64 (CuMesh and `to_glb` sum them with float atomics, whose order changes

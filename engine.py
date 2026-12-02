@@ -380,7 +380,8 @@ class Timer:
 
 def write_glb(mesh, path):
     """trimesh's GLB export, with the textures encoded to WebP in parallel threads beforehand (the same
-    PIL call trimesh makes, so the file is byte-identical); one texture after the other took ~0.4 s."""
+    PIL call trimesh makes, so the same bytes); one texture after the other took ~0.4 s. Only the normal
+    map is lossless: lossy WebP halves the chroma resolution, and its channels are a direction, not a color."""
     from concurrent.futures import ThreadPoolExecutor
     from io import BytesIO
     import trimesh.exchange.gltf as gltf
@@ -390,9 +391,11 @@ def write_glb(mesh, path):
               ("baseColorTexture", "metallicRoughnessTexture", "normalTexture", "emissiveTexture", "occlusionTexture")]
     images = [im for im in images if hasattr(im, "format")]
 
+    normal_options = {"lossless": True, "quality": 50}  # here quality is the effort: the pixels are exact at any value
+
     def encode(im):
         with BytesIO() as f:
-            im.save(f, format="WEBP")
+            im.save(f, format="WEBP", **(normal_options if im is getattr(material, "normalTexture", None) else {}))
             return f.getvalue()
 
     with ThreadPoolExecutor(max(len(images), 1)) as pool:
