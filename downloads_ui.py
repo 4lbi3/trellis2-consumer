@@ -66,7 +66,11 @@ class Models:
         if not all(hasattr(s, "status") for s in specs):
             return None
         from model_weights import plan
-        p = plan(specs, extra)
+        from stages.registry import options_with_defaults
+        options = {}                              # with the defaults: they decide which weights a run reads
+        for s in specs:                           # one call for the whole run, so that it names one pipeline
+            options.setdefault(s.key, {}).update(options_with_defaults(s, (extra or {}).get(s.key) or {}))
+        p = plan(specs, options)
         return p if p.missing else None
 
     def fetch(self, items, cancel):
