@@ -26,8 +26,8 @@ index 9595209..1e7c279 100644
 +# Sparse convolutions: one fixed launch configuration per platform, no autotuning (patches/flexgemm-03).
 +# Autotuning timed every configuration above for each new shape (50-110 s on the first object of an
 +# install, and again on objects of new sizes) and gained ~1% at best; its choice follows the timing
-+# noise, so two installs on the same GPU picked differently and wrote different bytes (the block size
-+# sets the order of the fp16 sums). These are the configurations autotuning picked most often for the
++# noise, so two installs on the same GPU picked differently. The output bytes followed the split-K choice
++# (fixed to 1 in the forward passes), not the block sizes. These are the picks made most often for the
 +# TRELLIS.2 decoders: RTX 3060 (CUDA) and Radeon 780M (HIP). Platform-wide, also on the GPUs that
 +# have their own list above.
 +autotune_config = get_autotune_config(
