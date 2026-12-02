@@ -10,13 +10,16 @@ from pathlib import Path
 import gradio as gr
 
 from stages.artifacts import read_meta, shape_preview, thumbnail
-from staged_ui import caption, generated, headline
+from staged_ui import caption, clicked, generated, headline
 
 KINDS = (("Textured models", "texture"), ("Shapes", "shape"), ("Cut-outs", "background"))
 CSS = """
 .history-image, .history-mesh { display: none !important; }
 #history:has(#history-kind input[value="background"]:checked) .history-image,
 #history:not(:has(#history-kind input[value="background"]:checked)) .history-mesh { display: flex !important; }
+/* a new list keeps the frame at the old place in the page (Gradio does not send "nothing chosen"): only with details */
+#history:not(:has(.prose.stats p)) .catalogue button.thumbnail-item.selected {
+    border-color: var(--border-color-primary); }
 #history .catalogue .gallery-container, #history .catalogue .grid-wrap { max-height: 980px; }
 """
 
@@ -107,18 +110,26 @@ class Library:
 def build_history_tab(library, staged, summary):
     """`staged`: what build_staged_tab returned. `summary(report)`: a Generate report as Markdown. Returns the function
     that fills the tab on an event."""
-    def scan(kind, progress=gr.Progress()):
+    def scan(kind, shown, progress=gr.Progress()):
+        """The list of `kind` and its rows (a click is answered from them, not from what the page has chosen since), and
+        the result `shown` if it is still there, else nothing in the details."""
         items, rows = [], []
         for path, folder in progress.tqdm(library.find(kind), desc="Thumbnails"):
             try:
                 items.append(library.item(kind, path, folder))
-                rows.append([str(path), str(folder) if folder is not None else None])
+                rows.append([str(path), str(folder) if folder is not None else None, items[-1][1]])
             except Exception as e:
                 print(f"history: {path}: {type(e).__name__}: {e}")
-        return gr.update(value=items, selected_index=None), rows, f"{len(rows)} results."
+        place = next((i for i, row in enumerate(rows) if row[0] == shown), None)
+        return (gr.update(value=items, selected_index=place), {"kind": kind, "rows": rows}, f"{len(rows)} results.",
+                *(clear() if place is None else [gr.skip()] * len(details)))
 
-    def select(kind, rows, event: gr.SelectData):
-        path, folder = rows[event.index]
+    def select(listed, event: gr.SelectData):
+        kind, rows = listed["kind"], listed["rows"]
+        i = clicked(event, [row[2] for row in rows])
+        if i is None:                          # of a list that is no longer there
+            return [gr.skip()] * len(details)
+        path, folder, _ = rows[i]
         path, folder = Path(path), Path(folder) if folder else None
         text = headline(read_meta(folder)) if folder is not None else ""
         if folder is None and kind == "texture":
@@ -131,13 +142,13 @@ def build_history_tab(library, staged, summary):
         text += f"\n\n`{file}` · {file.stat().st_size / 2**20:.1f} MiB"
         mesh = None if kind == "background" else shape_preview(folder) if kind == "shape" else str(path)
         return (str(path) if kind == "background" else None, mesh, str(file), text, library.input_of(path, folder),
-                gr.update(interactive=target is not None), str(target) if target is not None else None)
+                gr.update(interactive=target is not None), str(target) if target is not None else None, str(path))
 
     def clear():
-        return None, None, None, "", None, gr.update(interactive=False), None
+        return None, None, None, "", None, gr.update(interactive=False), None, None
 
     with gr.Column(elem_id="history"):
-        rows, chosen = gr.State([]), gr.State(None)
+        listed, chosen, shown = gr.State({"kind": "texture", "rows": []}), gr.State(None), gr.State(None)
         with gr.Row(equal_height=False):
             kind = gr.Radio(list(KINDS), value="texture", show_label=False, container=False, elem_id="history-kind")
             count = gr.Markdown()
@@ -159,17 +170,19 @@ def build_history_tab(library, staged, summary):
                 h_input = gr.Image(label="Made from", height=200, interactive=False, buttons=[])
 
     quiet = dict(api_name=False, show_progress="hidden")
-    details = [h_image, h_mesh, h_file, h_info, h_input, go, chosen]
-    kind.change(clear, None, details, **quiet).then(scan, [kind], [gallery, rows, count], api_name=False)
-    again.click(scan, [kind], [gallery, rows, count], api_name=False)
+    details = [h_image, h_mesh, h_file, h_info, h_input, go, chosen, shown]
+    turn = dict(concurrency_id="history", concurrency_limit=1)        # answered in the order they arrive
+    filled = dict(inputs=[kind, shown], outputs=[gallery, listed, count] + details, api_name=False, **turn)
+    kind.change(clear, None, details, **turn, **quiet).then(scan, **filled)
+    again.click(scan, **filled)
     # "multiple": with the default a click made while the one before is being answered is lost ("always_last" repeats
     # the data of the first), and the page would show and open another result than the one framed
-    gallery.select(select, [kind, rows], details, trigger_mode="multiple", **quiet)
+    gallery.select(select, [listed], details, trigger_mode="multiple", **turn, **quiet)
     # the Staged tab is opened first, then filled: Gradio 6.15 misbehaves when a tab never opened gets updates
     # (an event without a function on the server starts no chain, hence the empty one)
     opened = go.click(lambda: None, None, None, js=click_tab("Staged"), **quiet)
     staged.open_result(opened.then, chosen)
-    return lambda event: event(scan, [kind], [gallery, rows, count], api_name=False)
+    return lambda event: event(scan, **filled)
 
 
 def click_tab(name):

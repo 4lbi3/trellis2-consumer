@@ -113,6 +113,13 @@ def caption(folder):
     return " · ".join(bits)
 
 
+def clicked(event, captions):
+    """The index of the picture of a gallery's click, None when the list has changed since the page sent it: the click
+    names another caption than the one now at that place."""
+    i, value = event.index, event.value if isinstance(event.value, dict) else {}
+    return i if isinstance(i, int) and 0 <= i < len(captions) and value.get("caption") == captions[i] else None
+
+
 def _short(folder):
     """Model and seed only, for the cards."""
     meta = read_meta(folder)
@@ -307,7 +314,7 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
         items = [(thumbnail(f) or Image.new("RGB", (64, 64), (60, 60, 60)),
                   caption(f) + (f" · {tag}" if f == used else "")) for f in folders]
         chosen = folders.index(shown_folder) if shown_folder in folders else None
-        return gr.update(value=items, selected_index=chosen), folders
+        return gr.update(value=items, selected_index=chosen), [[f, text] for f, (_, text) in zip(folders, items)]
 
     def view_background(folder):
         meta = read_meta(folder) if folder else {}
@@ -596,8 +603,9 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
 
     def pick(view):
         """A click on a catalogue's picture: shows that result; the next phase keeps the one it uses."""
-        def chosen(folders, event: gr.SelectData):
-            return view(folders[event.index])
+        def chosen(items, event: gr.SelectData):
+            i = clicked(event, [text for _, text in items])
+            return {job_path: gr.skip()} if i is None else view(items[i][0])
         return chosen
 
     bg_keys = {s.key for s in bg_specs}
@@ -639,7 +647,7 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
     bg_shown, sh_shown, tx_shown = gr.State(None), gr.State(None), gr.State(None)      # the result in the viewer
     bg_used, sh_used = gr.State(None), gr.State(None)                                  # what the next phase works on
     sh_applied = gr.State(shape_default)                                               # whose settings the shape has
-    bg_items, sh_items, tx_items = gr.State([]), gr.State([]), gr.State([])            # folders of the catalogues
+    bg_items, sh_items, tx_items = gr.State([]), gr.State([]), gr.State([])         # [folder, caption] of the pictures
     bg_req, sh_req, up_req, tx_req = (gr.Textbox(visible=False) for _ in range(4))     # what the run sent works on
     landing = gr.Textbox(visible=False)                                                # phase of a result of History
     bg_card, sh_card, tx_card = (gr.HTML(elem_classes="phase-card") for _ in range(3))
@@ -788,13 +796,17 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
         """Browser side: a click on that phase's card."""
         return f"""() => document.querySelector('#phases input[value="{phase}"]').click()"""
 
-    each = dict(trigger_mode="multiple")       # a choice made while the one before is being answered counts
-    bg_gallery.select(pick(view_background), [bg_items], of_background, api_name=False, **each, **quiet)
-    sh_gallery.select(pick(view_shape), [sh_items], of_shape, api_name=False, **each, **quiet)
-    tx_gallery.select(pick(view_texture), [tx_items], of_texture, api_name=False, **each, **quiet)
-    bg_use.click(use_background, [job_path, bg_shown], to_shape, **quiet) \
+    # a choice made while the one before is being answered counts; the clicks on the catalogues and the buttons that use
+    # what they show are answered in the order they arrive
+    each = dict(trigger_mode="multiple")
+    turn = dict(concurrency_id="catalogues", concurrency_limit=1)
+    bg_gallery.select(pick(view_background), [bg_items], [job_path] + of_background, api_name=False, **each, **turn,
+                      **quiet)
+    sh_gallery.select(pick(view_shape), [sh_items], [job_path] + of_shape, api_name=False, **each, **turn, **quiet)
+    tx_gallery.select(pick(view_texture), [tx_items], [job_path] + of_texture, api_name=False, **each, **turn, **quiet)
+    bg_use.click(use_background, [job_path, bg_shown], to_shape, **turn, **quiet) \
         .success(None, None, None, js=open_phase("shape"), api_name=False)
-    used = sh_use.click(use_shape, [job_path, sh_shown], to_texture, **quiet)
+    used = sh_use.click(use_shape, [job_path, sh_shown], to_texture, **turn, **quiet)
     follow(used)
     used.success(None, None, None, js=open_phase("texture"), api_name=False)
 
@@ -852,7 +864,7 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
 
     def open_from(event, folder):
         """On `event`, with the tab open: the result (or the job of Generate) in the State `folder`, in its phase."""
-        event(open_result, [folder], restored, api_name=False) \
+        event(open_result, [folder], restored, api_name=False, concurrency_id="history", concurrency_limit=1) \
             .success(None, [landing], None, api_name=False,
                      js="""k => { document.querySelector(`#phases input[value="${k}"]`).click(); }""")
     return SimpleNamespace(opened=opened, project=project, open_result=open_from)
