@@ -9,7 +9,9 @@ import base64
 import io
 import json
 import random
+from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import gradio as gr
 from PIL import Image
@@ -71,8 +73,8 @@ TEXTURE_FIELDS = ("steps", "texture_size", "faces", "simplifier", "normal_map", 
 
 def recommended_texture(registry, texturer, shape_model):
     """The recommended texture and export settings for `texturer` on a mesh of `shape_model` (both registry keys; the
-    second may be None or not a model, e.g. an external mesh): those of the texturer, and "remove transparent backdrops" of
-    the model that made the mesh. The one source of Generate and of the Staged tab."""
+    second may be None or not a model, e.g. an external mesh): those of the texturer, and "remove transparent backdrops"
+    of the model that made the mesh. The one source of Generate and of the Staged tab."""
     shape = registry.specs["shape"].get(shape_model)
     values = {name: registry.get("texture", texturer).recommended.get(name, gr.skip()) for name in TEXTURE_FIELDS}
     return {**values, "alpha_mask": shape.export_defaults.get("alpha_mask", False) if shape else False}
@@ -82,7 +84,7 @@ def _faces(n):
     return f"{n / 1e6:.2f}M faces" if n >= 1e5 else f"{n} faces"
 
 
-def _caption(folder):
+def caption(folder):
     """A result in a few words: model, seed, faces."""
     meta = read_meta(folder)
     p = meta.get("params") or {}
@@ -106,7 +108,7 @@ def _short(folder):
         + (f", seed {seed}" if seed is not None else "")
 
 
-def _headline(meta):
+def headline(meta):
     """What a result is, in full: model, seconds, peaks, warnings, parameters used."""
     if not meta:
         return ""
@@ -187,13 +189,20 @@ class OptionPanel:
         declared = {(spec.key, o.name): o.default for spec in self.specs for o in spec.options}
         return [gr.update(value=declared[k, name]) if k == key else gr.skip() for k, name, _ in self.slots]
 
+    def saved(self, key, extra):
+        """The same with the values of a saved result over the declared ones."""
+        return [gr.update(value=extra[name]) if k == key and name in extra else update
+                for (k, name, _), update in zip(self.slots, self.defaults(key))]
+
     def show(self, key):
         """The sheet's content that shows the options of the model `key`."""
         return f"<style>#staged .options-{self.stage}-{key} {{ display: flex !important; }}</style>"
 
 
-def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready):
+def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, other_roots=()):
+    """`other_roots`: more folders whose jobs can be opened here (Generate's, with the same layout for some models)."""
     jobs_root = Path(jobs_root)
+    roots = [jobs_root.resolve()] + [Path(r).resolve() for r in other_roots]
     jobs_root.mkdir(parents=True, exist_ok=True)
     bg_specs = registry.list("background", only_available=False)
     shape_specs = registry.list("shape", only_available=False)
@@ -264,10 +273,15 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready):
     def job_of(path):
         return Job(path, registry, runtime) if path else None
 
-    def list_jobs():
-        jobs = sorted((p for p in jobs_root.iterdir() if (p / "input.png").exists()), key=lambda p: p.name,
-                      reverse=True)
-        return [(p.name, str(p)) for p in jobs]
+    def title(path):
+        """The open job by its day and hour (the name of its folder), or that there is none."""
+        if not path:
+            return "**No job open.** The first run on an image creates it."
+        try:
+            made = datetime.strptime(Path(path).name[:15], "%Y%m%d-%H%M%S").strftime("%d %b, %H:%M:%S").lstrip("0")
+        except ValueError:
+            made = Path(path).name
+        return f"**Open job:** {made}"
 
     # ------------------------------------------------------------------ what the page shows
     # Every phase has the result shown (its catalogue's choice) and the one the next phase uses; a new result is both.
@@ -278,25 +292,25 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready):
         job = job_of(path)
         folders = [str(f) for f in job.artifacts(stage)] if job else []
         items = [(thumbnail(f) or Image.new("RGB", (64, 64), (60, 60, 60)),
-                  _caption(f) + (f" · {tag}" if f == used else "")) for f in folders]
+                  caption(f) + (f" · {tag}" if f == used else "")) for f in folders]
         chosen = folders.index(shown_folder) if shown_folder in folders else None
         return gr.update(value=items, selected_index=chosen), folders
 
     def view_background(folder):
         meta = read_meta(folder) if folder else {}
         return {bg_shown: folder, bg_view: str(Path(folder) / "rgba.png") if folder else None,
-                bg_info: _headline(meta), bg_stats: _table(meta), bg_use: gr.update(interactive=bool(folder))}
+                bg_info: headline(meta), bg_stats: _table(meta), bg_use: gr.update(interactive=bool(folder))}
 
     def view_shape(folder):
         meta = read_meta(folder) if folder else {}
         return {sh_shown: folder, sh_view: shape_preview(folder) if folder else None,
-                sh_info: _headline(meta), sh_stats: _table(meta), sh_use: gr.update(interactive=bool(folder))}
+                sh_info: headline(meta), sh_stats: _table(meta), sh_use: gr.update(interactive=bool(folder))}
 
     def view_texture(folder):
         if not folder:
             return {tx_shown: None, tx_view: None, tx_file: None, tx_info: "", tx_stats: _table({})}
         folder, meta = Path(folder), read_meta(folder)
-        glb, text = folder / "model.glb", _headline(meta)
+        glb, text = folder / "model.glb", headline(meta)
         post = folder / "post" / "reproject"
         if (post / "model.glb").exists():
             glb, done = post / "model.glb", read_meta(post)
@@ -310,7 +324,7 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready):
         gallery, folders = catalogue(path, "background", folder, folder, "used by Shape")
         return {bg_used: folder, bg_gallery: gallery, bg_items: folders,
                 sh_input: str(Path(folder) / "rgba.png") if folder else None,
-                sh_from: _caption(folder) if folder else "Remove the background first.",
+                sh_from: caption(folder) if folder else "Remove the background first.",
                 bg_card: _card("background", folder, _short(folder) if folder else "Nothing yet")}
 
     def use_shape(path, folder):
@@ -319,7 +333,7 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready):
         n = len(folders)
         return {sh_used: folder, sh_gallery: gallery, sh_items: folders,
                 tx_input: shape_preview(folder) if folder else None,
-                tx_from: _caption(folder) if folder else "Generate a shape first, or use an external mesh.",
+                tx_from: caption(folder) if folder else "Generate a shape first, or use an external mesh.",
                 tx_alpha: gr.update(value=job_of(path).export_default(folder, "alpha_mask", False)) if folder
                 else gr.skip(), **offer_texturers(folder),
                 sh_card: _card("shape", folder, f"{n} mesh{'es' if n > 1 else ''}" if n else "Nothing yet")}
@@ -329,12 +343,12 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready):
         return {tx_gallery: gallery, tx_items: folders,
                 tx_card: _card("texture", folder, _short(folder) if folder else "Nothing yet")}
 
-    def job_view(path, keep_image=False):
-        """The whole page for a job: the newest result of every phase, or all empty with path None. The run buttons work
-        again (a run in progress elsewhere goes on)."""
+    def job_view(path, keep_image=False, chosen=None):
+        """The whole page for a job: every phase's newest result (or that of `chosen`), all empty with path None. The
+        run buttons work again (a run in progress elsewhere goes on)."""
         job = job_of(path)
-        newest = {s: str(job.latest(s)) if job and job.latest(s) else None for s, _ in PHASES}
-        page = {job_path: path, jobs: gr.update(choices=list_jobs(), value=path),
+        newest = {s: str(job.latest(s)) if job and job.latest(s) else None for s, _ in PHASES} | (chosen or {})
+        page = {job_path: path, job_name: title(path),
                 new: gr.update(visible=job is not None), bg_run: gr.update(interactive=True),
                 sh_run: gr.update(interactive=True), tx_run: gr.update(interactive=True)}
         if not keep_image:
@@ -342,9 +356,6 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready):
         return {**page, **view_background(newest["background"]), **use_background(path, newest["background"]),
                 **view_shape(newest["shape"]), **use_shape(path, newest["shape"]),
                 **view_texture(newest["texture"]), **list_textures(path, newest["texture"])}
-
-    def refresh_jobs(path):
-        return gr.update(choices=list_jobs(), value=path)
 
     # ------------------------------------------------------------------ actions
     # A run is a chain: start_* (checks, creates the job if there is none, disables the button) -> run_* (the work, in
@@ -359,15 +370,64 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready):
     def of_request(text):
         path, source = json.loads(text)
         job = Path(path).resolve()
-        if job.parent != jobs_root.resolve() or (source and job not in Path(source).resolve().parents):
+        if job.parent not in roots or (source and job not in Path(source).resolve().parents):
             raise gr.Error("Not a job of this folder.")       # the text comes from the browser
         return path, source
 
     def new_job():
         return job_view(None)
 
-    def open_job(path):
-        return job_view(path)
+    def open_result(folder):
+        """A result of History: its job, with it shown, the results it was made from as the inputs before it, and the
+        settings of each."""
+        folder = Path(folder).resolve()
+        job, phase = folder.parents[1], folder.parent.name
+        if job.parent not in roots or phase not in dict(PHASES):
+            raise gr.Error("Not a result of a job.")
+        chosen = {phase: str(folder)}
+        if phase == "texture":
+            chosen["shape"] = before(job, folder, "parent")
+            chosen["background"] = before(job, folder, "background")
+        elif phase == "shape":
+            chosen["background"] = before(job, folder, "parent")
+        chosen = {k: v for k, v in chosen.items() if v}
+        page = job_view(str(job), chosen=chosen)
+        return {**page, **settings({**{s: page[c] for s, c in (("background", bg_used), ("shape", sh_used),
+                                                               ("texture", tx_shown))}})}
+
+    def before(job, folder, name):
+        """The folder of the result that `folder` was made from, as its meta.json names it."""
+        relative = read_meta(folder).get(name)
+        path = job / str(relative).replace("\\", "/") if relative else None      # a job made on Windows
+        return str(path) if path and (path / "meta.json").exists() else None
+
+    def settings(results):
+        """The settings that made the results {phase: folder}, as far as their models are registered here. The States
+        keep the recommended values from taking their place."""
+        page, meta = {}, {phase: read_meta(f) if f else {} for phase, f in results.items()}
+        params = {phase: m.get("params") or {} for phase, m in meta.items()}
+        if meta["background"].get("model") in registry.specs["background"]:
+            page[bg_model] = meta["background"]["model"]
+        key = meta["shape"].get("model")
+        if key in registry.specs["shape"]:
+            steps = params["shape"].get("steps") or registry.get("shape", key).recommended.get("steps", 0)
+            page.update({sh_model: key, sh_applied: key, sh_seed: params["shape"].get("seed", 42), sh_random: False,
+                         sh_steps: steps, shape_opts.sheet: shape_opts.show(key),
+                         **dict(zip(shape_opts.widgets, shape_opts.saved(key, params["shape"].get("extra") or {})))})
+        key, mesh, p = meta["texture"].get("model"), results["shape"], params["texture"]
+        entry = next((e for e, ways in texturers(mesh).items() if key in [w.key for w in ways.values()]), None)
+        if entry:
+            ways = texturers(mesh)[entry]
+            steps = p.get("steps") or (meta["texture"].get("info") or {}).get("steps") or 0
+            page.update({tx_model: entry, **choose_texturer(mesh, entry, way_of(ways, False).key != key),
+                         tx_applied: [key, steps], tx_seed: p.get("seed", 42), tx_steps: steps,
+                         **{c: p[name] for c, name in ((tx_size, "texture_size"), (tx_faces, "faces"),
+                                                       (tx_simpl, "simplifier"), (tx_normal, "normal_map"),
+                                                       (tx_hidden, "remove_hidden"), (tx_alpha, "alpha_mask"))
+                            if p.get(name) is not None},
+                         **dict(zip(tex_opts.widgets, tex_opts.saved(key, p.get("extra") or {}))),
+                         tx_reproj: (Path(results["texture"]) / "post" / "reproject" / "model.glb").exists()})
+        return page
 
     def detach_job(path):
         """The user changed or removed the input image: the open job belongs to the old one, so it is closed (it
@@ -403,13 +463,13 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready):
 
     def start_background(path, image):
         path = ensure_job(path, image)
-        return request(path), path, refresh_jobs(path), gr.update(visible=True), gr.update(interactive=False)
+        return request(path), path, title(path), gr.update(visible=True), gr.update(interactive=False)
 
     def start_upload(path, image, file):
         if file is None:
             raise gr.Error("Choose a mesh file (.glb, .obj, .ply).")
         path = ensure_job(path, image)
-        return request(path), path, refresh_jobs(path), gr.update(visible=True)
+        return request(path), path, title(path), gr.update(visible=True)
 
     def start_shape(path, background):
         if not path or not background:
@@ -511,13 +571,15 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready):
             options = tex_opts.defaults(key)
         return [values.get(name, gr.skip()) for name in TEXTURE_FIELDS + ("alpha_mask",)] + options + [[key, steps]]
 
-    def shape_changed(key):
+    def shape_changed(key, applied):
         """The shape model's options and recommended values, and its preferred background model pre-selected in phase 1
         (if listed)."""
+        if key == applied:                     # set by a result of History, with its own settings
+            return [gr.skip()] * (3 + len(shape_opts.slots)) + [key]
         pref = next((s.preferred_background for s in shape_specs if s.key == key), None)
         bg = gr.update(value=pref or bg_default) if (pref in bg_keys or not pref) \
             else gr.update()
-        return [bg, shape_opts.show(key)] + recommend_shape(key)
+        return [bg, shape_opts.show(key)] + recommend_shape(key) + [key]
 
     # ------------------------------------------------------------------ layout
 
@@ -525,12 +587,13 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready):
     bg_result, sh_result, tx_result = gr.State(None), gr.State(None), gr.State(None)   # last finished run per phase
     bg_shown, sh_shown, tx_shown = gr.State(None), gr.State(None), gr.State(None)      # the result in the viewer
     bg_used, sh_used = gr.State(None), gr.State(None)                                  # what the next phase works on
+    sh_applied = gr.State(shape_default)                                               # whose settings the shape has
     bg_items, sh_items, tx_items = gr.State([]), gr.State([]), gr.State([])            # folders of the catalogues
     bg_req, sh_req, up_req, tx_req = (gr.Textbox(visible=False) for _ in range(4))     # what the run sent works on
     bg_card, sh_card, tx_card = (gr.HTML(elem_classes="phase-card") for _ in range(3))
     with gr.Row(equal_height=False):
-        gr.Markdown("Each phase saves its result: stop, look, change model and continue from any phase.")
-        jobs = gr.Dropdown(list_jobs(), label="Open a job", value=None)
+        job_name = gr.Markdown(title(None))
+        project = gr.Button("Open project", scale=0)          # the History tab (app.py)
         new = gr.Button("New job", visible=False, scale=0)    # only with a job open: the first run creates the job
 
     def recommended_note(more=""):
@@ -603,11 +666,10 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready):
                     tx_key = gr.Textbox(way_of(texturers(None)[first], False).key, visible=False)    # the one that runs
                     tx_way = gr.Markdown(elem_classes="dl-note")
                     tx_note = gr.Markdown(notes, elem_classes="dl-note")
-                    with gr.Row():
-                        tx_seed = gr.Number(value=42, precision=0, label="Seed", minimum=0, maximum=MAX_SEED,
-                                            info="Native: same seed as the shape = the normal mode's result")
-                        tx_steps = gr.Slider(0, 100, value=start.get("steps", 0), step=1,
-                                             label="Sampling steps (0 = default)")
+                    tx_seed = gr.Number(value=42, precision=0, label="Seed", minimum=0, maximum=MAX_SEED,
+                                        info="Native: same seed as the shape = the normal mode's result")
+                    tx_steps = gr.Slider(0, 100, value=start.get("steps", 0), step=1,
+                                         label="Sampling steps (0 = default)")
                     tx_size = gr.Radio([1024, 2048, 4096], value=start.get("texture_size", 2048), label="Texture size")
                     tx_faces = gr.Slider(5_000, 1_000_000, value=start.get("faces", 500_000), step=5_000,
                                          label="Target faces")
@@ -656,7 +718,7 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready):
     way = [tx_key, tx_way, tx_again, tex_opts.sheet]
     to_texture = [sh_used, sh_gallery, sh_items, tx_input, tx_from, tx_alpha, sh_card, tx_model, tx_note] + way
     textures = [tx_gallery, tx_items, tx_card]
-    tab = [job_path, jobs, new, image, bg_run, sh_run, tx_run] + of_background + to_shape + of_shape + to_texture \
+    tab = [job_path, job_name, new, image, bg_run, sh_run, tx_run] + of_background + to_shape + of_shape + to_texture \
         + of_texture + textures
     values = [tx_steps, tx_size, tx_faces, tx_simpl, tx_normal, tx_hidden, tx_alpha] + tex_opts.widgets + [tx_applied]
 
@@ -665,7 +727,6 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready):
         event.success(recommend_texture, [sh_used, tx_key, tx_applied], values, api_name=False, **quiet)
 
     follow(new.click(new_job, None, tab))
-    follow(jobs.input(open_job, [jobs], tab))
     follow(gr.on([image.input, image.clear], detach_job, [job_path], tab, queue=False))
 
     def open_phase(phase):
@@ -696,18 +757,18 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready):
         return events
 
     window.guard(bg_run, need_background, [job_path, image, bg_model], chain(
-        bg_run, start_background, ([job_path, image], [bg_req, job_path, jobs, new, bg_run]),
+        bg_run, start_background, ([job_path, image], [bg_req, job_path, job_name, new, bg_run]),
         run_background, ([bg_req, bg_model], [bg_result]), bg_view,
         finish_background, ([job_path, bg_result], [job_path] + of_background + to_shape)), shown)
 
-    sh_model.change(shape_changed, [sh_model],
-                    [bg_model, shape_opts.sheet, sh_steps] + shape_opts.widgets)
+    sh_model.change(shape_changed, [sh_model, sh_applied],
+                    [bg_model, shape_opts.sheet, sh_steps] + shape_opts.widgets + [sh_applied], **quiet)
     sh_again.click(recommend_shape, [sh_model], [sh_steps] + shape_opts.widgets, api_name=False, **quiet)
     window.guard(sh_run, need_shape, [job_path, bg_used, sh_model], chain(
         sh_run, start_shape, ([job_path, bg_used], [sh_req, sh_run]),
         run_shape, ([sh_req, sh_model, sh_seed, sh_random, sh_steps] + shape_opts.widgets, [sh_result]), sh_view,
         finish_shape, ([job_path, sh_result], [job_path, sh_seed] + of_shape + to_texture), follow), shown)
-    start = sh_upload.upload(start_upload, [job_path, image, sh_upload], [up_req, job_path, jobs, new], **quiet)
+    start = sh_upload.upload(start_upload, [job_path, image, sh_upload], [up_req, job_path, job_name, new], **quiet)
     run = start.success(upload_mesh, [up_req, sh_upload], [sh_result], show_progress_on=[tx_input], **gpu)
     follow(run.success(finish_shape, [job_path, sh_result], [job_path, sh_seed] + of_shape + to_texture,
                        api_name="finish_upload", **quiet))
@@ -725,8 +786,17 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready):
         finish_texture, ([job_path, tx_result], [job_path] + of_texture + textures)), shown)
 
     def opened(event):
-        """The lists were made when the server started: on `event` (the tab is opened) they are as the disk is now."""
-        event(lambda: gr.update(choices=list_jobs()), None, [jobs], api_name=False, **quiet)
+        """The menus were made when the server started: on `event` (the tab is opened) they are as the disk is now."""
         event(texturer_labels, [sh_used], [tx_model], api_name=False, **quiet)
         refresh(event, shown)
-    return opened
+
+    restored = list(dict.fromkeys(
+        tab + [bg_model, sh_model, sh_applied, sh_seed, sh_random, sh_steps, shape_opts.sheet, tx_model, tx_seed,
+               tx_reproj] + shape_opts.widgets + way + values))
+
+    def open_from(event, folder, kind):
+        """On `event`, with the tab open: the result in the State `folder`, in the phase that the Radio `kind` names."""
+        event(open_result, [folder], restored, api_name=False) \
+            .success(None, [kind], None, api_name=False,
+                     js="""k => { document.querySelector(`#phases input[value="${k}"]`).click(); }""")
+    return SimpleNamespace(opened=opened, project=project, open_result=open_from)

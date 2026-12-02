@@ -1,7 +1,7 @@
 """Web UI for TRELLIS.2 on consumer GPUs: generate GLBs from images and browse every GLB produced.
 
 Tabs: Generate (the normal mode: image -> GLB in one go), Staged (background removal -> shape -> texture, a model per
-stage and every result saved, staged_ui.py) and Gallery.
+stage and every result saved, staged_ui.py) and History (every result on disk, history_ui.py).
 
 Built on engine.py (weight streaming, BiRefNet, per-pipeline model selection). The 3D viewer renders
 in the browser of whoever is looking, so the server does no preview rendering; gallery thumbnails
@@ -18,7 +18,6 @@ import os
 os.environ.setdefault("GRADIO_ANALYTICS_ENABLED", "False")  # no usage statistics sent to Gradio
 
 import argparse
-import hashlib
 import json
 import random
 import time
@@ -28,6 +27,7 @@ from pathlib import Path
 import gradio as gr
 
 import downloads_ui
+import history_ui
 import staged_ui
 from engine import MESHOPT_MAX_FACES, ROOT, Engine, Timer, available_pipelines
 from model_weights import missing, pipeline_keys
@@ -182,59 +182,6 @@ def summary(report):
     return "\n".join(lines)
 
 
-# ----------------------------------------------------------------------------- gallery
-
-def find_report(glb):
-    for cand in (glb.with_suffix(".json"), glb.parent / "report.json"):
-        if cand.exists():
-            try:
-                return json.loads(cand.read_text())
-            except Exception:
-                pass
-    return None
-
-
-def thumb_for(glb):
-    own = glb.parent / "thumbnail.png"
-    if glb.name == "model.glb" and own.exists():
-        return own
-    key = hashlib.sha1(f"{glb.resolve()}:{glb.stat().st_mtime_ns}".encode()).hexdigest()[:20]
-    cached = THUMBS / f"{key}.png"
-    if not cached.exists():
-        from preview_glb import thumbnail
-        THUMBS.mkdir(parents=True, exist_ok=True)
-        thumbnail(glb, cached)
-    return cached
-
-
-def make_gallery(dirs):
-    def scan(progress=gr.Progress()):
-        # staged jobs: the untextured shapes (shape/*) are intermediates, not models to browse
-        glbs = sorted({p.resolve() for d in dirs for p in Path(d).rglob("*.glb") if p.parent.parent.name != "shape"},
-                      key=lambda p: p.stat().st_mtime, reverse=True)
-        items, paths = [], []
-        for glb in progress.tqdm(glbs, desc="Thumbnails"):
-            try:
-                thumb = thumb_for(glb)
-            except Exception as e:
-                print(f"thumbnail failed for {glb}: {e}")
-                continue
-            label = glb.parent.name if glb.name == "model.glb" else glb.stem
-            items.append((str(thumb), f"{label} · {glb.stat().st_size / 2**20:.0f} MiB"))
-            paths.append(str(glb))
-        return items, paths, f"{len(paths)} models found."
-
-    def select(paths, evt: gr.SelectData):
-        glb = Path(paths[evt.index])
-        when = datetime.fromtimestamp(glb.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
-        report = find_report(glb)
-        info = f"`{glb}`\n\n{when} · {glb.stat().st_size / 2**20:.1f} MiB"
-        if report:
-            info += "\n\n" + summary(report)
-        return str(glb), str(glb), info
-    return scan, select
-
-
 # ----------------------------------------------------------------------------- UI
 
 def build_ui(engine, out_root, gallery_dirs, staged_root=None, offered=tuple(PIPELINE_HELP), models=None,
@@ -244,6 +191,7 @@ def build_ui(engine, out_root, gallery_dirs, staged_root=None, offered=tuple(PIP
     from stages.registry import REGISTRY, Runtime, discover
     registry = discover(REGISTRY)
     models = models or downloads_ui.Models(registry)
+    staged_root = staged_root or out_root.parent / "staged"
     runtime = Runtime(stream=engine.stream if engine else stream)
     runtime.set_engine(engine)
     del engine                                     # only the runtime keeps it, so that it can be replaced
@@ -253,7 +201,6 @@ def build_ui(engine, out_root, gallery_dirs, staged_root=None, offered=tuple(PIP
         + [(other_label(registry, s), f"model:{s.key}") for s in others]
     pipeline_menu = downloads_ui.Menu(models, [(label, value, run_needs(registry, value)) for label, value in entries])
     generate = make_generate(out_root, registry, runtime)
-    scan, select = make_gallery(gallery_dirs)
 
     with gr.Blocks(title=TITLE) as demo:
         gr.Markdown(f"## {TITLE} — image to 3D")
@@ -326,33 +273,22 @@ def build_ui(engine, out_root, gallery_dirs, staged_root=None, offered=tuple(PIP
 
         with gr.Tab("Staged") as staged_tab:
             from stages.reproject.core import landmarks_model, landmarks_python
-            staged_opened = staged_ui.build_staged_tab(
-                registry, runtime, staged_root or out_root.parent / "staged", window,
-                landmarks_ready=landmarks_python() is not None and landmarks_model() is not None)
-        staged_opened(staged_tab.select)
+            staged = staged_ui.build_staged_tab(
+                registry, runtime, staged_root, window,
+                landmarks_ready=landmarks_python() is not None and landmarks_model() is not None,
+                other_roots=[out_root])
+        staged.opened(staged_tab.select)
         # the menus were made when the server started: a download since then changes their labels
         # not on the load event itself: that update made the page loop when the Staged tab was opened (Svelte's
         # effect_update_depth_exceeded, Gradio 6.15); after an empty event it does not
         downloads_ui.refresh(demo.load(lambda: None, api_name=False).then, menus)
         downloads_ui.refresh(generate_tab.select, menus)
 
-        with gr.Tab("Gallery") as gallery_tab:
-            paths = gr.State([])
-            with gr.Row():
-                refresh = gr.Button("Refresh", scale=0)
-                count = gr.Markdown()
-            with gr.Row():
-                with gr.Column(scale=1):
-                    gallery = gr.Gallery(label="All generated models (newest first)", columns=4,
-                                         height=640, allow_preview=False)
-                with gr.Column(scale=1):
-                    g_model = gr.Model3D(label="Selected model", height=520, display_mode="solid",
-                                         clear_color=(0.92, 0.92, 0.92, 1.0))
-                    g_file = gr.File(label="Download GLB", interactive=False)
-                    g_info = gr.Markdown(elem_classes="stats")
-            refresh.click(scan, None, [gallery, paths, count])
-            gallery_tab.select(scan, None, [gallery, paths, count])
-            gallery.select(select, [paths], [g_model, g_file, g_info])
+        with gr.Tab("History") as history_tab:
+            library = history_ui.Library([staged_root, out_root], gallery_dirs, THUMBS)
+            fill = history_ui.build_history_tab(library, staged, summary)
+        fill(history_tab.select)
+        staged.project.click(None, None, None, js=history_ui.click_tab("History"), api_name=False)
     return demo
 
 
@@ -399,7 +335,7 @@ def main():
     demo.queue(default_concurrency_limit=1)  # one GPU: one generation at a time, others wait in line
     auth = tuple(args.auth.split(":", 1)) if args.auth else None
     demo.launch(server_name=args.host, server_port=args.port, auth=auth, ssr_mode=False,
-                css=CSS + downloads_ui.CSS + staged_ui.CSS,
+                css=CSS + downloads_ui.CSS + staged_ui.CSS + history_ui.CSS,
                 allowed_paths=[str(out_root), str(THUMBS), args.staged_outputs] + [str(d) for d in gallery_dirs])
 
 

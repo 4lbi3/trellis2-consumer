@@ -170,8 +170,9 @@ python app.py --host 0.0.0.0 --auth user:pass   # from other devices on the loca
 - **Models**: every model is in the menus, with its download size when its weights are missing and greyed out, with the
   reason, when it cannot run on this machine. A run that needs missing weights opens a window first: download, disk,
   license, free space; then it downloads them (stop and resume) and starts. The app also starts with no weights at all.
-- **Gallery**: every GLB under `outputs/` (newest first) with thumbnails; select one to inspect it in
-  3D, download it and see the parameters of its run.
+- **History**: every result on disk, newest first: textured models (also the GLBs outside a job, under `outputs/` or the
+  `--gallery` folders), shapes and cut-outs. Select one to look at it, download it and see what it was made from and with.
+  "Open in the Staged tab" opens a result of a staged job in its phase, with the results before it and its settings.
 
 The engine is loaded once with all downloaded pipeline types: with streaming, idle models take no RAM
 (about 1 GiB for the whole idle app). The 3D viewer renders in the browser of whoever is looking, so
