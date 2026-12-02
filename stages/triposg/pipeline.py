@@ -89,9 +89,9 @@ def read_safetensors(path, device, dtype, keep=lambda k: True):
 
 
 def _release():
-    """Return the allocator's cached free blocks to the device. Allocation only (no change to any value): without
-    expandable segments (ROCm with the fork's env.sh, Windows) the decode's mix of small chunk temporaries and
-    256-512^3 grids otherwise fragments the pool (780M, staged app: 3.19 GiB allocated, 4.96 GiB reserved)."""
+    """Return the allocator's cached free blocks to the device. Allocation only, same output bytes. Measured on one
+    face close-up in the staged app, 5.0 GiB cap: reserved peak 4.96 -> 4.76 GiB on the Radeon 780M (3.19 GiB allocated
+    both times), 3.11 GiB unchanged on an RTX 3060 12 GB. Why reserved stays above allocated is not identified."""
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
 
@@ -197,7 +197,7 @@ class TripoSG:
             xs, ys, zs = torch.meshgrid(lin, lin, lin, indexing="ij")
             grid = sdf(torch.stack([xs, ys, zs], -1).view(-1, 3)).view(n, n, n)
             del xs, ys, zs
-            _release()       # the chunked queries leave many small cached blocks: return them before the big grids
+            _release()
             for d in range(dense_depth + 1, fine_depth + 1):
                 size = 2 ** d; half = size / 2
                 fine = F.interpolate(grid[None, None], scale_factor=2)[0, 0]

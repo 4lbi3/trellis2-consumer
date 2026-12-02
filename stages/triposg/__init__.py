@@ -93,14 +93,19 @@ def _spec():
     return ModelSpec(
         stage="shape", key="triposg", label="TripoSG — characters and faces (shape only)",
         factory=TripoSGGenerator,
-        # measured at the defaults with the allocator capped at 5.0 GiB (stages/triposg/README.md): reserved peak
-        # 3.11 GiB (RTX 3060 12 GB, Linux), 3.11-3.63 GiB (Radeon 780M), 4.34 GiB (RTX 3060 Laptop 6 GB, Windows,
-        # no expandable segments); RSS peak <= 4.93 GiB (12 images, Linux), 2.33 GiB (laptop), 3.65 GiB (780M)
-        requirements=Requirements(vram_gib=4.4, ram_gib=5.0, backends=frozenset({"cuda", "rocm"}),
+        # vram_gib: peak RESERVED by PyTorch's allocator (not the device peak), the worst backend on commit dfe3906,
+        # staged app, one face close-up, 5.0 GiB cap: Radeon 780M 4.76, RTX 3060 Laptop 6 GB (Windows) 3.71,
+        # RTX 3060 12 GB (Linux) 3.11.
+        # ram_gib: a conservative value from the older weight loader, not a measurement of the current one: 4.93 GiB
+        # (RTX 3060 12 GB, own process, 12 images, 7a7da9b); on the current loader, own process: 2.52 GiB (RTX 3060
+        # 12 GB, one image, 356849d). Tables and limits of every figure: stages/triposg/README.md.
+        requirements=Requirements(vram_gib=4.8, ram_gib=5.0, backends=frozenset({"cuda", "rocm"}),
                                   platforms=frozenset({"linux", "windows"}),
                                   license="our code MIT (clean-room, see stages/triposg/README.md), weights MIT",
                                   weights=((REPO, REV),),
-                                  measured_on="RTX 3060 Laptop 6 GB (Windows), RTX 3060 12 GB (Linux), Radeon 780M"),
+                                  measured_on="vram: Radeon 780M, RTX 3060 Laptop 6 GB (Windows), RTX 3060 12 GB (Linux), "
+                                              "at dfe3906; ram: RTX 3060 12 GB (Linux), 4.93 GiB at 7a7da9b (older "
+                                              "weight loader), 2.52 GiB at 356849d (one image)"),
         options=(Option("guidance", GUIDANCE, "Guidance scale", minimum=1, maximum=15),),
         description="TripoSG geometry (MIT weights, our clean-room implementation): heads, faces and hair where "
                     "TRELLIS.2 gives blocky shapes. Shape only: texture it with trellis2_mesh.",

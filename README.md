@@ -237,11 +237,12 @@ may not fit 6 GB (use latent resolution 512).
 It needs TRELLIS.2's shape encoder: `python download_models.py --pipelines 1024_cascade --with-shape-encoder`
 (0.7 GB; latent resolution 1024 uses the 1024 or 1024_cascade texture model, 512 the 512 one).
 
-**TripoSG shapes (optional).** For characters and faces, where TRELLIS.2's shape is weak (close-up portraits
-come out as cubes or flat cards), stage 2 offers TripoSG: its published weights (MIT) run by our own clean-room
-implementation (`stages/triposg/`, no FlashVDM), the same meshes as the official code bit for bit on CUDA. Shape
-only: texture it with TRELLIS.2 on any mesh. Allocator peak 3.1 GiB (Linux) to 4.3 GiB (6 GB laptop, Windows), RAM
-≤ 5 GiB; about 2 min per image on an RTX 3060 and 9–13 min on the Radeon 780M. Its weights are an extra download:
+**TripoSG shapes (optional).** For characters and faces, where TRELLIS.2's shape is weak (close-up portraits come out
+as cubes or flat cards), stage 2 offers TripoSG: its published weights (MIT) run by our own clean-room implementation
+(`stages/triposg/`, no FlashVDM), the same meshes as the official code bit for bit on the RTX 3060 where both were
+run. Shape only: texture it with TRELLIS.2 on any mesh. Allocator reserved peak on one face close-up: 3.1 GiB (RTX
+3060 12 GB, Linux), 3.7 GiB (6 GB laptop, Windows), 4.8 GiB (Radeon 780M); about 2 min per image on an RTX 3060 and
+9–13 min on the Radeon 780M. The whole staged process peaked at 4.0–6.0 GiB of RAM. Its weights are an extra download:
 `python download_models.py --with-triposg` (7.5 GB). Details: `stages/triposg/README.md`.
 
 **Photo reprojection (opt-in).** The input photo is projected onto the texels its camera sees and blended into the
