@@ -142,6 +142,21 @@ def run_needs(registry, pipeline):
     return [("background", background_for(registry, key)), ("shape", key), ("texture", texturer_for(registry, key))]
 
 
+def recommended(registry, pipeline):
+    """The values set when a pipeline is chosen: those of the texturer that the run uses (ModelSpec.recommended)."""
+    if not pipeline.startswith("model:"):
+        return staged_ui.recommended_texture(registry, "trellis2", f"trellis2_{pipeline}")
+    key = pipeline[len("model:"):]
+    return staged_ui.recommended_texture(registry, texturer_for(registry, key), key)
+
+
+def steps_info(others):
+    """What the steps reach: with another shape model only the texture (its shape runs at its own steps)."""
+    own = ", ".join(f"{s.label.split(' — ')[0]} {s.recommended['steps']}" for s in others if "steps" in s.recommended)
+    return "TRELLIS.2 pipelines: every stage." + (f" Other models: only the texture; the shape keeps its own ({own})."
+                                                  if own else "")
+
+
 def other_label(registry, spec):
     """Normal mode's entry for another shape model: "Pixal3D (native texture)" or "<label> + TRELLIS.2 texture"."""
     if native_texturer(registry, spec.key):
@@ -251,18 +266,23 @@ def build_ui(engine, out_root, gallery_dirs, staged_root=None, offered=tuple(PIP
                     pipeline = gr.Radio(choices, value=first, label="Pipeline")
                     if notes:
                         gr.Markdown(notes, elem_classes="dl-note")
+                    gr.Markdown(staged_ui.RECOMMENDED_NOTE, elem_classes="dl-note")
+                    reset = gr.Button("Set the recommended values again", size="sm")
+                    start = {k: v for k, v in recommended(registry, first).items() if not isinstance(v, dict)}
                     with gr.Row():
                         seed = gr.Number(value=42, precision=0, label="Seed", minimum=0, maximum=MAX_SEED)
                         randomize = gr.Checkbox(value=False, label="Random seed")
-                    texture = gr.Radio([1024, 2048, 4096], value=2048, label="Texture size")
-                    decimation = gr.Slider(5_000, 1_000_000, value=500_000, step=5_000, label="Target faces",
+                    texture = gr.Radio([1024, 2048, 4096], value=start.get("texture_size", 2048), label="Texture size")
+                    decimation = gr.Slider(5_000, 1_000_000, value=start.get("faces", 500_000), step=5_000,
+                                           label="Target faces",
                                            info="Low poly (5k-50k) keeps fine detail in the normal map")
                     normal_map = gr.Checkbox(value=True, label="Bake normal map",
                                              info="Detail of the full-resolution surface in a texture")
                     remove_hidden = gr.Checkbox(value=True, label="Drop hidden inner surface",
                                                 info="Faces never seen from outside; the budget goes to the visible surface")
                     with gr.Accordion("Advanced", open=False):
-                        steps = gr.Slider(4, 50, value=12, step=1, label="Sampling steps (all stages)")
+                        steps = gr.Slider(4, 50, value=start.get("steps", 12), step=1, label="Sampling steps",
+                                          info=steps_info(others))
                         export_device = gr.Radio([("GPU (faster)", "gpu"), ("CPU (previous behavior)", "cpu")],
                                                  value="gpu", label="Export: closest-point queries and texture fill",
                                                  info="Same surface; CPU = libigl + cv2 inpainting")
@@ -270,7 +290,7 @@ def build_ui(engine, out_root, gallery_dirs, staged_root=None, offered=tuple(PIP
                                               value="auto", label="Final simplification",
                                               info=f"Auto: meshoptimizer (CPU) at or below {MESHOPT_MAX_FACES // 1000}k faces, "
                                                    "fewer gaps in thin parts; CuMesh above")
-                        alpha_mask = gr.Checkbox(value=False, label="Remove transparent backdrops",
+                        alpha_mask = gr.Checkbox(value=start["alpha_mask"], label="Remove transparent backdrops",
                                                  info="Transparent texels become cut-outs (glTF alpha mask, cutoff 0.1) "
                                                       "instead of black planes in viewers; may also remove very "
                                                       "transparent glass")
@@ -297,9 +317,12 @@ def build_ui(engine, out_root, gallery_dirs, staged_root=None, offered=tuple(PIP
             menus = [(pipeline, pipeline_menu)]
             window.guard(run, needs, [image, pipeline], start, menus)
 
-            # a shape model may default "remove transparent backdrops" on (ModelSpec.export_defaults)
-            defaults = {f"model:{s.key}": s.export_defaults.get("alpha_mask", False) for s in others}
-            pipeline.change(lambda p: gr.update(value=defaults.get(p, False)), [pipeline], [alpha_mask])
+            def recommend(pipeline):
+                return [recommended(registry, pipeline)[name] for name in staged_ui.TEXTURE_FIELDS + ("alpha_mask",)]
+
+            values = [steps, texture, decimation, simplifier, normal_map, remove_hidden, alpha_mask]
+            pipeline.change(recommend, [pipeline], values, api_name=False, show_progress="hidden")
+            reset.click(recommend, [pipeline], values, api_name=False, show_progress="hidden")
 
         with gr.Tab("Staged") as staged_tab:
             from stages.reproject.core import landmarks_model, landmarks_python

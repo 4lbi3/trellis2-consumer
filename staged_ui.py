@@ -65,6 +65,19 @@ CSS = """
 TEXTURER_GROUPS = {"trellis2": "TRELLIS.2", "trellis2_mesh": "TRELLIS.2"}
 
 
+RECOMMENDED_NOTE = "Choosing a model sets its recommended values. Your changes stay until you choose another one."
+TEXTURE_FIELDS = ("steps", "texture_size", "faces", "simplifier", "normal_map", "remove_hidden")
+
+
+def recommended_texture(registry, texturer, shape_model):
+    """The recommended texture and export settings for `texturer` on a mesh of `shape_model` (both registry keys; the
+    second may be None or not a model, e.g. an external mesh): those of the texturer, and "remove transparent backdrops" of
+    the model that made the mesh. The one source of Generate and of the Staged tab."""
+    shape = registry.specs["shape"].get(shape_model)
+    values = {name: registry.get("texture", texturer).recommended.get(name, gr.skip()) for name in TEXTURE_FIELDS}
+    return {**values, "alpha_mask": shape.export_defaults.get("alpha_mask", False) if shape else False}
+
+
 def _faces(n):
     return f"{n / 1e6:.2f}M faces" if n >= 1e5 else f"{n} faces"
 
@@ -154,7 +167,7 @@ class OptionPanel:
     6.15 may leave a component hidden when it is told "not visible" and then "visible"."""
 
     def __init__(self, stage, specs, selected):
-        self.stage, self.slots = stage, []    # (model key, option name, widget)
+        self.stage, self.specs, self.slots = stage, specs, []     # slots: (model key, option name, widget)
         self.sheet = gr.HTML(self.show(selected), elem_classes="phase-card")
         for spec in specs:
             if spec.options:
@@ -168,6 +181,11 @@ class OptionPanel:
 
     def values(self, key, values):
         return {name: v for (k, name, _), v in zip(self.slots, values) if k == key}
+
+    def defaults(self, key):
+        """An update per widget: the options of the model `key` as declared, the others as they are."""
+        declared = {(spec.key, o.name): o.default for spec in self.specs for o in spec.options}
+        return [gr.update(value=declared[k, name]) if k == key else gr.skip() for k, name, _ in self.slots]
 
     def show(self, key):
         """The sheet's content that shows the options of the model `key`."""
@@ -473,12 +491,33 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready):
 
     bg_keys = {s.key for s in bg_specs}
 
+    def recommend_shape(key):
+        """The recommended steps of the shape model and its options as declared."""
+        return [registry.get("shape", key).recommended.get("steps", 0)] + shape_opts.defaults(key)
+
+    def recommend_texture(folder, key, applied):
+        """The recommended values of the texturer `key` on the mesh `folder`, when it is not the one they were set for
+        (`applied`: [key, steps]); what the user changes stays until then. The mesh wins on two: "remove transparent
+        backdrops" (its model's), and the steps when its saved state is continued (those the state was made with)."""
+        meta, spec = read_meta(folder) if folder else {}, registry.get("texture", key)
+        values = recommended_texture(registry, key, meta.get("model"))
+        if meta.get("state_format") in spec.accepts_states:
+            values["steps"] = (meta.get("info") or {}).get("steps") or values["steps"]
+        steps = values["steps"] if isinstance(values["steps"], int) else None
+        if applied and applied[0] == key:
+            values = {"steps": values["steps"] if applied[1] != steps else gr.skip()}
+            options = [gr.skip()] * len(tex_opts.slots)
+        else:
+            options = tex_opts.defaults(key)
+        return [values.get(name, gr.skip()) for name in TEXTURE_FIELDS + ("alpha_mask",)] + options + [[key, steps]]
+
     def shape_changed(key):
-        """The shape model's options, and its preferred background model pre-selected in stage 1 (if listed)."""
+        """The shape model's options and recommended values, and its preferred background model pre-selected in phase 1
+        (if listed)."""
         pref = next((s.preferred_background for s in shape_specs if s.key == key), None)
         bg = gr.update(value=pref or bg_default) if (pref in bg_keys or not pref) \
             else gr.update()
-        return bg, shape_opts.show(key)
+        return [bg, shape_opts.show(key)] + recommend_shape(key)
 
     # ------------------------------------------------------------------ layout
 
@@ -493,6 +532,10 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready):
         gr.Markdown("Each phase saves its result: stop, look, change model and continue from any phase.")
         jobs = gr.Dropdown(list_jobs(), label="Open a job", value=None)
         new = gr.Button("New job", visible=False, scale=0)    # only with a job open: the first run creates the job
+
+    def recommended_note(more=""):
+        gr.Markdown(RECOMMENDED_NOTE + more, elem_classes="dl-note")
+        return gr.Button("Set the recommended values again", size="sm")
 
     def results(label):
         return gr.Gallery(label=label, columns=5, fit_columns=False, height="auto", object_fit="contain",
@@ -529,8 +572,10 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready):
                     with gr.Row():
                         sh_seed = gr.Number(value=42, precision=0, label="Seed", minimum=0, maximum=MAX_SEED)
                         sh_random = gr.Checkbox(value=False, label="Random seed")
-                    sh_steps = gr.Slider(0, 100, value=0, step=1, label="Sampling steps (0 = the model's default)")
+                    sh_steps = gr.Slider(0, 100, value=registry.get("shape", shape_default).recommended.get("steps", 0),
+                                         step=1, label="Sampling steps (0 = the model's default)")
                     shape_opts = OptionPanel("shape", shape_specs, shape_default)
+                    sh_again = recommended_note()
                     sh_run = gr.Button("Generate shape", variant="primary")
                 with gr.Column(scale=2):
                     sh_view = gr.Model3D(label="Output: mesh (preview)", height=460, display_mode="solid",
@@ -550,6 +595,10 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready):
                     sh_upload = gr.UploadButton("Use an external mesh (.glb, .obj, .ply)", size="sm",
                                                 file_types=[".glb", ".obj", ".ply"])
                     choices, notes, first = texturer_menu(None).read()
+                    start = recommended_texture(registry, way_of(texturers(None)[first], False).key, None)
+                    start = {k: v for k, v in start.items() if k != "alpha_mask" and not isinstance(v, dict)}
+                    # what the recommended values were last set for: [texturer, steps]
+                    tx_applied = gr.State([way_of(texturers(None)[first], False).key, start.get("steps")])
                     tx_model = gr.Dropdown(choices, value=first, label="Model", info="Those that work on this mesh")
                     tx_key = gr.Textbox(way_of(texturers(None)[first], False).key, visible=False)    # the one that runs
                     tx_way = gr.Markdown(elem_classes="dl-note")
@@ -557,9 +606,11 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready):
                     with gr.Row():
                         tx_seed = gr.Number(value=42, precision=0, label="Seed", minimum=0, maximum=MAX_SEED,
                                             info="Native: same seed as the shape = the normal mode's result")
-                        tx_steps = gr.Slider(0, 100, value=0, step=1, label="Sampling steps (0 = default)")
-                    tx_size = gr.Radio([1024, 2048, 4096], value=2048, label="Texture size")
-                    tx_faces = gr.Slider(5_000, 1_000_000, value=500_000, step=5_000, label="Target faces")
+                        tx_steps = gr.Slider(0, 100, value=start.get("steps", 0), step=1,
+                                             label="Sampling steps (0 = default)")
+                    tx_size = gr.Radio([1024, 2048, 4096], value=start.get("texture_size", 2048), label="Texture size")
+                    tx_faces = gr.Slider(5_000, 1_000_000, value=start.get("faces", 500_000), step=5_000,
+                                         label="Target faces")
                     tx_simpl = gr.Radio([("Auto", "auto"), ("CuMesh", "cumesh"), ("meshoptimizer", "meshopt")],
                                         value="auto", label="Final simplification")
                     with gr.Row():
@@ -570,6 +621,8 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready):
                                                 "instead of black planes in viewers; may also remove very transparent "
                                                 "glass. The default follows the shape's model.")
                     tex_opts = OptionPanel("texture", tex_specs, way_of(texturers(None)[first], False).key)
+                    tx_reset = recommended_note(" Transparent backdrops follow the mesh, and so do the steps when its "
+                                                "saved state is continued.")
                     with gr.Accordion("Advanced", open=False):
                         tx_again = gr.Checkbox(value=False, interactive=False, label="Encode the mesh again",
                                                info="Instead of continuing from its saved state. Only for a mesh "
@@ -605,9 +658,15 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready):
     textures = [tx_gallery, tx_items, tx_card]
     tab = [job_path, jobs, new, image, bg_run, sh_run, tx_run] + of_background + to_shape + of_shape + to_texture \
         + of_texture + textures
-    new.click(new_job, None, tab)
-    jobs.input(open_job, [jobs], tab)
-    gr.on([image.input, image.clear], detach_job, [job_path], tab, queue=False)
+    values = [tx_steps, tx_size, tx_faces, tx_simpl, tx_normal, tx_hidden, tx_alpha] + tex_opts.widgets + [tx_applied]
+
+    def follow(event):
+        """After an event that may change the texturer or the mesh: the recommended values, if it did."""
+        event.success(recommend_texture, [sh_used, tx_key, tx_applied], values, api_name=False, **quiet)
+
+    follow(new.click(new_job, None, tab))
+    follow(jobs.input(open_job, [jobs], tab))
+    follow(gr.on([image.input, image.clear], detach_job, [job_path], tab, queue=False))
 
     def open_phase(phase):
         """Browser side: a click on that phase's card."""
@@ -618,16 +677,19 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready):
     tx_gallery.select(pick(view_texture), [tx_items], of_texture, api_name=False, **quiet)
     bg_use.click(use_background, [job_path, bg_shown], to_shape, **quiet) \
         .success(None, None, None, js=open_phase("shape"), api_name=False)
-    sh_use.click(use_shape, [job_path, sh_shown], to_texture, **quiet) \
-        .success(None, None, None, js=open_phase("texture"), api_name=False)
+    used = sh_use.click(use_shape, [job_path, sh_shown], to_texture, **quiet)
+    follow(used)
+    used.success(None, None, None, js=open_phase("texture"), api_name=False)
 
     # click -> check of the models (the download window, if needed) -> start_* -> run_* -> finish_* (downloads_ui.py)
-    def chain(button, start, start_io, run, run_io, view, finish, finish_io):
+    def chain(button, start, start_io, run, run_io, view, finish, finish_io, after=None):
         def events(event, **names):
             started = event.success(start, *start_io, trigger_mode="multiple", **names, **quiet)
             started.failure(enable, None, [button], api_name=False, **quiet)
             done = started.success(run, *run_io, show_progress_on=[view], **names, **gpu)
-            done.success(finish, *finish_io, **names, **quiet)
+            finished = done.success(finish, *finish_io, **names, **quiet)
+            if after:
+                after(finished)
             done.then(enable, None, [button], api_name=False, **quiet)
             if names:                          # after a download: the texturers' labels too (they depend on the mesh)
                 event.success(texturer_labels, [sh_used], [tx_model], api_name=False, **quiet)
@@ -638,20 +700,24 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready):
         run_background, ([bg_req, bg_model], [bg_result]), bg_view,
         finish_background, ([job_path, bg_result], [job_path] + of_background + to_shape)), shown)
 
-    sh_model.change(shape_changed, [sh_model], [bg_model, shape_opts.sheet])
+    sh_model.change(shape_changed, [sh_model],
+                    [bg_model, shape_opts.sheet, sh_steps] + shape_opts.widgets)
+    sh_again.click(recommend_shape, [sh_model], [sh_steps] + shape_opts.widgets, api_name=False, **quiet)
     window.guard(sh_run, need_shape, [job_path, bg_used, sh_model], chain(
         sh_run, start_shape, ([job_path, bg_used], [sh_req, sh_run]),
         run_shape, ([sh_req, sh_model, sh_seed, sh_random, sh_steps] + shape_opts.widgets, [sh_result]), sh_view,
-        finish_shape, ([job_path, sh_result], [job_path, sh_seed] + of_shape + to_texture)), shown)
+        finish_shape, ([job_path, sh_result], [job_path, sh_seed] + of_shape + to_texture), follow), shown)
     start = sh_upload.upload(start_upload, [job_path, image, sh_upload], [up_req, job_path, jobs, new], **quiet)
     run = start.success(upload_mesh, [up_req, sh_upload], [sh_result], show_progress_on=[tx_input], **gpu)
-    run.success(finish_shape, [job_path, sh_result], [job_path, sh_seed] + of_shape + to_texture,
-                api_name="finish_upload", **quiet)
+    follow(run.success(finish_shape, [job_path, sh_result], [job_path, sh_seed] + of_shape + to_texture,
+                       api_name="finish_upload", **quiet))
 
     # "input": the user's choices, not those of offer_texturers. A dropdown also sends it when it loses the focus with
     # nothing changed, so the choice of tx_again is kept
-    tx_model.input(choose_texturer, [sh_used, tx_model, tx_again], way, api_name=False, **quiet)
-    tx_again.input(choose_texturer, [sh_used, tx_model, tx_again], way, api_name=False, **quiet)
+    follow(tx_model.input(choose_texturer, [sh_used, tx_model, tx_again], way, api_name=False, **quiet))
+    follow(tx_again.input(choose_texturer, [sh_used, tx_model, tx_again], way, api_name=False, **quiet))
+    tx_reset.click(lambda folder, key: recommend_texture(folder, key, None), [sh_used, tx_key], values, api_name=False,
+                   **quiet)
     window.guard(tx_run, need_texture, [job_path, sh_used, tx_key] + tex_opts.widgets, chain(
         tx_run, start_texture, ([job_path, sh_used], [tx_req, tx_run]),
         run_texture, ([tx_req, tx_key, tx_seed, tx_steps, tx_size, tx_faces, tx_simpl, tx_normal, tx_hidden, tx_alpha,

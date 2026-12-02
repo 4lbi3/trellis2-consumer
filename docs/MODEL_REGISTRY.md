@@ -72,6 +72,9 @@ def register(registry):
 - **Params**: `ShapeParams(seed, steps, extra)` and `TextureParams(seed, steps, texture_size, faces, simplifier,
   normal_map, remove_hidden, alpha_mask, extra)`. `extra` holds the model's own `Option`s by name; the UI renders
   them from the spec. Unknown names are an error (`options_with_defaults`).
+- **Recommended values**: `ModelSpec.recommended`, what the web UI sets when the model is chosen: `{"steps": 50}` for a
+  generator, `TextureParams` fields for a texturer. Only values that were measured or already are the model's defaults. The
+  CLI, the API and `Job` do not read it.
 - **Export defaults of a shape model**: `ModelSpec.export_defaults`, e.g. `{"alpha_mask": True}` for a generator
   whose textures carry transparent backdrops. `TextureParams.alpha_mask=None` takes the default of the model that made
   the shape (off for every other model and for uploaded meshes); the UI's checkbox follows it.

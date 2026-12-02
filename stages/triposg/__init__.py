@@ -121,6 +121,7 @@ def _spec():
                                               "at dfe3906; ram: RTX 3060 12 GB (Linux), 4.93 GiB at 7a7da9b (older "
                                               "weight loader), 2.52 GiB at 356849d (one image)"),
         options=(Option("guidance", GUIDANCE, "Guidance scale", minimum=1, maximum=15),),
+        recommended={"steps": STEPS},
         description="TripoSG geometry (MIT weights, our clean-room implementation): heads, faces and hair where "
                     "TRELLIS.2 gives blocky shapes. Shape only: texture it with trellis2_mesh.",
         available=_available, needs=lambda extra=None: ("triposg",),

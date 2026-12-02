@@ -160,6 +160,8 @@ python app.py --host 0.0.0.0 --auth user:pass   # from other devices on the loca
   image after background removal, progress, the resulting GLB in an interactive 3D viewer, a download
   button and per-stage time and memory. Advanced also holds the final simplification (auto, CuMesh or
   meshoptimizer).
+  Choosing a pipeline sets its recommended values (`ModelSpec.recommended`; the seed and the image are never touched). Your
+  changes stay until you choose another one or press "Set the recommended values again"; the Staged tab does the same.
 - **Staged**: the same job in three phases, each in its own tab with its own model and its result saved: background
   removal → shape → texture and export (plus an opt-in photo reprojection). Every tab reads from left to right: the
   input and the settings, then the output and the pictures of all the job's results. Stop after any phase, look at the

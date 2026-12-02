@@ -23,6 +23,9 @@ LEAN_ENCODER = os.environ.get("TRELLIS_LEAN_ENCODER", "1") != "0"   # 0: the ori
 ENCODER = "ckpts/shape_enc_next_dc_f16c32_fp16"
 MAX_NUM_TOKENS = 49152                    # Trellis2ImageTo3DPipeline.run's default
 DEFAULT_STEPS = 12                        # the normal mode's
+# ModelSpec.recommended of the texturers: the normal mode's defaults in the web UI
+RECOMMENDED = {"steps": DEFAULT_STEPS, "texture_size": 2048, "faces": 500_000, "simplifier": "auto", "normal_map": True,
+               "remove_hidden": True}
 LICENSE = "code MIT, weights MIT (TRELLIS.2-4B, TRELLIS-image-large); DINOv3 License; BiRefNet MIT"
 WEIGHTS = (("microsoft/TRELLIS.2-4B", "af44b45f2e35a493886929c6d786e563ec68364d"),
            ("facebook/dinov3-vitl16-pretrain-lvd1689m", "ea8dc2863c51be0a264bab82070e3e8836b02d51"),
@@ -490,7 +493,7 @@ def register(registry):
             requirements=Requirements(vram_gib=vram, ram_gib=ram, license=LICENSE, weights=WEIGHTS,
                                       measured_on="normal mode, RTX 3060 Laptop 6 GB and Radeon 780M; process RSS: see "
                                                   "PIPELINE_PEAKS"),
-            state_format=STATE_FORMAT,
+            state_format=STATE_FORMAT, recommended={"steps": DEFAULT_STEPS},
             description="The normal mode's shape; its state lets the native texturer finish the normal mode's GLB.",
             needs=_pipeline(p)))
 
@@ -501,7 +504,7 @@ def register(registry):
                                   measured_on="normal mode, RTX 3060 Laptop 6 GB and Radeon 780M; process RSS: laptop 5.99 "
                                               "(Windows, peak of loading the checkpoints), RTX 3060 12 GB 5.37 (1024); "
                                               "without an allocator cap the 12 GB card reserved up to 5.62"),
-        accepts_states=(STATE_FORMAT,), accepts_external_mesh=False,
+        accepts_states=(STATE_FORMAT,), accepts_external_mesh=False, recommended=RECOMMENDED,
         description="Same GLB as the normal mode for the same seed and export options.",
         needs=_any_pipeline))
 
@@ -517,6 +520,6 @@ def register(registry):
                  Option("remesh", True, "Remesh before simplifying",
                         info="On: the normal mode's export (closed surface, meshoptimizer at low budgets, hidden faces "
                              "dropped). Off: keep the given surface and only simplify it.")),
-        accepts_external_mesh=True,
+        accepts_external_mesh=True, recommended={**RECOMMENDED, "faces": 200_000},     # as measured (README)
         description="Encodes the mesh with TRELLIS.2's shape encoder and samples a texture on it.",
         needs=_mesh_texture))
