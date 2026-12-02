@@ -598,6 +598,10 @@ same frame). It adds 2–3 seconds to the export.
   the side of its largest face, and the three corner normals of a triangle to one side, before interpolating. On the
   same decoded mesh only the normal texture changes; geometry, UVs, tangents and the other textures stay byte-identical
   (six objects, RTX 3060).
+  The normals are computed a block of faces at a time: on a 22M-face mesh (RTX 3060) the step takes 0.7 GiB on top of
+  its inputs instead of 2.1 before trellis2-19, in 0.34 s instead of 0.10 s, and the export's peak is the one of before
+  (allocated 4.36 GiB, reserved 4.71 under a 5.5 GiB cap). `tests/normal_map/winding_check.py`
+  (CPU, seconds) flips half of the faces of two meshes at random and checks that the baked normals stay the same.
 - A pair of boots at `512`: generation 4:28 (the same image at `1024` took 40 minutes), export ~20 s.
   At 20k faces with the normal map, seams, wrinkles and laces are sharper than at 100k faces without
   it, in a 2.4 MB GLB.

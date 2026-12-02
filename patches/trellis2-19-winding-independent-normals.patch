@@ -1,50 +1,148 @@
 diff --git a/o-voxel/o_voxel/postprocess.py b/o-voxel/o_voxel/postprocess.py
 --- a/o-voxel/o_voxel/postprocess.py
 +++ b/o-voxel/o_voxel/postprocess.py
-@@ -54,10 +54,28 @@ def _sum_at_ordered(n, indices, values):
+@@ -13,28 +13,41 @@
+ import scipy.ndimage
+ 
+ 
+-def _sum_at(n, indices, values):
+-    """out[i] = sum of values[j] over every index tensor `idx` in `indices` with idx[j] == i.
++_BLOCK = 1 << 20  # rows per step, where a decoded mesh (over 20M faces) would need several full-size temporaries
++
++
++def _blocks(n):
++    return [slice(i, min(i + _BLOCK, n)) for i in range(0, n, _BLOCK)]
++
++
++def _sum_at(n, index, values, blocks):
++    """out[i] = sum of values(b)[j] (3 components) over every block b of rows and row j with index(b)[j] == i.
+ 
+     Accumulated in 64-bit fixed point: integer additions give the same result in any order, while
+     index_add_ on the GPU adds floats with atomics, in an order (and so with a rounding) that changes from
+     run to run. The scale is a power of two chosen so that no sum can overflow; the precision is better
+-    than float32's.
++    than float32's. The rows are read twice, a block at a time, so nothing has the size of the faces.
+     """
+-    out = torch.zeros((n,) + values.shape[1:], dtype=torch.int64, device=values.device)
+-    if values.numel() == 0:
+-        return out.to(values.dtype)
+-    count = torch.zeros(n, dtype=torch.int64, device=values.device)
+-    for idx in indices:
+-        count += torch.bincount(idx, minlength=n)
+-    bound = float(values.abs().max()) * float(count.max())
++    count = largest = None
++    for b in blocks:
++        idx, val = index(b), values(b)
++        if count is None:
++            count = torch.zeros(n, dtype=torch.int32, device=val.device)
++            largest = torch.zeros_like(val[0, 0])
++        count.index_add_(0, idx, torch.ones_like(idx, dtype=torch.int32))
++        largest = torch.maximum(largest, val.abs().max())
++    bound = float(largest) * float(count.max())
++    result = torch.zeros((n, 3), dtype=val.dtype, device=val.device)
++    del count, idx, val
+     if bound == 0:
+-        return out.to(values.dtype)
++        return result
+     scale = 2.0 ** (61 - math.ceil(math.log2(bound)))
+-    q = torch.round(values.double() * scale).long()
+-    for idx in indices:
+-        out.index_add_(0, idx, q)
+-    return (out.double() / scale).to(values.dtype)
++    out = torch.zeros((n, 3), dtype=torch.int64, device=result.device)
++    for b in blocks:
++        out.index_add_(0, index(b), torch.round(values(b).double() * scale).long())
++    for b in _blocks(n):
++        result[b] = (out[b].double() / scale).to(result.dtype)
++    return result
+ 
+ 
+ def _sum_at_ordered(n, indices, values):
+@@ -54,13 +67,62 @@
  
  
  def _vertex_normals(vertices, faces):
 -    """Area-weighted vertex normals."""
+-    f = faces.long()
+-    fn = torch.linalg.cross(vertices[f[:, 1]] - vertices[f[:, 0]], vertices[f[:, 2]] - vertices[f[:, 0]], dim=-1)
+-    vn = _sum_at(vertices.shape[0], [f[:, 0], f[:, 1], f[:, 2]], fn)
 +    """Area-weighted vertex normals that do not depend on the winding of the faces; their sign is arbitrary.
 +
 +    The decoder winds every quad by its grid axis, not by inside and outside, so neighbouring faces can have
 +    opposite normals, and a plain sum cancels there. The normals around a vertex are first flipped to the side
 +    of the normal of its largest face (ties: the last one).
 +    """
-     f = faces.long()
-     fn = torch.linalg.cross(vertices[f[:, 1]] - vertices[f[:, 0]], vertices[f[:, 2]] - vertices[f[:, 0]], dim=-1)
--    vn = _sum_at(vertices.shape[0], [f[:, 0], f[:, 1], f[:, 2]], fn)
-+    area = fn.norm(dim=-1)
++    def normals(b):  # of a block of faces: a slice or an index
++        v0, v1, v2 = vertices[faces[b].long()].unbind(1)
++        return torch.linalg.cross(v1 - v0, v2 - v0, dim=-1)
++
++    blocks = _blocks(faces.shape[0])
 +    largest = torch.zeros_like(vertices[:, 0])
-+    for k in range(3):
-+        largest.scatter_reduce_(0, f[:, k], area, "amax")
-+    pick = torch.zeros_like(largest, dtype=torch.long)
-+    for k in range(3):
-+        i = (area == largest[f[:, k]]).nonzero()[:, 0]
-+        pick.scatter_reduce_(0, f[i, k], i, "amax")
-+    ref = fn[pick]
-+    del area, largest, pick, i
++    for b in blocks:
++        area = normals(b).norm(dim=-1)
++        for k in range(3):
++            largest.scatter_reduce_(0, faces[b, k].long(), area, "amax")
++    pick = torch.zeros_like(largest, dtype=torch.int32)
++    for b in blocks:
++        area = normals(b).norm(dim=-1)
++        for k in range(3):
++            f = faces[b, k].long()
++            i = (area == largest[f]).nonzero()[:, 0]
++            pick.scatter_reduce_(0, f[i], (i + b.start).int(), "amax")
++    del largest
++    ref = torch.cat([normals(pick[b].long()) for b in _blocks(vertices.shape[0])])
++    del area, pick, f, i
 +    vn = torch.zeros_like(vertices)
 +    for k in range(3):
-+        sign = torch.where((fn * ref[f[:, k]]).sum(-1, keepdim=True) < 0, -1.0, 1.0)
-+        vn += _sum_at(vertices.shape[0], [f[:, k]], fn * sign)
++        def corner(b):
++            return faces[b, k].long()
++
++        def flipped(b):
++            fn = normals(b)
++            return fn * torch.where((fn * ref[corner(b)]).sum(-1, keepdim=True) < 0, -1.0, 1.0)
++
++        vn += _sum_at(vertices.shape[0], corner, flipped, blocks)
++    del ref
      return torch.nn.functional.normalize(vn, dim=-1)
  
  
-@@ -558,8 +576,14 @@ def to_glb(
++def _surface_normals(vertices, faces, face_id, uvw, side):
++    """Unit normals, on the side of `side`, at points of a mesh given by face and barycentric coordinates."""
++    vn = _vertex_normals(vertices, faces)
++    out = torch.empty_like(side)
++    for b in _blocks(face_id.shape[0]):
++        f = faces[face_id[b].long()].long()
++        v0, v1, v2 = vertices[f].unbind(1)
++        # the sign of each vertex normal is arbitrary: bring the corners to one side of their triangle first
++        fn = torch.linalg.cross(v1 - v0, v2 - v0, dim=-1).unsqueeze(1)
++        n = vn[f]
++        n = torch.where((n * fn).sum(-1, keepdim=True) < 0, -n, n)
++        n = torch.nn.functional.normalize((n * uvw[b].unsqueeze(-1)).sum(dim=1), dim=-1)
++        out[b] = torch.where((n * side[b]).sum(-1, keepdim=True) < 0, -n, n)
++    return out
++
++
+ def fill_texture_gpu(img, valid, iterations=16):
+     """Fill the texels outside the UV charts (valid=False) on the GPU, replacing cv2.inpaint (Telea).
+ 
+@@ -526,6 +588,7 @@
+     _, face_id, uvw = bvh.unsigned_distance(valid_pos, return_uvw=True)
+     orig_tri_verts = vertices[faces[face_id.long()]] # (N_new, 3, 3)
+     valid_pos = (orig_tri_verts * uvw.unsqueeze(-1)).sum(dim=1)
++    del orig_tri_verts
+     
+     # Trilinear sampling from the attribute volume (Color, Material props)
+     # park_inputs: the caller may keep the attribute volume in RAM until here
+@@ -557,11 +620,7 @@
+         t_lo = torch.nn.functional.normalize(t_lo, dim=-1)
          b_lo = torch.linalg.cross(n_lo, t_lo, dim=-1) * torch.where(frame[:, 6:7] < 0, -1.0, 1.0)
          del frame
-         hi_normals = _vertex_normals(vertices, faces)
+-        hi_normals = _vertex_normals(vertices, faces)
 -        n_hi = (hi_normals[faces[face_id.long()].long()] * uvw.unsqueeze(-1)).sum(dim=1)
-+        n_hi = hi_normals[faces[face_id.long()].long()]  # (N_new, 3, 3)
-         del hi_normals
-+        # the sign of each vertex normal is arbitrary: bring the corners to one side of their triangle first
-+        n_tri = torch.linalg.cross(orig_tri_verts[:, 1] - orig_tri_verts[:, 0],
-+                                   orig_tri_verts[:, 2] - orig_tri_verts[:, 0], dim=-1)
-+        n_hi = torch.where((n_hi * n_tri.unsqueeze(1)).sum(-1, keepdim=True) < 0, -n_hi, n_hi)
-+        n_hi = (n_hi * uvw.unsqueeze(-1)).sum(dim=1)
-+        del n_tri
-         n_hi = torch.nn.functional.normalize(n_hi, dim=-1)
-         n_hi = torch.where((n_hi * n_lo).sum(-1, keepdim=True) < 0, -n_hi, n_hi)  # same side as the low-poly surface
+-        del hi_normals
+-        n_hi = torch.nn.functional.normalize(n_hi, dim=-1)
+-        n_hi = torch.where((n_hi * n_lo).sum(-1, keepdim=True) < 0, -n_hi, n_hi)  # same side as the low-poly surface
++        n_hi = _surface_normals(vertices, faces, face_id, uvw, n_lo)
          ts = torch.stack([(n_hi * t_lo).sum(-1), (n_hi * b_lo).sum(-1), (n_hi * n_lo).sum(-1)], dim=-1)
+         del n_lo, t_lo, b_lo, n_hi
+         nm = torch.zeros(texture_size, texture_size, 3, device='cuda')
