@@ -316,6 +316,7 @@ registered here (its shape, then TRELLIS.2's texture).
 | `patches/cumesh-06` | remesh projection (`--remesh-project`) that never flips or collapses a face | accuracy (below) |
 | `patches/flexgemm-02`, `engine.write_glb` | fixed launch configuration of the texture-bake kernel; textures encoded in parallel | export time, identical output (below) |
 | `patches/flexgemm-03` | fixed launch configuration of the sparse convolutions, no autotuning and no autotune cache | same output on every install, no tuning wait on first use (below) |
+| `patches/trellis2-19` | normal-map normals of the full-resolution mesh that do not depend on the winding of its faces | fewer pits and speckles in the normal map (below) |
 | `patches/cumesh-07`, `trellis2-11` | deterministic export: the same state gives the same GLB, byte for byte | reproducibility (below) |
 | `patches/trellis2-13` | contiguous q/k/v before SDPA on ROCm | AOTriton is 2.4× slower on strided views (Performance notes) |
 | `shims/nvdiffrast` | `rasterize`/`interpolate` in pure PyTorch | no HIP port of nvdiffrast's rasterizer, its GL backend needs EGL; non-commercial license |
@@ -591,6 +592,12 @@ same frame). It adds 2–3 seconds to the export.
 - Check on a bumpy sphere (327,680 faces) simplified to ~3,000 faces, decoding the GLB as the glTF
   specification prescribes: mean angle to the full-resolution normals 1.4° with the normal map, 10.4°
   without (13.4° if the green channel is read inverted, so the orientation convention is the right one).
+- The decoder winds every quad by its grid axis, not by inside and outside, so neighbouring faces of the
+  full-resolution mesh can have opposite normals (6–20% of the two-face edges on nine decoded meshes), and a plain sum
+  cancelled there: pits and speckles in the normal map. `patches/trellis2-19` flips the face normals around a vertex to
+  the side of its largest face, and the three corner normals of a triangle to one side, before interpolating. On the
+  same decoded mesh only the normal texture changes; geometry, UVs, tangents and the other textures stay byte-identical
+  (six objects, RTX 3060).
 - A pair of boots at `512`: generation 4:28 (the same image at `1024` took 40 minutes), export ~20 s.
   At 20k faces with the normal map, seams, wrinkles and laces are sharper than at 100k faces without
   it, in a 2.4 MB GLB.

@@ -1,0 +1,50 @@
+diff --git a/o-voxel/o_voxel/postprocess.py b/o-voxel/o_voxel/postprocess.py
+--- a/o-voxel/o_voxel/postprocess.py
++++ b/o-voxel/o_voxel/postprocess.py
+@@ -54,10 +54,28 @@ def _sum_at_ordered(n, indices, values):
+ 
+ 
+ def _vertex_normals(vertices, faces):
+-    """Area-weighted vertex normals."""
++    """Area-weighted vertex normals that do not depend on the winding of the faces; their sign is arbitrary.
++
++    The decoder winds every quad by its grid axis, not by inside and outside, so neighbouring faces can have
++    opposite normals, and a plain sum cancels there. The normals around a vertex are first flipped to the side
++    of the normal of its largest face (ties: the last one).
++    """
+     f = faces.long()
+     fn = torch.linalg.cross(vertices[f[:, 1]] - vertices[f[:, 0]], vertices[f[:, 2]] - vertices[f[:, 0]], dim=-1)
+-    vn = _sum_at(vertices.shape[0], [f[:, 0], f[:, 1], f[:, 2]], fn)
++    area = fn.norm(dim=-1)
++    largest = torch.zeros_like(vertices[:, 0])
++    for k in range(3):
++        largest.scatter_reduce_(0, f[:, k], area, "amax")
++    pick = torch.zeros_like(largest, dtype=torch.long)
++    for k in range(3):
++        i = (area == largest[f[:, k]]).nonzero()[:, 0]
++        pick.scatter_reduce_(0, f[i, k], i, "amax")
++    ref = fn[pick]
++    del area, largest, pick, i
++    vn = torch.zeros_like(vertices)
++    for k in range(3):
++        sign = torch.where((fn * ref[f[:, k]]).sum(-1, keepdim=True) < 0, -1.0, 1.0)
++        vn += _sum_at(vertices.shape[0], [f[:, k]], fn * sign)
+     return torch.nn.functional.normalize(vn, dim=-1)
+ 
+ 
+@@ -558,8 +576,14 @@ def to_glb(
+         b_lo = torch.linalg.cross(n_lo, t_lo, dim=-1) * torch.where(frame[:, 6:7] < 0, -1.0, 1.0)
+         del frame
+         hi_normals = _vertex_normals(vertices, faces)
+-        n_hi = (hi_normals[faces[face_id.long()].long()] * uvw.unsqueeze(-1)).sum(dim=1)
++        n_hi = hi_normals[faces[face_id.long()].long()]  # (N_new, 3, 3)
+         del hi_normals
++        # the sign of each vertex normal is arbitrary: bring the corners to one side of their triangle first
++        n_tri = torch.linalg.cross(orig_tri_verts[:, 1] - orig_tri_verts[:, 0],
++                                   orig_tri_verts[:, 2] - orig_tri_verts[:, 0], dim=-1)
++        n_hi = torch.where((n_hi * n_tri.unsqueeze(1)).sum(-1, keepdim=True) < 0, -n_hi, n_hi)
++        n_hi = (n_hi * uvw.unsqueeze(-1)).sum(dim=1)
++        del n_tri
+         n_hi = torch.nn.functional.normalize(n_hi, dim=-1)
+         n_hi = torch.where((n_hi * n_lo).sum(-1, keepdim=True) < 0, -n_hi, n_hi)  # same side as the low-poly surface
+         ts = torch.stack([(n_hi * t_lo).sum(-1), (n_hi * b_lo).sum(-1), (n_hi * n_lo).sum(-1)], dim=-1)
