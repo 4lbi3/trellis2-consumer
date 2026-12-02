@@ -303,16 +303,15 @@ def build_ui(engine, out_root, gallery_dirs, staged_root=None, offered=tuple(PIP
 
         with gr.Tab("Staged") as staged_tab:
             from stages.reproject.core import landmarks_model, landmarks_python
-            current_jobs, jobs, staged_menus = staged_ui.build_staged_tab(
+            staged_opened = staged_ui.build_staged_tab(
                 registry, runtime, staged_root or out_root.parent / "staged", window,
                 landmarks_ready=landmarks_python() is not None and landmarks_model() is not None)
-        staged_tab.select(current_jobs, None, [jobs], api_name=False, show_progress="hidden")
+        staged_opened(staged_tab.select)
         # the menus were made when the server started: a download since then changes their labels
         # not on the load event itself: that update made the page loop when the Staged tab was opened (Svelte's
         # effect_update_depth_exceeded, Gradio 6.15); after an empty event it does not
         downloads_ui.refresh(demo.load(lambda: None, api_name=False).then, menus)
         downloads_ui.refresh(generate_tab.select, menus)
-        downloads_ui.refresh(staged_tab.select, staged_menus)
 
         with gr.Tab("Gallery") as gallery_tab:
             paths = gr.State([])
@@ -376,7 +375,8 @@ def main():
     del engine                                # the runtime keeps it
     demo.queue(default_concurrency_limit=1)  # one GPU: one generation at a time, others wait in line
     auth = tuple(args.auth.split(":", 1)) if args.auth else None
-    demo.launch(server_name=args.host, server_port=args.port, auth=auth, ssr_mode=False, css=CSS + downloads_ui.CSS + staged_ui.CSS,
+    demo.launch(server_name=args.host, server_port=args.port, auth=auth, ssr_mode=False,
+                css=CSS + downloads_ui.CSS + staged_ui.CSS,
                 allowed_paths=[str(out_root), str(THUMBS), args.staged_outputs] + [str(d) for d in gallery_dirs])
 
 

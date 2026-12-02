@@ -200,6 +200,10 @@ In the Staged tab the newest result of a phase is the input of the next one. A c
 result; "Continue to Shape" and "Use for Texture" make it the input of the next phase. An external mesh is loaded in the
 texture phase ("Use an external mesh").
 
+The texture phase lists only the models that work on the mesh in use. TRELLIS.2 is one entry with two ways, and a line says
+which one runs: it continues from the saved state of a TRELLIS.2 shape (registry key `trellis2`), or it encodes any other
+mesh (`trellis2_mesh`; under Advanced also for a TRELLIS.2 shape).
+
 There is no job to create by hand: the first run on an image (background removal, or an external mesh) creates it. "New job" appears only with a job open and empties the page; a run in progress goes on and its result is
 saved in its own job. Changing the input image closes the open job, which stays in the list.
 

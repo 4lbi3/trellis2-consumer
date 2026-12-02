@@ -25,7 +25,7 @@ CSS = """
 .dl-box progress { display: block; width: 100%; height: 14px; margin: 8px 0; accent-color: var(--color-accent); }
 .dl-box td:last-child { white-space: normal; }
 .dl-error { padding: 10px 12px; border-left: 4px solid #dc2626; background: rgba(220, 38, 38, .12); }
-.dl-note { padding: 0 4px; font-size: var(--text-sm); }
+.dl-note { padding: 0 4px; font-size: var(--text-sm); overflow-wrap: anywhere; }
 /* models that cannot run here: visible, not selectable (a click is refused on the server too) */
 label[data-testid*="(not available here)"], li[role="option"][aria-label*="(not available here)"] {
     opacity: .45; pointer-events: none; }
@@ -36,6 +36,14 @@ UNAVAILABLE = " (not available here)"
 
 def gb(n):
     return f"{n / 1e9:.1f} GB" if n >= 5e7 else f"{n / 1e6:.1f} MB" if n >= 1e5 else "< 0.1 MB"
+
+
+def brief(why, limit=110):
+    """(beginning of a reason, whole reason when there is more): the registry's may hold a long command."""
+    if len(why) <= limit:
+        return why, ""
+    cut = max(why.rfind(mark, 0, limit) for mark in (", or ", "; ", ": "))
+    return (why[:cut] if cut > 0 else why[:limit].rsplit(" ", 1)[0]) + "…", why
 
 
 class Models:
@@ -98,7 +106,9 @@ class Menu:
             why = self.models.unavailable(needs)
             plan = None if why else self.models.plan(needs)
             if why:
-                notes.append(f"- **{label}**: {why}")
+                short, whole = brief(why)
+                notes.append(f"- **{label}**: {short}"
+                             + (f"<details><summary>Details</summary>`{whole}`</details>" if whole else ""))
                 label += UNAVAILABLE
             else:
                 runnable = runnable if runnable is not None else value
@@ -145,7 +155,7 @@ class DownloadWindow:
             wanted, extra = needs(*values)
             why = self.models.unavailable(wanted)
             if why:
-                raise gr.Error(f"This model cannot run here: {why}")
+                raise gr.Error(f"This model cannot run here: {brief(why)[0]}")
             plan = self.models.plan(wanted, extra)
             panel = self.ask(plan) if plan else (gr.skip(),) * len(self.panel)
             return ({"button": index, "needs": wanted, "extra": extra}, plan is None) + panel
