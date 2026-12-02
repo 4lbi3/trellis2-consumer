@@ -16,5 +16,7 @@ env.local.ps1
 
 # Optional face-landmark environment and model (tools/setup_landmarks.sh)
 .venv-landmarks/
-# only the downloaded model: models/ is also the Python package of the opt-in models
-/models/face_landmarker.task
+# downloads into the root models/ (face_landmarker.task, ...); the opt-in models' Python packages stay tracked
+/models/*
+!/models/__init__.py
+!/models/pixal3d/

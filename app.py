@@ -92,10 +92,11 @@ def make_generate(engine, out_root, registry=None, runtime=None):
         yield processed, None, None, "Background removed. Generating the shape…", seed
         shape = job.run_shape(key, ShapeParams(seed=int(seed)), background=bg,
                               progress=lambda f, t: progress(f * 0.5, desc=t))
-        tex = job.run_texture("trellis2_mesh", TextureParams(seed=int(seed), steps=int(steps), texture_size=int(texture_size),
-                                                             faces=int(decimation), simplifier=simplifier,
-                                                             normal_map=bool(normal_map), remove_hidden=bool(remove_hidden),
-                                                             alpha_mask=bool(alpha_mask)),
+        tex = job.run_texture(texturer_for(registry, key),
+                              TextureParams(seed=int(seed), steps=int(steps), texture_size=int(texture_size),
+                                            faces=int(decimation), simplifier=simplifier,
+                                            normal_map=bool(normal_map), remove_hidden=bool(remove_hidden),
+                                            alpha_mask=bool(alpha_mask)),
                               shape=shape, background=bg, progress=lambda f, t: progress(0.5 + f * 0.5, desc=t))
         glb = str(tex / "model.glb")
         metas = [read_meta(bg), read_meta(shape), read_meta(tex)]
@@ -103,6 +104,24 @@ def make_generate(engine, out_root, registry=None, runtime=None):
                             for m in metas)
         yield processed, glb, glb, text, seed
     return generate
+
+
+def native_texturer(registry, shape_key):
+    """The texturer that continues from `shape_key`'s own state (Pixal3D's native texture), or None."""
+    fmt = registry.get("shape", shape_key).state_format
+    return next((t.key for t in registry.list("texture") if fmt and fmt in t.accepts_states), None)
+
+
+def texturer_for(registry, shape_key):
+    """Normal mode: the shape model's native texturer when there is one, else TRELLIS.2's texture on its mesh."""
+    return native_texturer(registry, shape_key) or "trellis2_mesh"
+
+
+def other_label(registry, spec):
+    """Normal mode's entry for another shape model: "Pixal3D (native texture)" or "<label> + TRELLIS.2 texture"."""
+    if native_texturer(registry, spec.key):
+        return f"{spec.label.split(' — ')[0]} (native texture)"
+    return f"{spec.label} + TRELLIS.2 texture"
 
 
 def summary(report):
@@ -196,7 +215,7 @@ def build_ui(engine, out_root, gallery_dirs, staged_root=None):
                 with gr.Column(scale=1):
                     image = gr.Image(label="Input image", type="pil", image_mode="RGBA", height=360)
                     pipeline = gr.Radio([(PIPELINE_HELP.get(p, p), p) for p in pipelines]
-                                        + [(f"{s.label} + TRELLIS.2 texture", f"model:{s.key}") for s in others],
+                                        + [(other_label(registry, s), f"model:{s.key}") for s in others],
                                         value=pipelines[0], label="Pipeline")
                     with gr.Row():
                         seed = gr.Number(value=42, precision=0, label="Seed", minimum=0, maximum=MAX_SEED)
