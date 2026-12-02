@@ -873,6 +873,15 @@ complete autotune file:
   differ by 0.0–0.4 s;
 - bytes: two fresh installs give identical GLBs.
 
+Measured on a Radeon 780M, one object (the shoe) at `512`, 2 runs each, with the fixed configuration
+applied in memory to an install without the patch:
+
+- time: the decoders take 8.1 s in both cases. The whole generation is 1.5% slower on average (192 and
+  201 s against 196 and 192 s); the difference is one slow run of the samplers, which the patch does not
+  touch;
+- bytes: identical GLBs. The tuned file used the fixed configuration already for 7 of this object's 9
+  shapes, so the comparison covers 2 changed shapes only.
+
 ## Verification
 
 - Streaming: every tensor of all 8 checkpoints identical to the original loader; a flow model's output
