@@ -27,6 +27,7 @@ from pathlib import Path
 
 import gradio as gr
 
+import downloads_ui
 from engine import MESHOPT_MAX_FACES, ROOT, Engine, Timer, available_pipelines
 
 TITLE = "TRELLIS.2 on consumer GPUs"
@@ -38,7 +39,7 @@ CSS = """
 .stats th, .stats td { white-space: nowrap; word-break: normal; overflow-wrap: normal; }
 """
 THUMBS = ROOT / "cache" / "thumbnails"
-PIPELINE_HELP = {
+PIPELINE_HELP = {                              # every TRELLIS.2 pipeline type, in the order of the menu
     "512": "512 — fastest (a few minutes)",
     "1024": "1024 direct — more detail, no 512 models",
     "1024_cascade": "1024 cascade — 512 shape refined to 1024",
@@ -47,7 +48,7 @@ PIPELINE_HELP = {
 
 # ----------------------------------------------------------------------------- generation
 
-def make_generate(engine, out_root, registry=None, runtime=None):
+def make_generate(out_root, registry, runtime):
     def generate(image, pipeline, seed, randomize, steps, texture_size, decimation, normal_map, remove_hidden,
                  export_device, simplifier, alpha_mask=False, progress=gr.Progress(track_tqdm=True)):
         if image is None:
@@ -64,6 +65,7 @@ def make_generate(engine, out_root, registry=None, runtime=None):
         image.save(job / "input.png")
 
         progress(0, desc="Removing background")
+        engine = runtime.engine([pipeline])        # the one built at startup; rebuilt if this pipeline came later
         timer = Timer(verbose=False)
         with timer("preprocess"):
             processed = engine.preprocess(image)
@@ -92,9 +94,7 @@ def make_generate(engine, out_root, registry=None, runtime=None):
         from stages.artifacts import Job, read_meta
         from stages.registry import ShapeParams, TextureParams
         job = Job.create(out_root, image, registry, runtime)
-        pref = registry.get("shape", key).preferred_background
-        bg_key = pref if pref and pref in {s.key for s in registry.list("background")} else registry.default("background").key
-        bg = job.run_background(bg_key)
+        bg = job.run_background(background_for(registry, key))
         processed = str(bg / "rgba.png")
         yield processed, None, None, "Background removed. Generating the shape…", seed
         shape = job.run_shape(key, ShapeParams(seed=int(seed)), background=bg,
@@ -116,12 +116,28 @@ def make_generate(engine, out_root, registry=None, runtime=None):
 def native_texturer(registry, shape_key):
     """The texturer that continues from `shape_key`'s own state (Pixal3D's native texture), or None."""
     fmt = registry.get("shape", shape_key).state_format
-    return next((t.key for t in registry.list("texture") if fmt and fmt in t.accepts_states), None)
+    return next((t.key for t in registry.list("texture", only_available=False) if fmt and fmt in t.accepts_states),
+                None)
 
 
 def texturer_for(registry, shape_key):
     """Normal mode: the shape model's native texturer when there is one, else TRELLIS.2's texture on its mesh."""
     return native_texturer(registry, shape_key) or "trellis2_mesh"
+
+
+def background_for(registry, shape_key):
+    """Normal mode: the shape model's preferred background model when it is registered, else the default one."""
+    pref = registry.get("shape", shape_key).preferred_background
+    return pref if pref in registry.specs["background"] else registry.default("background").key
+
+
+def run_needs(registry, pipeline):
+    """The models a Generate run uses, as [(stage, key), ...]. A TRELLIS.2 pipeline's weights are those of its shape
+    entry: the engine loads all of them, background and texture included."""
+    if not pipeline.startswith("model:"):
+        return [("shape", f"trellis2_{pipeline}")]
+    key = pipeline[len("model:"):]
+    return [("background", background_for(registry, key)), ("shape", key), ("texture", texturer_for(registry, key))]
 
 
 def other_label(registry, spec):
@@ -204,26 +220,33 @@ def make_gallery(dirs):
 
 # ----------------------------------------------------------------------------- UI
 
-def build_ui(engine, out_root, gallery_dirs, staged_root=None):
+def build_ui(engine, out_root, gallery_dirs, staged_root=None, offered=tuple(PIPELINE_HELP), models=None):
+    """`offered`: TRELLIS.2 pipeline types in the menus. `models`: downloads_ui.Models (tests pass their own)."""
     from stages.registry import REGISTRY, Runtime, discover
-    pipelines = engine.pipelines
     registry = discover(REGISTRY)
+    models = models or downloads_ui.Models(registry)
     runtime = Runtime(stream=engine.stream)
     runtime.set_engine(engine)
-    # normal mode: TRELLIS.2's pipelines, then any other shape model registered and runnable here (stages/)
-    others = [s for s in registry.list("shape") if not s.key.startswith("trellis2_")]
-    generate = make_generate(engine, out_root, registry, runtime)
+    del engine                                     # only the runtime keeps it, so that it can be replaced
+    # normal mode: TRELLIS.2's pipelines, then any other registered shape model (stages/)
+    others = [s for s in registry.list("shape", only_available=False) if not s.key.startswith("trellis2_")]
+    entries = [(PIPELINE_HELP.get(p, p), p) for p in offered] \
+        + [(other_label(registry, s), f"model:{s.key}") for s in others]
+    pipeline_menu = downloads_ui.Menu(models, [(label, value, run_needs(registry, value)) for label, value in entries])
+    generate = make_generate(out_root, registry, runtime)
     scan, select = make_gallery(gallery_dirs)
 
     with gr.Blocks(title=TITLE) as demo:
         gr.Markdown(f"## {TITLE} — image to 3D")
-        with gr.Tab("Generate"):
+        window = downloads_ui.DownloadWindow(models)
+        with gr.Tab("Generate") as generate_tab:
             with gr.Row():
                 with gr.Column(scale=1):
                     image = gr.Image(label="Input image", type="pil", image_mode="RGBA", height=360)
-                    pipeline = gr.Radio([(PIPELINE_HELP.get(p, p), p) for p in pipelines]
-                                        + [(other_label(registry, s), f"model:{s.key}") for s in others],
-                                        value=pipelines[0], label="Pipeline")
+                    choices, notes, first = pipeline_menu.read()
+                    pipeline = gr.Radio(choices, value=first, label="Pipeline")
+                    if notes:
+                        gr.Markdown(notes, elem_classes="dl-note")
                     with gr.Row():
                         seed = gr.Number(value=42, precision=0, label="Seed", minimum=0, maximum=MAX_SEED)
                         randomize = gr.Checkbox(value=False, label="Random seed")
@@ -254,9 +277,21 @@ def build_ui(engine, out_root, gallery_dirs, staged_root=None):
                                        clear_color=(0.92, 0.92, 0.92, 1.0))
                     download = gr.File(label="Download GLB", interactive=False)
                     stats = gr.Markdown(elem_classes="stats")
-            run.click(generate, [image, pipeline, seed, randomize, steps, texture, decimation, normal_map,
-                       remove_hidden, export_device, simplifier, alpha_mask],
-                      [processed, model, download, stats, seed], concurrency_id="gpu", concurrency_limit=1)
+
+            def needs(image, pipeline):
+                if image is None:
+                    raise gr.Error("Upload an image first.")
+                return run_needs(registry, pipeline), None
+
+            def start(event, **names):
+                event.success(generate, [image, pipeline, seed, randomize, steps, texture, decimation, normal_map,
+                                         remove_hidden, export_device, simplifier, alpha_mask],
+                              [processed, model, download, stats, seed],
+                              concurrency_id="gpu", concurrency_limit=1, **names) \
+                    .then(lambda: gr.update(interactive=True), None, [run], api_name=False, show_progress="hidden")
+
+            menus = [(pipeline, pipeline_menu)]
+            window.guard(run, needs, [image, pipeline], start, menus)
 
             # a shape model may default "remove transparent backdrops" on (ModelSpec.export_defaults)
             defaults = {f"model:{s.key}": s.export_defaults.get("alpha_mask", False) for s in others}
@@ -265,10 +300,16 @@ def build_ui(engine, out_root, gallery_dirs, staged_root=None):
         with gr.Tab("Staged") as staged_tab:
             from staged_ui import build_staged_tab
             from stages.reproject.core import landmarks_model, landmarks_python
-            current_jobs, jobs = build_staged_tab(
-                registry, runtime, staged_root or out_root.parent / "staged",
+            current_jobs, jobs, staged_menus = build_staged_tab(
+                registry, runtime, staged_root or out_root.parent / "staged", window,
                 landmarks_ready=landmarks_python() is not None and landmarks_model() is not None)
         staged_tab.select(current_jobs, None, [jobs], api_name=False, show_progress="hidden")
+        # the menus were made when the server started: a download since then changes their labels
+        # not on the load event itself: that update made the page loop when the Staged tab was opened (Svelte's
+        # effect_update_depth_exceeded, Gradio 6.15); after an empty event it does not
+        downloads_ui.refresh(demo.load(lambda: None, api_name=False).then, menus)
+        downloads_ui.refresh(generate_tab.select, menus)
+        downloads_ui.refresh(staged_tab.select, staged_menus)
 
         with gr.Tab("Gallery") as gallery_tab:
             paths = gr.State([])
@@ -296,7 +337,7 @@ def main():
     ap.add_argument("--port", type=int, default=7860)
     ap.add_argument("--auth", default=None, help="user:password required to open the UI")
     ap.add_argument("--pipelines", nargs="+", default=None,
-                    help="pipeline types to offer (default: every type whose checkpoints are downloaded)")
+                    choices=list(PIPELINE_HELP), help="pipeline types to offer (default: all of them)")
     ap.add_argument("--outputs", default=str(ROOT / "outputs" / "app"), help="where new jobs are saved")
     ap.add_argument("--staged-outputs", default=str(ROOT / "outputs" / "staged"),
                     help="where the jobs of the Staged tab are saved")
@@ -309,10 +350,11 @@ def main():
     if args.attn is not None:
         os.environ["ATTN_BACKEND"] = os.environ["SPARSE_ATTN_BACKEND"] = args.attn
 
-    pipelines = args.pipelines or available_pipelines()
+    offered = [p for p in PIPELINE_HELP if p in (args.pipelines or PIPELINE_HELP)]
+    present = available_pipelines()
+    pipelines = [p for p in offered if p in present]      # loaded now; the others when a run needs them
     if not pipelines:
         raise SystemExit("No pipeline checkpoints found: run download_models.py first.")
-    pipelines = sorted(pipelines, key=lambda p: ["512", "1024", "1024_cascade"].index(p))
     out_root = Path(args.outputs)
     gallery_dirs = [Path(d) for d in (args.gallery or [ROOT / "outputs"])]
     out_root.mkdir(parents=True, exist_ok=True)
@@ -321,10 +363,11 @@ def main():
     engine = Engine(pipelines=pipelines, stream=not args.no_stream, verbose=False)
     print(f"Engine ready in {time.time() - t0:.1f} s · pipelines {pipelines} · models {sorted(engine.pipe.models)}")
 
-    demo = build_ui(engine, out_root, gallery_dirs, Path(args.staged_outputs))
+    demo = build_ui(engine, out_root, gallery_dirs, Path(args.staged_outputs), offered)
+    del engine                                # the runtime keeps it
     demo.queue(default_concurrency_limit=1)  # one GPU: one generation at a time, others wait in line
     auth = tuple(args.auth.split(":", 1)) if args.auth else None
-    demo.launch(server_name=args.host, server_port=args.port, auth=auth, ssr_mode=False, css=CSS,
+    demo.launch(server_name=args.host, server_port=args.port, auth=auth, ssr_mode=False, css=CSS + downloads_ui.CSS,
                 allowed_paths=[str(out_root), str(THUMBS), args.staged_outputs] + [str(d) for d in gallery_dirs])
 
 

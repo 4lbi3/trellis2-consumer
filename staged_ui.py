@@ -1,8 +1,8 @@
 """Staged tab of the web UI: background removal -> shape -> texture (+ photo reprojection), each stage with its own
 model and saved result, so a job can stop, be inspected, switch model and resume from any stage.
 
-Models come from the registry (stages/, docs/MODEL_REGISTRY.md); only the ones that can run here are listed. Jobs
-are folders under the staged output directory (layout in stages/artifacts.py).
+Models come from the registry (stages/, docs/MODEL_REGISTRY.md), all of them: weights still to download are offered when
+a run starts (downloads_ui.py). Jobs are folders under the staged output directory (layout in stages/artifacts.py).
 """
 import json
 import random
@@ -11,6 +11,7 @@ from pathlib import Path
 
 import gradio as gr
 
+from downloads_ui import Menu
 from stages.artifacts import Job, read_meta, shape_preview
 from stages.registry import ShapeParams, TextureParams
 
@@ -95,15 +96,27 @@ class OptionPanel:
         return [gr.update(visible=k == key) for k, _, _ in self.slots]
 
 
-def build_staged_tab(registry, runtime, jobs_root, landmarks_ready):
+def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready):
     jobs_root = Path(jobs_root)
     jobs_root.mkdir(parents=True, exist_ok=True)
-    bg_specs = registry.list("background")
-    shape_specs = registry.list("shape")
-    tex_specs = registry.list("texture")
+    bg_specs = registry.list("background", only_available=False)
+    shape_specs = registry.list("shape", only_available=False)
+    tex_specs = registry.list("texture", only_available=False)
+    menus = {stage: Menu(window.models, [(s.label, s.key, [(stage, s.key)]) for s in specs])
+             for stage, specs in (("background", bg_specs), ("shape", shape_specs), ("texture", tex_specs))}
     post_specs = {s.key: s for s in registry.list("post")}
-    shape_default = shape_specs[0].key if shape_specs else None
-    tex_default = tex_specs[0].key if tex_specs else None
+    bg_default, shape_default, tex_default = (menus[s].read()[2] for s in ("background", "shape", "texture"))
+
+    shown = []                                # (dropdown, its Menu)
+
+    def model_menu(stage, default, **kwargs):
+        """The stage's model dropdown, with a note on the models that cannot run here."""
+        choices, notes, _ = menus[stage].read()
+        menu = gr.Dropdown(choices, value=default, label="Model", **kwargs)
+        shown.append((menu, menus[stage]))
+        if notes:
+            gr.Markdown(notes, elem_classes="dl-note")
+        return menu
 
     def job_of(path):
         return Job(path, registry, runtime) if path else None
@@ -164,6 +177,23 @@ def build_staged_tab(registry, runtime, jobs_root, landmarks_ready):
         if image is None:
             raise gr.Error("Upload an image first.")
         return str(Job.create(jobs_root, image, registry, runtime).root)
+
+    # what each run button needs, checked before start_* (downloads_ui.py); the errors are those of start_*
+    def need_background(path, image, key):
+        if not path and image is None:
+            raise gr.Error("Upload an image first.")
+        return [("background", key)], None
+
+    def need_shape(path, background, key):
+        start_shape(path, background)
+        return [("shape", key)], None
+
+    def need_texture(path, shape, key, *opt_values):
+        start_texture(path, shape)
+        spec, fmt = registry.get("texture", key), read_meta(shape).get("state_format")
+        if not spec.accepts_external_mesh and fmt not in spec.accepts_states:
+            raise gr.Error(f"{spec.label} needs a shape made by its own model; choose another model for this one.")
+        return [("texture", key)], {key: tex_opts.values(key, opt_values)}
 
     def start_background(path, image):
         path = ensure_job(path, image)
@@ -283,7 +313,7 @@ def build_staged_tab(registry, runtime, jobs_root, landmarks_ready):
     def shape_changed(key):
         """The shape model's options, and its preferred background model pre-selected in stage 1 (if listed)."""
         pref = next((s.preferred_background for s in shape_specs if s.key == key), None)
-        bg = gr.update(value=pref or (bg_specs[0].key if bg_specs else None)) if (pref in bg_keys or not pref) \
+        bg = gr.update(value=pref or bg_default) if (pref in bg_keys or not pref) \
             else gr.update()
         return [bg] + list(shape_opts.show(key))
 
@@ -304,8 +334,7 @@ def build_staged_tab(registry, runtime, jobs_root, landmarks_ready):
             with gr.Group():
                 gr.Markdown("### 1 · Background removal")
                 with gr.Row():
-                    bg_model = gr.Dropdown([(s.label, s.key) for s in bg_specs],
-                                           value=bg_specs[0].key if bg_specs else None, label="Model")
+                    bg_model = model_menu("background", bg_default)
                     bg_run = gr.Button("Remove background", variant="primary", scale=0)
                 bg_pick = gr.Dropdown([], label="Result used by stage 2")
                 with gr.Row():                 # alone in a row: directly in the group it gets a thick border
@@ -316,7 +345,7 @@ def build_staged_tab(registry, runtime, jobs_root, landmarks_ready):
         gr.Markdown("### 2 · Shape")
         with gr.Row():
             with gr.Column(scale=1):
-                sh_model = gr.Dropdown([(s.label, s.key) for s in shape_specs], value=shape_default, label="Model")
+                sh_model = model_menu("shape", shape_default)
                 with gr.Row():
                     sh_seed = gr.Number(value=42, precision=0, label="Seed", minimum=0, maximum=MAX_SEED)
                     sh_random = gr.Checkbox(value=False, label="Random seed")
@@ -334,8 +363,8 @@ def build_staged_tab(registry, runtime, jobs_root, landmarks_ready):
         gr.Markdown("### 3 · Texture and export")
         with gr.Row():
             with gr.Column(scale=1):
-                tx_model = gr.Dropdown([(s.label, s.key) for s in tex_specs], value=tex_default, label="Model",
-                                       info="Native TRELLIS.2 needs a TRELLIS.2 shape; the other works on any mesh")
+                tx_model = model_menu("texture", tex_default, info="Native TRELLIS.2 needs a TRELLIS.2 shape; "
+                                                                    "the other works on any mesh")
                 with gr.Row():
                     tx_seed = gr.Number(value=42, precision=0, label="Seed", minimum=0, maximum=MAX_SEED,
                                         info="Native: same seed as the shape = the normal mode's result")
@@ -376,18 +405,27 @@ def build_staged_tab(registry, runtime, jobs_root, landmarks_ready):
     jobs.input(open_job, [jobs], tab)
     gr.on([image.input, image.clear], detach_job, [job_path], tab, queue=False)
 
-    start = bg_run.click(start_background, [job_path, image], [bg_req, job_path, jobs, new, bg_run], **quiet)
-    run = start.success(run_background, [bg_req, bg_model], [bg_result], show_progress_on=[bg_view], **gpu)
-    run.success(finish_background, [job_path, bg_result], [bg_pick, bg_view, bg_stats], **quiet)
-    run.then(enable, None, [bg_run], api_name=False, **quiet)
+    # click -> check of the models (the download window, if needed) -> start_* -> run_* -> finish_* (downloads_ui.py)
+    def chain(button, start, start_io, run, run_io, view, finish, finish_io):
+        def events(event, **names):
+            started = event.success(start, *start_io, trigger_mode="multiple", **names, **quiet)
+            started.failure(enable, None, [button], api_name=False, **quiet)
+            done = started.success(run, *run_io, show_progress_on=[view], **names, **gpu)
+            done.success(finish, *finish_io, **names, **quiet)
+            done.then(enable, None, [button], api_name=False, **quiet)
+        return events
+
+    window.guard(bg_run, need_background, [job_path, image, bg_model], chain(
+        bg_run, start_background, ([job_path, image], [bg_req, job_path, jobs, new, bg_run]),
+        run_background, ([bg_req, bg_model], [bg_result]), bg_view,
+        finish_background, ([job_path, bg_result], [bg_pick, bg_view, bg_stats])), shown)
     bg_pick.change(show_background, [bg_pick], [bg_view, bg_stats])
 
     sh_model.change(shape_changed, [sh_model], [bg_model] + shape_opts.widgets)
-    start = sh_run.click(start_shape, [job_path, bg_pick], [sh_req, sh_run], **quiet)
-    run = start.success(run_shape, [sh_req, sh_model, sh_seed, sh_random, sh_steps] + shape_opts.widgets,
-                        [sh_result], show_progress_on=[sh_view], **gpu)
-    run.success(finish_shape, [job_path, sh_result], [sh_pick, sh_view, sh_stats, tx_alpha, sh_seed], **quiet)
-    run.then(enable, None, [sh_run], api_name=False, **quiet)
+    window.guard(sh_run, need_shape, [job_path, bg_pick, sh_model], chain(
+        sh_run, start_shape, ([job_path, bg_pick], [sh_req, sh_run]),
+        run_shape, ([sh_req, sh_model, sh_seed, sh_random, sh_steps] + shape_opts.widgets, [sh_result]), sh_view,
+        finish_shape, ([job_path, sh_result], [sh_pick, sh_view, sh_stats, tx_alpha, sh_seed])), shown)
     start = sh_upload.upload(start_upload, [job_path, image, sh_upload], [up_req, job_path, jobs, new], **quiet)
     run = start.success(upload_mesh, [up_req, sh_upload], [sh_result], show_progress_on=[sh_view], **gpu)
     run.success(finish_shape, [job_path, sh_result], [sh_pick, sh_view, sh_stats, tx_alpha, sh_seed],
@@ -395,12 +433,11 @@ def build_staged_tab(registry, runtime, jobs_root, landmarks_ready):
     sh_pick.change(show_shape, [job_path, sh_pick], [sh_view, sh_stats, tx_alpha])
 
     tx_model.change(texturer_changed, [tx_model], tex_opts.widgets)
-    start = tx_run.click(start_texture, [job_path, sh_pick], [tx_req, tx_run], **quiet)
-    run = start.success(run_texture, [tx_req, tx_model, tx_seed, tx_steps, tx_size, tx_faces, tx_simpl,
-                                      tx_normal, tx_hidden, tx_alpha, tx_reproj, tx_lm] + tex_opts.widgets,
-                        [tx_result], show_progress_on=[tx_view], **gpu)
-    run.success(finish_texture, [job_path, tx_result], [tx_pick, tx_view, tx_file, tx_stats], **quiet)
-    run.then(enable, None, [tx_run], api_name=False, **quiet)
+    window.guard(tx_run, need_texture, [job_path, sh_pick, tx_model] + tex_opts.widgets, chain(
+        tx_run, start_texture, ([job_path, sh_pick], [tx_req, tx_run]),
+        run_texture, ([tx_req, tx_model, tx_seed, tx_steps, tx_size, tx_faces, tx_simpl, tx_normal, tx_hidden, tx_alpha,
+                       tx_reproj, tx_lm] + tex_opts.widgets, [tx_result]), tx_view,
+        finish_texture, ([job_path, tx_result], [tx_pick, tx_view, tx_file, tx_stats])), shown)
     tx_pick.change(show_texture, [tx_pick], [tx_view, tx_file, tx_stats])
     # the list above was made when the server started: opening the tab brings the current one (app.py)
-    return lambda: gr.update(choices=list_jobs()), jobs
+    return lambda: gr.update(choices=list_jobs()), jobs, shown
