@@ -860,9 +860,11 @@ these decoders:
 - HIP: the same blocks, waves_per_eu 2, 8 warps, 2 stages (Radeon 780M);
 - split-K = 1 (picked for 95–98% of the shapes on both).
 
-There is no autotune file any more. `FLEX_GEMM_USE_AUTOTUNE_CACHE=1` and
-`FLEX_GEMM_AUTOSAVE_AUTOTUNE_CACHE=1` bring the upstream behaviour back. An old
-`cache/flex_gemm_autotune.json` is ignored and can be deleted.
+By default no autotune file is read or written. `FLEX_GEMM_USE_AUTOTUNE_CACHE=1` and
+`FLEX_GEMM_AUTOSAVE_AUTOTUNE_CACHE=1` only turn the file's loading and saving back on; they do not bring
+autotuning back, because the fixed kernels have a single candidate (for that, remove the patch and rerun
+the setup). Do not load a file written by an older install: its split-K choices would replace the fixed
+one. An old `cache/flex_gemm_autotune.json` is ignored and can be deleted.
 
 Measured on an RTX 3060, 4 objects, `512` and `1024_cascade`, 2 runs each, against autotuning with a
 complete autotune file:
