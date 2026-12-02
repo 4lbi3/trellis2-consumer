@@ -7,7 +7,7 @@ run by our own implementation in pure PyTorch. It is meant for characters and fa
 **Status: optional stage-2 model `triposg` of the staged mode** (`docs/MODEL_REGISTRY.md`), measured within the ship
 limits on a 6 GB laptop (native Windows), an RTX 3060 12 GB (Linux) and a Radeon 780M (ROCm); see "Memory". It is
 listed when its packages (scikit-image, tifffile, lazy-loader, in `requirements-lock.txt`) and its weights are there:
-`python download_models.py --with-triposg` (the pinned snapshot, 7.5 GB on top of TRELLIS.2's base models, which the
+`python download_models.py --with-triposg` (the pinned snapshot, 7.95 GB on top of TRELLIS.2's base models, which the
 command downloads first if they are missing; DINOv3 is gated and needs an account that accepted its license), or a
 folder with the same layout named by `TRIPOSG_WEIGHTS` (e.g. the reduced fp16 set of
 `tests/triposg/laptop/make_laptop_weights.py`, 3.7 GB: every tensor in it equals the fp32 one cast to fp16, compared

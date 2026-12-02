@@ -78,5 +78,5 @@ loaded = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve
 assert loaded == "[]", loaded
 os.environ[T.ENV] = "/nonexistent"
 ok, why = spec.check()
-assert not ok and "weights not downloaded" in why and "missing Python packages" not in why, why
+assert not ok and T.ENV in why and "missing Python packages" not in why, why
 print("frame", FRAME, "PASS")

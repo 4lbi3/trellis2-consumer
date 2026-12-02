@@ -18,7 +18,7 @@ import importlib.util
 import sys
 from pathlib import Path
 
-from stages.registry import ModelSpec, Option, Requirements, ShapeResult, TextureResult, weights_present
+from stages.registry import ModelSpec, Option, Requirements, ShapeResult, TextureResult
 
 STATE_FORMAT = "pixal3d.shape_slat/v1"
 DEFAULT_STEPS = 12
@@ -64,22 +64,18 @@ def model_paths():
             "moge": str(d / "moge")}
 
 
+def needs(extra=None):
+    from model_weights import PIXAL3D_KEYS
+    return PIXAL3D_KEYS
+
+
 def available():
-    """No import of torch or of the model code: files, pinned snapshots and find_spec only."""
+    """The Python packages, by find_spec only (no import of torch or of the model code); the weights are in needs()."""
     why = []
     missing = [pin for name, pin in PACKAGES.items() if importlib.util.find_spec(name) is None]
     if missing:
         why.append("missing Python packages: run setup.sh (setup.ps1 on Windows) again, or "
                    f"uv pip install -p \"{sys.executable}\" --no-deps " + " ".join(f'"{m}"' for m in missing))
-    from models.pixal3d.weights import FLOW_FILES     # constants; the module imports torch only inside its functions
-    d = converted_dir()
-    need = [d / "pipeline.json", d / "naf_release.pth", d / "moge" / "moge.json", d / "moge" / "moge.safetensors"]
-    need += [d / "ckpts" / f"{f}.safetensors" for f in FLOW_FILES]
-    absent = [p.name for p in need if not p.exists()]
-    if absent:
-        why.append(f"Pixal3D weights not downloaded (python download_models.py --pixal3d): {absent[:3]}")
-    if not all(weights_present(repo, rev) for repo, rev in TRELLIS):
-        why.append("TRELLIS.2 weights not downloaded (python download_models.py)")
     return not why, "; ".join(why)
 
 
@@ -239,7 +235,7 @@ def register(registry):
                         maximum=1.5),),
         description="TRELLIS.2-family model conditioned on image features projected through the input camera: "
                     "the visible side follows the photo closely (faces, close-ups). 1024 cascade.",
-        available=available,
+        available=available, needs=needs,
     ))
     registry.add(ModelSpec(
         stage="texture", key="pixal3d", label="Pixal3D — native texture for Pixal3D shapes",
@@ -247,5 +243,5 @@ def register(registry):
         requirements=Requirements(vram_gib=PEAK_VRAM_GIB, ram_gib=PEAK_RAM_GIB, platforms=PLATFORMS,
                                   license=LICENSE, weights=weights, measured_on=MEASURED_ON),
         description="Pixal3D's projected texture flow on its own shape latent, the fork's export.",
-        available=available,
+        available=available, needs=needs,
     ))

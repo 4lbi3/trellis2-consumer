@@ -5,12 +5,12 @@ Usage: python download_models.py --pipelines 512 [1024] [1024_cascade] [--pixal3
 DINOv3 is gated: run `hf auth login` with an account that accepted its license.
 --pixal3d also fetches Pixal3D (optional weights, models/pixal3d/): its four flow models at a pinned revision, converted
 to their run dtype (bf16 blocks; exact, half the size), MoGe-2 (camera estimation) and the NAF upsampler weights,
-into cache/pixal3d/<revision>/. Its decoders, DINOv3 and BiRefNet are the TRELLIS.2 files above (byte-identical).
+into cache/pixal3d/<revision>/. The list of files, the sizes and the download itself (also used by the web UI) are in
+model_weights.py; stopped downloads resume. Its decoders, DINOv3 and BiRefNet are the TRELLIS.2 files above (byte-identical).
 """
 import argparse
-import json
 
-from huggingface_hub import hf_hub_download, snapshot_download
+from huggingface_hub import snapshot_download
 
 PINS = {
     "microsoft/TRELLIS.2-4B": "af44b45f2e35a493886929c6d786e563ec68364d",
@@ -42,47 +42,45 @@ def main():
                         help="also download TRELLIS.2's shape encoder (0.7 GB): the staged mode's texture stage on "
                              "external meshes needs it")
     parser.add_argument("--with-triposg", action="store_true",
-                        help="also download TripoSG's weights (7.5 GB, MIT): the staged mode's optional shape model "
+                        help="also download TripoSG's weights (7.9 GB, MIT): the staged mode's optional shape model "
                              "for characters and faces")
     parser.add_argument("--with-rmbg2", action="store_true",
                         help="also download RMBG-2.0 (CC BY-NC, gated)")
     parser.add_argument("--pixal3d", action="store_true",
-                        help="also download Pixal3D's weights (MIT): ~11 GB after conversion, ~16 GB peak")
+                        help="also download Pixal3D's weights (MIT): 23.3 GB to download, 12.4 GB kept after conversion, "
+                             "16.7 GB on disk at the peak")
     args = parser.parse_args()
 
-    repo = "microsoft/TRELLIS.2-4B"
-    config = json.load(open(hf_hub_download(repo, "pipeline.json", revision=PINS[repo])))
-    needed = set()
-    for pipeline in args.pipelines:
-        for name, path in config["args"]["models"].items():
-            if name in EXCLUDED[pipeline] or not path.startswith("ckpts/"):
-                continue
-            needed.add(path)
+    import model_weights as mw
+    keys = [k for p in args.pipelines for k in mw.pipeline_keys(p)]
     if args.with_shape_encoder:
-        needed.add("ckpts/shape_enc_next_dc_f16c32_fp16")
-    patterns = ["pipeline.json"] + [f"{p}.json" for p in sorted(needed)] + [f"{p}.safetensors" for p in sorted(needed)]
-    snapshots = {repo: snapshot_download(repo, revision=PINS[repo], allow_patterns=patterns)}
-    print("TRELLIS.2-4B:", sorted(needed))
-
-    repo = "microsoft/TRELLIS-image-large"
-    snapshots[repo] = snapshot_download(repo, revision=PINS[repo],
-                                        allow_patterns=["ckpts/ss_dec_conv3d_16l8_fp16.*"])
-    aux = ["facebook/dinov3-vitl16-pretrain-lvd1689m", "ZhengPeng7/BiRefNet"]
-    if args.with_rmbg2:
-        aux.append("briaai/RMBG-2.0")
-    for repo in aux:
-        snapshots[repo] = snapshot_download(repo, revision=PINS[repo], allow_patterns=AUX_PATTERNS)
+        keys.append("trellis2_shape_enc")
     if args.with_triposg:
-        from stages.triposg import DOWNLOAD_PATTERNS, REPO, REV
-        assert PINS[REPO] == REV
-        snapshots[REPO] = snapshot_download(REPO, revision=REV, allow_patterns=DOWNLOAD_PATTERNS)
-    for repo, path in snapshots.items():
-        print(f"{repo}: {path}")
+        keys.append("triposg")
     if args.pixal3d:
-        from pathlib import Path
-        from models.pixal3d import weights
-        out = Path(__file__).resolve().parent / "cache" / "pixal3d" / weights.REVISION
-        print("Pixal3D:", weights.download(out))
+        keys += mw.PIXAL3D_KEYS
+    plan = mw.plan_items(mw.missing(keys))
+    for item in plan.missing:
+        print(f"{item.name}: {item.download_bytes / 1e9:.2f} GB to download, {item.disk_bytes / 1e9:.2f} GB on disk, "
+              f"license {item.license}{' (gated)' if item.gated else ''} [{item.source}]")
+    for path, required, free in plan.disks:
+        print(f"{path}: {required / 1e9:.1f} GB needed, {free / 1e9:.1f} GB free")
+    shown = None
+    try:
+        for p in mw.fetch(plan.missing):
+            percent = 100 * p.done_bytes // max(1, p.total_bytes)
+            if (p.phase, p.text, percent) != shown:
+                shown = (p.phase, p.text, percent)
+                print(f"{p.phase} {p.item} {p.text}: {p.done_bytes / 1e9:.2f} / {p.total_bytes / 1e9:.2f} GB, {percent}%",
+                      flush=True)
+    except mw.DownloadError as e:
+        raise SystemExit(f"{e.kind}: {e}")
+    except KeyboardInterrupt:
+        raise SystemExit("Stopped; the same command resumes")
+    if args.with_rmbg2:
+        repo = "briaai/RMBG-2.0"
+        print(f"{repo}: {snapshot_download(repo, revision=PINS[repo], allow_patterns=AUX_PATTERNS)}")
+    print("All the requested weights are present")
 
 
 if __name__ == "__main__":

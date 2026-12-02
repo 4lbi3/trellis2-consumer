@@ -38,10 +38,6 @@ PIPELINE_PEAKS = {"512": (3.9, 6.0), "1024": (4.9, 6.0), "1024_cascade": (4.9, 6
 
 # ----------------------------------------------------------------------------- helpers
 
-def _why(ok, reason):
-    return (True, "") if ok else (False, reason)
-
-
 def _available_pipelines():
     from engine import available_pipelines
     return available_pipelines()
@@ -57,15 +53,6 @@ def encoder_path():
     from engine import MAIN_REPO, model_snapshot
     from pathlib import Path
     return str(Path(model_snapshot(MAIN_REPO)) / ENCODER)
-
-
-def encoder_present():
-    import os
-    try:
-        p = encoder_path()
-    except Exception:
-        return False
-    return os.path.exists(p + ".json") and os.path.exists(p + ".safetensors")
 
 
 def cutout(pipe, image):
@@ -449,6 +436,23 @@ class Trellis2MeshTexturer:
 
 # ----------------------------------------------------------------------------- registration
 
+def _any_pipeline(extra=None):
+    from model_weights import any_pipeline_keys
+    return any_pipeline_keys()
+
+
+def _pipeline(p):
+    def needs(extra=None):
+        from model_weights import pipeline_keys
+        return pipeline_keys(p)
+    return needs
+
+
+def _mesh_texture(extra=None):
+    from model_weights import mesh_texture_keys
+    return mesh_texture_keys(extra)
+
+
 _SPECS = {}
 
 
@@ -464,7 +468,7 @@ def register(registry):
                                   measured_on="reserved: RTX 3060 Laptop 6 GB (Windows) 2.32, Radeon 780M 2.01, RTX 3060 "
                                               "12 GB 1.79; process RSS: laptop 5.99 (peak of loading the checkpoints, "
                                               "not of this stage), Radeon 780M 3.25, RTX 3060 12 GB 3.17"),
-        available=lambda: _why(bool(_available_pipelines()), "TRELLIS.2 checkpoints not downloaded")))
+        needs=_any_pipeline))
     add(ModelSpec(
         stage="background", key="birefnet_fp32", label="BiRefNet fp32 (MIT) — full-precision masks",
         factory=BiRefNetFP32Remover,
@@ -475,7 +479,7 @@ def register(registry):
                                               "loading the checkpoints; this stage: 2.4-3.2)"),
         description="Same model as the default in full precision: slightly different soft edges; the preferred "
                     "cut-out of models measured with it (Pixal3D).",
-        available=lambda: _why(bool(_available_pipelines()), "TRELLIS.2 checkpoints not downloaded")))
+        needs=lambda extra=None: ("birefnet",)))        # its own copy of the model: no engine
 
     for p in ("512", "1024", "1024_cascade"):
         vram, ram = PIPELINE_PEAKS[p]
@@ -487,7 +491,7 @@ def register(registry):
                                                   "PIPELINE_PEAKS"),
             state_format=STATE_FORMAT,
             description="The normal mode's shape; its state lets the native texturer finish the normal mode's GLB.",
-            available=lambda p=p: _why(p in _available_pipelines(), f"TRELLIS.2 {p} checkpoints not downloaded")))
+            needs=_pipeline(p)))
 
     add(ModelSpec(
         stage="texture", key="trellis2", label="TRELLIS.2 (native, for TRELLIS.2 shapes)", default=True,
@@ -498,7 +502,7 @@ def register(registry):
                                               "without an allocator cap the 12 GB card reserved up to 5.62"),
         accepts_states=(STATE_FORMAT,), accepts_external_mesh=False,
         description="Same GLB as the normal mode for the same seed and export options.",
-        available=lambda: _why(bool(_available_pipelines()), "TRELLIS.2 checkpoints not downloaded")))
+        needs=_any_pipeline))
 
     add(ModelSpec(
         stage="texture", key="trellis2_mesh", label="TRELLIS.2 texture on any mesh",
@@ -514,5 +518,4 @@ def register(registry):
                              "dropped). Off: keep the given surface and only simplify it.")),
         accepts_external_mesh=True,
         description="Encodes the mesh with TRELLIS.2's shape encoder and samples a texture on it.",
-        available=lambda: _why(encoder_present() and bool(tex_pipelines(1024) or tex_pipelines(512)),
-                               "TRELLIS.2 shape encoder or texture checkpoints not downloaded")))
+        needs=_mesh_texture))

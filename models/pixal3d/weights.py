@@ -25,6 +25,15 @@ FLOW_FILES = ("ss_flow_img_dit_1_3B_64_bf16", "slat_flow_img2shape_dit_1_3B_512_
 NAF_URL = "https://github.com/valeoai/NAF/releases/download/model/naf_release.pth"
 NAF_SHA256 = "c096c1ab2217a5c3ac136365f721685e2201379cb69d509cfb0261183847c98f"
 MOGE_REPO, MOGE_REVISION = "Ruicheng/moge-2-vitl", "39c4d5e957afe587e04eec59dc2bcc3be5ecd968"
+# What download() fetches, in its order: name in the pinned repository -> (bytes, SHA-256, bytes kept on disk). The
+# kept sizes are the converted files, measured.
+DOWNLOADS = {f"ckpts/{flow}.safetensors": row for flow, row in zip(FLOW_FILES, (
+    (5359822584, "6d0147bb347eb61fa81c304cc68c7fd69d447e91870357a549b47e1d0fd77242", 2715997464),
+    (5546764048, "63569838c1da93f010e2fa805b202ecf802cc758830230abac202a81b70e5b45", 2808567088),
+    (5546764048, "3e6d1df0e62bc5bc863320d1d63d6b996235eef4abb8b851e878c88f316369f1", 2808567088),
+    (5546960656, "65df179ad02f9e92bc18335d7861fadd95f268e6249217352468dd83cb79d1d0", 2808763696)))}
+DOWNLOADS["model.pt"] = (1305030700, "3eefd4abb2102f38f12b2d1992e5ff15e4923e5431c67dd494afe157e0111cd5", 1304890092)
+DOWNLOADS["naf_release.pth"] = (2664431, NAF_SHA256, 2664431)
 
 
 def module_dtypes(config_path):
@@ -53,9 +62,9 @@ def convert_flow(src, dst):
             want = dtypes.get(key)
             out[key] = t.to(want) if want is not None and not t.is_complex() else t
     Path(dst).parent.mkdir(parents=True, exist_ok=True)
-    save_file(out, f"{dst}.safetensors.tmp")
-    os.replace(f"{dst}.safetensors.tmp", f"{dst}.safetensors")
     shutil.copyfile(f"{src}.json", f"{dst}.json")
+    save_file(out, f"{dst}.safetensors.tmp")
+    os.replace(f"{dst}.safetensors.tmp", f"{dst}.safetensors")    # last: its presence means "converted"
     return {"tensors": len(out), "bytes": os.path.getsize(f"{dst}.safetensors")}
 
 
@@ -68,7 +77,8 @@ def convert_moge(model_pt, out_dir):
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     (out / "moge.json").write_text(json.dumps(ckpt["model_config"], indent=1))
-    save_file({k: v.contiguous() for k, v in ckpt["model"].items()}, str(out / "moge.safetensors"))
+    save_file({k: v.contiguous() for k, v in ckpt["model"].items()}, str(out / "moge.safetensors.tmp"))
+    os.replace(out / "moge.safetensors.tmp", out / "moge.safetensors")
     return out
 
 
@@ -95,25 +105,70 @@ def sha256(path):
     return h.hexdigest()
 
 
-def download(out_dir, keep_fp32=False):
-    """Fetch the pinned Pixal3D files one flow at a time, convert, drop the fp32 file (peak disk: one fp32 file)."""
+def _kept(out, name):
+    """The file that a download ends as."""
+    return Path(out) / ("moge/moge.safetensors" if name == "model.pt" else name)
+
+
+def steps():
+    return [(name, size, kept) for name, (size, _, kept) in DOWNLOADS.items()]
+
+
+def progress(out_dir):
+    """[(name, done, bytes to download, bytes kept)]: file checks only."""
+    return [(name, _kept(out_dir, name).exists(), size, kept) for name, size, kept in steps()]
+
+
+def partial_bytes(out_dir, name):
+    """Bytes of a download not converted yet that are already on disk (hf_hub_download resumes them)."""
+    tmp = Path(out_dir) / "_fp32"
+    parts = [tmp / name] + list((tmp / ".cache" / "huggingface" / "download").rglob(f"*.{DOWNLOADS[name][1]}.incomplete"))
+    return max(p.stat().st_size if p.exists() else 0 for p in parts)
+
+
+def complete(out_dir):
+    out = Path(out_dir)
+    return (all(done for _, done, _, _ in progress(out)) and (out / "pipeline.json").exists()
+            and (out / "moge" / "moge.json").exists()
+            and all((out / "ckpts" / f"{flow}.json").exists() for flow in FLOW_FILES))
+
+
+def _fetch(repo, name, revision, tmp, report):
     from huggingface_hub import hf_hub_download
+    report("download", name)
+    path = hf_hub_download(repo, name, revision=revision, local_dir=tmp)
+    if name in DOWNLOADS:
+        report("check", name)
+        if sha256(path) != DOWNLOADS[name][1]:
+            os.remove(path)
+            raise RuntimeError(f"{name} arrived damaged (SHA-256) and was removed: try again")
+    return path
+
+
+def download(out_dir, keep_fp32=False, report=lambda phase, name: None):
+    """Fetch the pinned Pixal3D files one flow at a time, convert, drop the fp32 file (peak disk: one fp32 file more
+    than what is kept). Resumes: converted files are skipped, partial downloads continue.
+    report(phase, name): phase "download" | "check" | "convert"."""
     out = Path(out_dir)
     tmp = out / "_fp32"
     out.mkdir(parents=True, exist_ok=True)
     for name in ("pipeline.json", "LICENSE", "NOTICE"):
-        shutil.copyfile(hf_hub_download(REPO, name, revision=REVISION, local_dir=tmp), out / name)
+        if not (out / name).exists():
+            shutil.copyfile(_fetch(REPO, name, REVISION, tmp, report), out / name)
     for flow in FLOW_FILES:
-        if (out / "ckpts" / f"{flow}.safetensors").exists():
+        name = f"ckpts/{flow}.safetensors"
+        if (out / name).exists() and (out / "ckpts" / f"{flow}.json").exists():
             continue
-        for ext in ("json", "safetensors"):
-            hf_hub_download(REPO, f"ckpts/{flow}.{ext}", revision=REVISION, local_dir=tmp)
+        _fetch(REPO, f"ckpts/{flow}.json", REVISION, tmp, report)
+        _fetch(REPO, name, REVISION, tmp, report)
+        report("convert", name)
         print(flow, convert_flow(tmp / "ckpts" / flow, out / "ckpts" / flow), flush=True)
         if not keep_fp32:
-            (tmp / "ckpts" / f"{flow}.safetensors").unlink()
+            (tmp / name).unlink()
     moge = out / "moge"
     if not (moge / "moge.safetensors").exists():
-        pt = hf_hub_download(MOGE_REPO, "model.pt", revision=MOGE_REVISION, local_dir=tmp)
+        pt = _fetch(MOGE_REPO, "model.pt", MOGE_REVISION, tmp, report)
+        report("convert", "model.pt")
         convert_moge(pt, moge)
         os.remove(pt)
     if not keep_fp32:
@@ -121,9 +176,10 @@ def download(out_dir, keep_fp32=False):
     naf = out / "naf_release.pth"
     if not naf.exists():
         import urllib.request
+        report("download", naf.name)
         urllib.request.urlretrieve(NAF_URL, f"{naf}.tmp")
         digest = sha256(f"{naf}.tmp")
-        if NAF_SHA256 is not None and digest != NAF_SHA256:
+        if digest != NAF_SHA256:
             raise RuntimeError(f"naf_release.pth sha256 {digest} != pinned {NAF_SHA256}")
         os.replace(f"{naf}.tmp", naf)
     return out

@@ -10,7 +10,9 @@ Three stages, each with interchangeable models (docs/MODEL_REGISTRY.md is the hu
 A model lives in a module of the `stages` package (`stages/<name>.py` or `stages/<name>/__init__.py`) that
 defines `register(registry)`. `discover()` imports every such module and calls it. Importing a module must be
 cheap and must not fail when the model's optional dependencies or weights are missing: heavy imports go
-inside the factory, and `ModelSpec.available()` says whether the model can run here.
+inside the factory, and `ModelSpec.available()` says whether the model can run here (packages; missing weights do not count).
+
+The weights each model needs, their sizes and the download are in model_weights.py; `ModelSpec.status()` joins the two.
 
 This file has no torch/trimesh imports at module level so that the registry can be listed anywhere.
 """
@@ -59,6 +61,13 @@ class Option:
     info: str = ""
 
 
+@dataclass(frozen=True)
+class Status:
+    state: str                            # "ready" | "download" (can run here, weights missing) | "unavailable"
+    reason: str = ""                      # when not ready
+    missing: tuple = ()                   # model_weights.Item, ... to download
+
+
 @dataclass
 class ModelSpec:
     stage: str                            # one of STAGES
@@ -80,10 +89,13 @@ class ModelSpec:
     # the normal mode uses it; another background still works, the job records a warning). None = the stage default
     preferred_background: Optional[str] = None
     description: str = ""
-    available: Callable[[], tuple] = lambda: (True, "")   # -> (ok, reason when not ok)
+    # -> (ok, reason when not ok): can it run here (e.g. Python packages)? Missing weights are `needs`' business
+    available: Callable[[], tuple] = lambda: (True, "")
+    # (options chosen or None) -> keys of model_weights.ITEMS the model reads, e.g. lambda extra: ("triposg",)
+    needs: Callable[[Optional[dict]], tuple] = lambda extra=None: ()
 
-    def check(self) -> tuple:
-        """(ok, reason): the model's own availability plus the declared backend and platform."""
+    def runnable(self) -> tuple:
+        """(ok, reason): the declared backend and platform plus the model's own availability, weights aside."""
         if current_backend() not in self.requirements.backends:
             return False, f"not supported on {current_backend()}"
         if current_platform() not in self.requirements.platforms:
@@ -92,6 +104,26 @@ class ModelSpec:
             return self.available()
         except Exception as e:  # a broken check must not break the listing
             return False, f"availability check failed: {e}"
+
+    def status(self, extra=None) -> Status:
+        """Read from the disk at every call, without network: after a download it changes without a restart."""
+        ok, why = self.runnable()
+        if not ok:
+            return Status("unavailable", why)
+        try:
+            from model_weights import missing
+            items = tuple(missing(self.needs(extra)))
+        except Exception as e:
+            return Status("unavailable", f"weights check failed: {type(e).__name__}: {e}")
+        if not items:
+            return Status("ready")
+        size = sum(i.download_bytes for i in items) / 1e9
+        return Status("download", f"weights not downloaded ({size:.1f} GB): {', '.join(i.name for i in items)}", items)
+
+    def check(self) -> tuple:
+        """(ok, reason): ready to run now, weights included."""
+        s = self.status()
+        return s.state == "ready", s.reason
 
 
 # ----------------------------------------------------------------------------- data passed between stages
@@ -277,7 +309,8 @@ class Registry:
         return self.specs[stage][key]
 
     def list(self, stage, only_available=True):
-        """Specs of a stage, the default first; with only_available, the ones that can run here."""
+        """Specs of a stage, the default first. only_available: the ones ready to run; False: all of them, also those
+        whose weights are to be downloaded and those that cannot run here (spec.status() tells them apart)."""
         out = sorted(self.specs[stage].values(), key=lambda s: (not s.default, s.key))
         return [s for s in out if s.check()[0]] if only_available else out
 
@@ -306,10 +339,12 @@ class Registry:
         rows = []
         for stage in STAGES:
             for s in self.list(stage, only_available=only_available):
-                ok, why = s.check()
+                st = s.status()
                 r = s.requirements
                 rows.append({"stage": stage, "key": s.key, "label": s.label, "default": s.default,
-                             "available": ok, "reason": why, "vram_gib": r.vram_gib, "ram_gib": r.ram_gib,
+                             "available": st.state == "ready", "state": st.state, "reason": st.reason,
+                             "missing": [i.key for i in st.missing],
+                             "download_bytes": sum(i.download_bytes for i in st.missing), "vram_gib": r.vram_gib, "ram_gib": r.ram_gib,
                              "backends": sorted(r.backends), "platforms": sorted(r.platforms),
                              "license": r.license, "state_format": s.state_format,
                              "accepts_states": list(s.accepts_states),
@@ -339,16 +374,6 @@ def discover(registry: Registry = REGISTRY) -> Registry:
     if registry is REGISTRY:
         _DISCOVERED = True
     return registry
-
-
-def weights_present(repo, revision) -> bool:
-    """True when a pinned Hugging Face snapshot is in the local cache (no network)."""
-    try:
-        from huggingface_hub import snapshot_download
-        snapshot_download(repo, revision=revision, local_files_only=True)
-        return True
-    except Exception:
-        return False
 
 
 def options_with_defaults(spec: ModelSpec, extra: dict) -> dict:

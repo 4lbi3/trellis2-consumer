@@ -61,7 +61,7 @@ NVIDIA on native Windows (`setup.ps1`):
 
 Both:
 
-- Disk: ~6–11 GB for the environment, 9–14 GB for the models (only those of the chosen pipeline).
+- Disk: ~6–11 GB for the environment, 11.5–14 GB for the models (only those of the chosen pipeline).
 - A Hugging Face account that accepted the DINOv3 license (`hf auth login`).
 
 ## Install
@@ -243,17 +243,18 @@ as cubes or flat cards), stage 2 offers TripoSG: its published weights (MIT) run
 run. Shape only: texture it with TRELLIS.2 on any mesh. Allocator reserved peak on one face close-up: 3.1 GiB (RTX
 3060 12 GB, Linux), 3.7 GiB (6 GB laptop, Windows), 4.8 GiB (Radeon 780M); about 2 min per image on an RTX 3060 and
 9–13 min on the Radeon 780M. The whole staged process peaked at 4.0–6.0 GiB of RAM on that one image. Its weights are
-an extra download, 7.5 GB on top of the base models: `python download_models.py --with-triposg` also downloads those
+an extra download, 7.95 GB on top of the base models: `python download_models.py --with-triposg` also downloads those
 first if they are missing (DINOv3 access required). An environment set up before scikit-image was added to
 `requirements-lock.txt` needs setup.sh (setup.ps1) again. Details: `stages/triposg/README.md`.
 
-**Pixal3D shapes and textures (optional).** A TRELLIS.2-family model that follows the photo closely on the visible side
-(faces, close-ups): a stage 2 model with its own native texture in stage 3 (`models/pixal3d/`). Its weights (MIT) are an
-extra download, ~11 GB after conversion and ~16 GB at the peak: `python download_models.py --pixal3d` also downloads the
-base models first if they are missing (DINOv3 access required). `setup.sh` and `setup.ps1` install its two packages
-(MoGe-2 and utils3d-moge); an environment set up without them needs setup.sh (setup.ps1) again. It is offered on Linux
-and native Windows, not under WSL2 (not measured there). The pinned Pixal3D `pipeline.json` names RMBG-2.0 in its rembg
-field, which our code never reads: background removal for Pixal3D is always BiRefNet.
+**Pixal3D shapes and textures (optional).** A TRELLIS.2-family model that follows the photo closely on the visible
+side (faces, close-ups): a stage 2 model with its own native texture in stage 3 (`models/pixal3d/`). Its weights (MIT)
+are an extra download of 23.3 GB, of which 12.4 GB stay after conversion (16.7 GB on disk at the peak, computed from
+the file sizes): `python download_models.py --pixal3d` also downloads the base models first if they are missing
+(DINOv3 access required). `setup.sh` and `setup.ps1` install its two packages (MoGe-2 and utils3d-moge); an
+environment set up without them needs setup.sh (setup.ps1) again. It is offered on Linux and native Windows, not under
+WSL2 (not measured there). The pinned Pixal3D `pipeline.json` names RMBG-2.0 in its rembg field, which our code never
+reads: background removal for Pixal3D is always BiRefNet.
 
 **Photo reprojection (opt-in).** The input photo is projected onto the texels its camera sees and blended into the
 base color (screened Poisson on the texture atlas; metallic, roughness, normal map and geometry untouched). The
@@ -277,10 +278,14 @@ python -m stages.cli texture trellis2_mesh JOB --mesh MESH.glb --opt resolution=
 python -m stages.cli post reproject JOB --opt landmarks=true
 ```
 
-**More models.** Each stage's models are modules of the `stages` package, registered at start-up; a model is listed
-only where it can run (backend, platform, weights downloaded). The interface, the memory rules (6 GB GPU, 8 GiB
-RAM, CUDA and ROCm) and the license rules a model must meet are in [docs/MODEL_REGISTRY.md](docs/MODEL_REGISTRY.md).
-The normal mode's model choice lists any other shape model registered here (its shape, then TRELLIS.2's texture).
+**Downloads.** `model_weights.py` holds what every model needs (pinned revision, real size, license) and the one
+download function behind `download_models.py`: it checks the free disk space first, and a stopped download resumes.
+
+**More models.** Each stage's models are modules of the `stages` package, registered at start-up; a model is either
+ready, waiting for its weights, or unable to run here (backend, platform, packages): `python -m stages.registry` tells
+which. The interface, the memory rules (6 GB GPU, 8 GiB RAM, CUDA and ROCm) and the license rules a model must meet
+are in [docs/MODEL_REGISTRY.md](docs/MODEL_REGISTRY.md). The normal mode's model choice lists any other shape model
+registered here (its shape, then TRELLIS.2's texture).
 
 ## What changes compared with TRELLIS.2
 

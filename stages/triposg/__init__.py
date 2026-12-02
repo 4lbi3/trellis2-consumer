@@ -19,8 +19,6 @@ ENV = "TRIPOSG_WEIGHTS"
 FILES = ("model_index.json", "feature_extractor_dinov2/preprocessor_config.json",
          "image_encoder_dinov2/config.json", "image_encoder_dinov2/model.safetensors",
          "transformer/diffusion_pytorch_model.safetensors", "vae/diffusion_pytorch_model.safetensors")
-DOWNLOAD_PATTERNS = ["model_index.json", "feature_extractor_dinov2/*", "image_encoder_dinov2/*", "transformer/*",
-                     "vae/*", "README.md", "LICENSE*"]
 GUIDANCE, STEPS = 7.0, 50
 # import name -> pinned requirement, the same pins as requirements-lock.txt (checked by tests/triposg/registry_check.py).
 # An environment set up before they were added to the lock does not have them.
@@ -97,8 +95,8 @@ def _available():
     if missing:
         why.append(f"missing Python packages: run setup.sh (setup.ps1 on Windows) again, or "
                    f"uv pip install -p \"{sys.executable}\" --no-deps {' '.join(missing)}")
-    if weights_dir() is None:
-        why.append(f"weights not downloaded (python download_models.py --with-triposg, or {ENV})")
+    if os.environ.get(ENV) and weights_dir() is None:     # a download would not help: the variable wins over it
+        why.append(f"{ENV} names a folder without the TripoSG weights")
     return not why, "; ".join(why)
 
 
@@ -123,7 +121,7 @@ def _spec():
         options=(Option("guidance", GUIDANCE, "Guidance scale", minimum=1, maximum=15),),
         description="TripoSG geometry (MIT weights, our clean-room implementation): heads, faces and hair where "
                     "TRELLIS.2 gives blocky shapes. Shape only: texture it with trellis2_mesh.",
-        available=_available,
+        available=_available, needs=lambda extra=None: ("triposg",),
     )
 
 

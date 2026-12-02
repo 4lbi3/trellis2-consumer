@@ -20,7 +20,7 @@ TripoSG (`stages/triposg/`) and Pixal3D are added as stage-2 modules against it.
 2. Define `register(registry)` that calls `registry.add(ModelSpec(...))` once per selectable model:
 
 ```python
-from stages.registry import ModelSpec, Option, Requirements, ShapeResult, weights_present
+from stages.registry import ModelSpec, Option, Requirements, ShapeResult
 
 REPO, REV = "some-org/some-model", "0123abcd..."      # pinned revision, always
 
@@ -42,11 +42,14 @@ def register(registry):
                                   license="code MIT, weights MIT", weights=((REPO, REV),),
                                   measured_on="RTX 3060 Laptop 6 GB, Radeon 780M"),
         options=(Option("guidance", 7.0, "Guidance scale", minimum=1, maximum=15),),
-        available=lambda: (weights_present(REPO, REV), "weights not downloaded"),
+        needs=lambda extra=None: ("mymodel",),        # keys of model_weights.ITEMS; `available` is for packages only
     ))
 ```
 
-3. `python -m stages.registry` lists every model, whether it is available here and why not, and modules that
+3. `ModelSpec.status()` is "ready", "download" (can run here, weights missing: `missing` has the items and their sizes) or
+   "unavailable" (backend, platform, packages). It reads the disk at every call. `registry.list(stage)` returns the ready
+   models, `registry.list(stage, only_available=False)` all of them; `model_weights.plan(specs)` sums what a run needs.
+4. `python -m stages.registry` lists every model, whether it is available here and why not, and modules that
    failed to import. `python -m stages.cli` runs one stage from the command line (see "Command line").
 
 ## Data between stages
@@ -97,10 +100,11 @@ def register(registry):
 - **One model on the GPU at a time.** A call leaves no weights on the GPU when it returns. RAM caches are allowed
   within the declared `ram_gib`; `unload()` drops them (the framework calls it when another model needs room).
 - **Offline at run time.** Weights come from the local Hugging Face cache at a **pinned revision**, listed in
-  `Requirements.weights` so that the download script can fetch them. No network access in `generate()`.
+  `Requirements.weights`, and declared as a `model_weights.Item` (files, real sizes, SHA-256, license, gated) so that
+  `fetch()` can download them. No network access in `generate()`.
 - **Deterministic.** Same input, params and seed → same output on the same machine. Record the seed in `info`.
 - **Backends and platforms** declared in `Requirements` (`cuda`, `rocm`; `linux`, `wsl`, `windows`). The UI lists
-  a model only where `ModelSpec.check()` passes (backend, platform, `available()`).
+  a model as ready only where `ModelSpec.check()` passes (backend, platform, `available()`, weights of `needs`).
 - **Licenses.** Code and weights MIT, Apache-2.0 or BSD for anything in the default path. Anything else needs an
   explicit decision before it is added. Record the model in `LICENSES_INVENTORY.md`. Excluded: RMBG (any
   version), Hunyuan-licensed code or weights.
