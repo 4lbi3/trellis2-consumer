@@ -847,7 +847,7 @@ how many parts split-K divides each sum into) by timing every candidate, the fir
 shape. It keeps the winners in an autotune file. This had three costs:
 
 - **a wait on first use**: 50–110 s extra in the shape decoder on the first object of an install, and
-  again, shorter, on objects of new sizes (8 objects in a row: 124 shapes tuned, ~190 s);
+  again, shorter, on objects of new sizes (4 objects, two pipelines each: 124 shapes tuned, ~190 s);
 - **different output on each install**: the winner follows the timing noise. Two installs on the
   same GPU model (RTX 3060) disagreed on 6.6% of the shapes, which changed the GLB bytes of 3 of 4
   objects at `512`. The order of earlier objects mattered too;
