@@ -86,13 +86,11 @@ if [ "$BACKEND" = cuda ]; then
 fi
 uv pip install -q -p "$PY" -r "$LOCK"
 uv pip install -q -p "$PY" --no-deps "$UTILS3D"   # --no-deps: keeps plyfile (GPL) out
-if [ "${WITH_PIXAL3D:-0}" = 1 ]; then
-  # opt-in model models/pixal3d: MoGe-2 camera estimation (MIT) and its geometry helpers (MIT), pure Python;
-  # --no-deps: only the v2 inference path is used (no gradio, no FlexGEMM fork, no numpy pin)
-  uv pip install -q -p "$PY" --no-deps \
-    "moge @ git+https://github.com/microsoft/MoGe.git@74fbce054ebed49800de42d0ad0e83495065719a" \
-    "utils3d-moge @ git+https://github.com/EasternJournalist/utils3d-moge.git@62f09d58509485564e24d5d9f6aac9ee9ebc0c37"
-fi
+# models/pixal3d: MoGe-2 camera estimation (MIT) and its geometry helpers (MIT), pure Python;
+# --no-deps: only the v2 inference path is used (no gradio, no FlexGEMM fork, no numpy pin)
+uv pip install -q -p "$PY" --no-deps \
+  "moge @ git+https://github.com/microsoft/MoGe.git@74fbce054ebed49800de42d0ad0e83495065719a" \
+  "utils3d-moge @ git+https://github.com/EasternJournalist/utils3d-moge.git@62f09d58509485564e24d5d9f6aac9ee9ebc0c37"
 
 if [ "$BACKEND" = cuda ] && [ "${FLASH_ATTN:-wheel}" != 0 ]; then
   # Same version as upstream TRELLIS.2 (its setup.sh: flash-attn==2.7.3). SDPA is not bit-identical to it,

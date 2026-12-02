@@ -182,8 +182,8 @@ The normal mode turns an image into a GLB in one go. The staged mode (the **Stag
 | Stage | Models | Saved result |
 |---|---|---|
 | 1. Background removal | BiRefNet (MIT, the normal mode's) | `background/<model>/rgba.png` |
-| 2. Shape | TRELLIS.2 `512`, `1024`, `1024_cascade`; TripoSG (optional, characters and faces); or an uploaded mesh (`.glb`, `.obj`, `.ply`) | `shape/<model>-s<seed>/mesh.glb` (+ `state.pt`, `preview.glb`) |
-| 3. Texture and export | TRELLIS.2 native (for TRELLIS.2 shapes); TRELLIS.2 on any mesh | `texture/<model>/model.glb` |
+| 2. Shape | TRELLIS.2 `512`, `1024`, `1024_cascade`; TripoSG (optional, characters and faces); Pixal3D (optional, faces and portraits); or an uploaded mesh (`.glb`, `.obj`, `.ply`) | `shape/<model>-s<seed>/mesh.glb` (+ `state.pt`, `preview.glb`) |
+| 3. Texture and export | TRELLIS.2 native (for TRELLIS.2 shapes); TRELLIS.2 on any mesh; Pixal3D native (for Pixal3D shapes) | `texture/<model>/model.glb` |
 | + Photo reprojection (opt-in, off by default) | front view of the photo blended into the texture, optional face landmarks | `texture/<model>/post/reproject/model.glb` |
 
 Every stage writes its result and a `meta.json` (model, parameters, parent result, time, GPU and RAM peaks) into
@@ -246,6 +246,14 @@ run. Shape only: texture it with TRELLIS.2 on any mesh. Allocator reserved peak 
 an extra download, 7.5 GB on top of the base models: `python download_models.py --with-triposg` also downloads those
 first if they are missing (DINOv3 access required). An environment set up before scikit-image was added to
 `requirements-lock.txt` needs setup.sh (setup.ps1) again. Details: `stages/triposg/README.md`.
+
+**Pixal3D shapes and textures (optional).** A TRELLIS.2-family model that follows the photo closely on the visible side
+(faces, close-ups): a stage 2 model with its own native texture in stage 3 (`models/pixal3d/`). Its weights (MIT) are an
+extra download, ~11 GB after conversion and ~16 GB at the peak: `python download_models.py --pixal3d` also downloads the
+base models first if they are missing (DINOv3 access required). `setup.sh` and `setup.ps1` install its two packages
+(MoGe-2 and utils3d-moge); an environment set up without them needs setup.sh (setup.ps1) again. It is offered on Linux
+and native Windows, not under WSL2 (not measured there). The pinned Pixal3D `pipeline.json` names RMBG-2.0 in its rembg
+field, which our code never reads: background removal for Pixal3D is always BiRefNet.
 
 **Photo reprojection (opt-in).** The input photo is projected onto the texels its camera sees and blended into the
 base color (screened Poisson on the texture atlas; metallic, roughness, normal map and geometry untouched). The

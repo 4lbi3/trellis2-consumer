@@ -29,8 +29,7 @@ $CudaIndex = "https://download.pytorch.org/whl/cu124"
 # Triton for Windows (MIT), needed by FlexGEMM's sparse convolution kernels; 3.2 pairs with PyTorch 2.6
 $TritonPin = "triton-windows==3.2.0.post21"
 $Utils3d = "git+https://github.com/EasternJournalist/utils3d.git@9a4eb15e4021b67b12c460c7057d642626897ec8"
-# Opt-in model models\pixal3d (set $env:WITH_PIXAL3D = "1" before running, as WITH_PIXAL3D=1 ./setup.sh): MoGe-2 camera
-# estimation (MIT) and its geometry helpers (MIT), pure Python, the same pins as setup.sh
+# models\pixal3d: MoGe-2 camera estimation (MIT) and its geometry helpers (MIT), pure Python, the same pins as setup.sh
 $Moge = "moge @ git+https://github.com/microsoft/MoGe.git@74fbce054ebed49800de42d0ad0e83495065719a"
 $Utils3dMoge = "utils3d-moge @ git+https://github.com/EasternJournalist/utils3d-moge.git@62f09d58509485564e24d5d9f6aac9ee9ebc0c37"
 $Sources = @(
@@ -87,10 +86,8 @@ Get-Content (Join-Path $Root "requirements-lock.txt") | Where-Object { $_ -notma
 Run uv pip install -q -p $Py -r $Lock $TritonPin
 Run uv pip install -q -p $Py --no-deps $Utils3d   # --no-deps: keeps plyfile (GPL) out
 Remove-Item $Lock
-if ($env:WITH_PIXAL3D -eq "1") {
-    # --no-deps: only the v2 inference path is used (no gradio, no FlexGEMM fork, no numpy pin)
-    Run uv pip install -q -p $Py --no-deps $Moge $Utils3dMoge
-}
+# --no-deps: only the v2 inference path is used (no gradio, no FlexGEMM fork, no numpy pin)
+Run uv pip install -q -p $Py --no-deps $Moge $Utils3dMoge
 
 if ($FlashAttnWheel) {
     Step "flash-attn from $FlashAttnWheel (attention of the original TRELLIS.2; optional)"

@@ -180,7 +180,7 @@ SOFTWARE.
 
 ## Pixal3D (adapted in `models/pixal3d/`)
 
-https://github.com/TencentARC/Pixal3D — commit `f7cf38429b0bd264f1995f0f8743a88b1c728b94`. The opt-in Pixal3D model
+https://github.com/TencentARC/Pixal3D — commit `f7cf38429b0bd264f1995f0f8743a88b1c728b94`. The Pixal3D model
 re-implements its pipeline, projection attention and view-aligned conditioning on the fork's TRELLIS.2 code
 (`models/pixal3d/flow.py`, `cond.py`, `pipeline.py`). Weights: `TencentARC/Pixal3D` (MIT, NOTICE: "code, parameters,
 weights").

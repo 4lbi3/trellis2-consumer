@@ -6,8 +6,8 @@ its result so that a run can stop, be inspected, switch model and resume from an
 | Stage | Interface | In | Out | Built-in models |
 |---|---|---|---|---|
 | 1 `background` | `BackgroundRemover.remove(image, ctx)` | PIL image | PIL RGBA cut-out, not cropped | `birefnet` (default) |
-| 2 `shape` | `ShapeGenerator.generate(rgba, params, ctx)` | RGBA | `ShapeResult(mesh, state, info)` | `trellis2_512` (default), `trellis2_1024`, `trellis2_1024_cascade`, `triposg` (optional weights) |
-| 3 `texture` | `Texturer.texture(mesh, rgba, params, output, ctx, state=None)` | mesh + RGBA (+ state) | GLB file | `trellis2` (native, needs TRELLIS.2 state), `trellis2_mesh` (any mesh) |
+| 2 `shape` | `ShapeGenerator.generate(rgba, params, ctx)` | RGBA | `ShapeResult(mesh, state, info)` | `trellis2_512` (default), `trellis2_1024`, `trellis2_1024_cascade`, `triposg`, `pixal3d` (optional weights) |
+| 3 `texture` | `Texturer.texture(mesh, rgba, params, output, ctx, state=None)` | mesh + RGBA (+ state) | GLB file | `trellis2` (native, needs TRELLIS.2 state), `trellis2_mesh` (any mesh), `pixal3d` (native, needs Pixal3D state) |
 | + `post` | `GlbPostProcess.apply(glb, rgba, output, ctx, **options)` | GLB + RGBA | GLB file | `reproject` (photo reprojection + face landmarks, opt-in) |
 
 The code is `stages/registry.py` (protocols, dataclasses, registry, discovery). This page is its contract.

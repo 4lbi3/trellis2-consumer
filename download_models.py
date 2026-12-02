@@ -3,7 +3,7 @@
 Model revisions are pinned (PINS) for reproducible results.
 Usage: python download_models.py --pipelines 512 [1024] [1024_cascade] [--pixal3d]
 DINOv3 is gated: run `hf auth login` with an account that accepted its license.
---pixal3d also fetches Pixal3D (opt-in model, models/pixal3d/): its four flow models at a pinned revision, converted
+--pixal3d also fetches Pixal3D (optional weights, models/pixal3d/): its four flow models at a pinned revision, converted
 to their run dtype (bf16 blocks; exact, half the size), MoGe-2 (camera estimation) and the NAF upsampler weights,
 into cache/pixal3d/<revision>/. Its decoders, DINOv3 and BiRefNet are the TRELLIS.2 files above (byte-identical).
 """
@@ -47,7 +47,7 @@ def main():
     parser.add_argument("--with-rmbg2", action="store_true",
                         help="also download RMBG-2.0 (CC BY-NC, gated)")
     parser.add_argument("--pixal3d", action="store_true",
-                        help="also download Pixal3D (MIT, opt-in model): ~11 GB after conversion, ~16 GB peak")
+                        help="also download Pixal3D's weights (MIT): ~11 GB after conversion, ~16 GB peak")
     args = parser.parse_args()
 
     repo = "microsoft/TRELLIS.2-4B"

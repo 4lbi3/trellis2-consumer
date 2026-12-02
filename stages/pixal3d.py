@@ -15,7 +15,6 @@ Mesh frame: glTF (+Y up, subject facing +Z = the input camera), inside the unit 
 from __future__ import annotations
 
 import importlib.util
-import os
 import sys
 from pathlib import Path
 
@@ -40,9 +39,6 @@ TRELLIS = (("microsoft/TRELLIS.2-4B", "af44b45f2e35a493886929c6d786e563ec68364d"
 PEAK_VRAM_GIB, PEAK_RAM_GIB = 4.9, 7.1
 MEASURED_ON = ("RTX 3060 Laptop 6 GB (native Windows), Radeon 780M (ROCm, allocator capped at 5.0 GiB), "
                "RTX 3060 12 GB (Linux, capped at 5.0 GiB); WSL2 not measured")
-# Not offered until the release gate passes (docs/MODEL_REGISTRY.md: regression of the default path, the device checks
-# on the commit being merged). Until then the model is listed as unavailable unless this variable is 1.
-ENABLE_ENV = "TRELLIS_ENABLE_PIXAL3D"
 PLATFORMS = frozenset({"linux", "windows"})   # WSL2 added once measured there
 
 
@@ -70,12 +66,10 @@ def model_paths():
 
 def available():
     """No import of torch or of the model code: files, pinned snapshots and find_spec only."""
-    if os.environ.get(ENABLE_ENV) != "1":
-        return False, f"not released yet (release gate pending); {ENABLE_ENV}=1 enables it for testing"
     why = []
     missing = [pin for name, pin in PACKAGES.items() if importlib.util.find_spec(name) is None]
     if missing:
-        why.append("missing Python packages: run setup.sh (setup.ps1 on Windows) again with WITH_PIXAL3D=1, or "
+        why.append("missing Python packages: run setup.sh (setup.ps1 on Windows) again, or "
                    f"uv pip install -p \"{sys.executable}\" --no-deps " + " ".join(f'"{m}"' for m in missing))
     from models.pixal3d.weights import FLOW_FILES     # constants; the module imports torch only inside its functions
     d = converted_dir()
