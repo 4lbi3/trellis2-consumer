@@ -4,8 +4,16 @@ Image → mesh with the published TripoSG weights ([VAST-AI/TripoSG](https://hug
 run by our own implementation in pure PyTorch. It is meant for characters and faces, where TRELLIS.2's shape is weak
 (close-up portraits come out as cubes or flat cards). Textures come from the fork's texturers (`trellis2_mesh`).
 
-**Status: work in progress, not shipped.** It will be selectable only after it fits a 6 GB GPU (device peak ≤ 5.0 GiB)
-and runs on AMD (ROCm), both measured; see `docs/MODEL_REGISTRY.md`.
+**Status: optional stage-2 model `triposg` of the staged mode** (`docs/MODEL_REGISTRY.md`), measured within the ship
+limits on a 6 GB laptop (native Windows), an RTX 3060 12 GB (Linux) and a Radeon 780M (ROCm); see "Memory". It is
+listed when its weights are there: `python download_models.py --with-triposg` (the pinned snapshot, 7.5 GB), or a
+folder with the same layout named by `TRIPOSG_WEIGHTS` (e.g. the reduced fp16 set of
+`tests/triposg/laptop/make_laptop_weights.py`, 3.7 GB, same results). Shape only: texture it with `trellis2_mesh`.
+
+```bash
+python -m stages.cli shape triposg JOB --seed 42 [--opt guidance=7.0]
+python -m stages.cli texture trellis2_mesh JOB --opt resolution=1024
+```
 
 ## How this implementation was written (clean room)
 
@@ -66,7 +74,7 @@ not bit-identical to CUDA: ROCm's random generator gives different initial noise
 embedding differs by up to 0.1, and from the same noise and embedding the fp16 latents drift apart over 50 steps (max
 abs 2.8–3.1) — a different sample of the same quality.
 
-**6 GB laptop (RTX 3060 Laptop 6 GB, native Windows, commit 05a7ba0, fp32 weights)**, 5.0 GiB cap, Windows allocator
+**6 GB laptop (RTX 3060 Laptop 6 GB, native Windows, fp32 weights)**, 5.0 GiB cap, Windows allocator
 settings of the fork (`garbage_collection_threshold:0.8,max_split_size_mb:256`, no expandable segments), no OOM:
 
 | Image | Total | Sampling | Decoding | Device peak | PyTorch reserved | PyTorch allocated | Faces (Linux) |
@@ -76,5 +84,5 @@ settings of the fork (`garbage_collection_threshold:0.8,max_split_size_mb:256`, 
 
 Cross-platform: Windows and Linux CUDA builds are not bit-identical either; the braids bust differs by 0.9% in face
 count, the expected fp16 drift (the network and the code are the same). Process RSS peak on the laptop: 2.33 GiB
-(face close-up, rerun with commit 4616cdb: 144 s, same device peaks, same 3,917,950 faces as the first run, so the
+(face close-up, rerun with the fixed RSS probe: 144 s, same device peaks, same 3,917,950 faces as the first run, so the
 result is deterministic on Windows too).

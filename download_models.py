@@ -17,6 +17,8 @@ PINS = {
     "ZhengPeng7/BiRefNet": "e2bf8e4460fc8fa32bba5ea4d94b3233d367b0e4",
     # only for --rembg rmbg2 (non-commercial license, gated)
     "briaai/RMBG-2.0": "5df4c9c76d8170882c34f6986e848ee07fd0ba43",
+    # only for --with-triposg (optional shape model of the staged mode; weights MIT, our own code in stages/triposg)
+    "VAST-AI/TripoSG": "2c1c516d22d58db486a058d98d31bb6177344e06",
 }
 # Flow models NOT loaded or downloaded for each TRELLIS.2 pipeline type.
 # "1024_cascade" uses the 512 shape model as its first stage, so it only drops the 512 texture model;
@@ -36,6 +38,9 @@ def main():
     parser.add_argument("--with-shape-encoder", action="store_true",
                         help="also download TRELLIS.2's shape encoder (0.7 GB): the staged mode's texture stage on "
                              "external meshes needs it")
+    parser.add_argument("--with-triposg", action="store_true",
+                        help="also download TripoSG's weights (7.5 GB, MIT): the staged mode's optional shape model "
+                             "for characters and faces")
     parser.add_argument("--with-rmbg2", action="store_true",
                         help="also download RMBG-2.0 (CC BY-NC, gated)")
     args = parser.parse_args()
@@ -62,6 +67,10 @@ def main():
         aux.append("briaai/RMBG-2.0")
     for repo in aux:
         snapshots[repo] = snapshot_download(repo, revision=PINS[repo], allow_patterns=AUX_PATTERNS)
+    if args.with_triposg:
+        from stages.triposg import DOWNLOAD_PATTERNS, REPO, REV
+        assert PINS[REPO] == REV
+        snapshots[REPO] = snapshot_download(REPO, revision=REV, allow_patterns=DOWNLOAD_PATTERNS)
     for repo, path in snapshots.items():
         print(f"{repo}: {path}")
 

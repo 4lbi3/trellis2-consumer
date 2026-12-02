@@ -1,11 +1,40 @@
 """TripoSG as a stage-2 shape generator (stages/registry.py contract, docs/MODEL_REGISTRY.md).
 
-Cheap to import: torch, transformers and the networks are imported in the factory only.
-Not selectable yet: `available()` stays False until the model is measured within the ship limits
-(device peak <= 5.0 GiB, RSS <= 8 GiB) on CUDA and on ROCm.
+Cheap to import: torch, transformers, trimesh and the networks are imported on first use only.
+Weights: the pinned Hugging Face snapshot (`python download_models.py --with-triposg`), or a local folder with the
+same layout named by the environment variable TRIPOSG_WEIGHTS (e.g. the reduced fp16 set of
+tests/triposg/laptop/make_laptop_weights.py; same results, since every weight is cast to fp16 when it loads).
+Measured within the ship limits (allocator reserved peak <= 5.0 GiB, RSS <= 8 GiB) on an RTX 3060 12 GB (Linux),
+an RTX 3060 Laptop 6 GB (native Windows) and a Radeon 780M (ROCm): see stages/triposg/README.md.
 """
+import os
+
 REPO, REV = "VAST-AI/TripoSG", "2c1c516d22d58db486a058d98d31bb6177344e06"
-VERIFIED = False   # set True only after the 6 GB (CUDA) and Radeon 780M (ROCm) measurements
+ENV = "TRIPOSG_WEIGHTS"
+# what the pipeline reads (the VAE encoder is in the VAE file and skipped at load time; scheduler/ is not read)
+FILES = ("model_index.json", "feature_extractor_dinov2/preprocessor_config.json",
+         "image_encoder_dinov2/config.json", "image_encoder_dinov2/model.safetensors",
+         "transformer/diffusion_pytorch_model.safetensors", "vae/diffusion_pytorch_model.safetensors")
+DOWNLOAD_PATTERNS = ["model_index.json", "feature_extractor_dinov2/*", "image_encoder_dinov2/*", "transformer/*",
+                     "vae/*", "README.md", "LICENSE*"]
+GUIDANCE, STEPS = 7.0, 50
+
+
+def weights_dir():
+    """The weights folder, or None when it is not there (no network access)."""
+    local = os.environ.get(ENV)
+    if local:
+        return local if _complete(local) else None
+    try:
+        from huggingface_hub import snapshot_download
+        path = snapshot_download(REPO, revision=REV, local_files_only=True)
+    except Exception:
+        return None
+    return path if _complete(path) else None
+
+
+def _complete(path):
+    return all(os.path.isfile(os.path.join(path, f)) for f in FILES)
 
 
 class TripoSGGenerator:
@@ -15,58 +44,69 @@ class TripoSGGenerator:
     def _impl(self):
         if self.impl is None:
             import torch
-            from huggingface_hub import snapshot_download
             from .pipeline import TripoSG
-            path = snapshot_download(REPO, revision=REV, local_files_only=True)
+            path = weights_dir()
+            if path is None:
+                raise RuntimeError(f"TripoSG weights not found (python download_models.py --with-triposg, or {ENV})")
             self.impl = TripoSG(path, device="cuda", dtype=torch.float16, log=lambda *a: None)
         return self.impl
 
     def generate(self, rgba, params, ctx):
         import numpy as np
         import trimesh
+        from stages.registry import ShapeResult, options_with_defaults
         from .pipeline import prepare_image
+        opts = options_with_defaults(_spec(), params.extra or {})
+        guidance, steps = float(opts["guidance"]), int(params.steps or STEPS)
         impl = self._impl()
-        extra = params.extra or {}
-        steps = params.steps or 50
+        ctx.progress(0.0, "TripoSG: image encoder")
         with ctx.stage("triposg_image"):
             emb = impl.encode_image(prepare_image(rgba))
+        ctx.progress(0.1, "TripoSG: sampling the shape")
         with ctx.stage("triposg_sample"):
-            lat = impl.sample(emb, seed=params.seed, steps=steps, guidance=float(extra.get("guidance", 7.0)))
+            lat = impl.sample(emb, seed=params.seed, steps=steps, guidance=guidance)
+        del emb
+        ctx.progress(0.5, "TripoSG: extracting the surface")
         with ctx.stage("triposg_decode"):
             v, f, _ = impl.decode(lat)
-        # interchange frame: +Y up, front +Z (TripoSG's own frame), centred on the box, longest side 1
+        del lat
+        # interchange frame: TripoSG's own frame already is glTF's (+Y up, the subject faces +Z); centre on the
+        # bounding box, longest side 1
         lo, hi = v.min(0), v.max(0)
         v = (v - (lo + hi) / 2) / float((hi - lo).max())
         mesh = trimesh.Trimesh(v.astype(np.float32), f, process=False)
-        return _result(mesh, {"seed": params.seed, "steps": steps, "guidance": float(extra.get("guidance", 7.0)),
-                              "faces": int(len(f))})
+        return ShapeResult(mesh=mesh, state=None,
+                           info={"seed": params.seed, "steps": steps, "guidance": guidance, "faces": int(len(f))})
 
     def unload(self):
-        if self.impl is not None:
-            self.impl.unload()
+        """Nothing stays on the GPU or in RAM between calls (each network is loaded for its step and dropped)."""
         self.impl = None
 
 
-def _result(mesh, info):
-    from stages.registry import ShapeResult
-    return ShapeResult(mesh=mesh, state=None, info=info)
+def _available():
+    return (True, "") if weights_dir() is not None else \
+        (False, f"weights not downloaded (python download_models.py --with-triposg, or {ENV})")
+
+
+def _spec():
+    from stages.registry import ModelSpec, Option, Requirements
+    return ModelSpec(
+        stage="shape", key="triposg", label="TripoSG — characters and faces (shape only)",
+        factory=TripoSGGenerator,
+        # measured at the defaults with the allocator capped at 5.0 GiB (stages/triposg/README.md): reserved peak
+        # 3.11 GiB (RTX 3060 12 GB, Linux), 3.11-3.63 GiB (Radeon 780M), 4.34 GiB (RTX 3060 Laptop 6 GB, Windows,
+        # no expandable segments); RSS peak <= 4.93 GiB (12 images, Linux), 2.33 GiB (laptop), 3.65 GiB (780M)
+        requirements=Requirements(vram_gib=4.4, ram_gib=5.0, backends=frozenset({"cuda", "rocm"}),
+                                  platforms=frozenset({"linux", "windows"}),
+                                  license="our code MIT (clean-room, see stages/triposg/README.md), weights MIT",
+                                  weights=((REPO, REV),),
+                                  measured_on="RTX 3060 Laptop 6 GB (Windows), RTX 3060 12 GB (Linux), Radeon 780M"),
+        options=(Option("guidance", GUIDANCE, "Guidance scale", minimum=1, maximum=15),),
+        description="TripoSG geometry (MIT weights, our clean-room implementation): heads, faces and hair where "
+                    "TRELLIS.2 gives blocky shapes. Shape only: texture it with trellis2_mesh.",
+        available=_available,
+    )
 
 
 def register(registry):
-    from stages.registry import ModelSpec, Option, Requirements, weights_present
-
-    def available():
-        if not VERIFIED:
-            return False, "TripoSG port not yet verified within 5 GiB on CUDA and ROCm"
-        return weights_present(REPO, REV), "weights not downloaded"
-
-    registry.add(ModelSpec(
-        stage="shape", key="triposg", label="TripoSG — characters and faces (shape only)",
-        factory=TripoSGGenerator,
-        requirements=Requirements(vram_gib=5.0, ram_gib=8.0, backends=frozenset({"cuda", "rocm"}),
-                                  license="our code MIT (clean-room, see stages/triposg/README.md), weights MIT",
-                                  weights=((REPO, REV),), measured_on="not yet measured"),
-        options=(Option("guidance", 7.0, "Guidance scale", minimum=1, maximum=15),),
-        description="TripoSG geometry (MIT weights, our implementation). Texture with trellis2_mesh.",
-        available=available,
-    ))
+    registry.add(_spec())

@@ -182,7 +182,7 @@ The normal mode turns an image into a GLB in one go. The staged mode (the **Stag
 | Stage | Models | Saved result |
 |---|---|---|
 | 1. Background removal | BiRefNet (MIT, the normal mode's) | `background/<model>/rgba.png` |
-| 2. Shape | TRELLIS.2 `512`, `1024`, `1024_cascade`; or an uploaded mesh (`.glb`, `.obj`, `.ply`) | `shape/<model>-s<seed>/mesh.glb` (+ `state.pt`, `preview.glb`) |
+| 2. Shape | TRELLIS.2 `512`, `1024`, `1024_cascade`; TripoSG (optional, characters and faces); or an uploaded mesh (`.glb`, `.obj`, `.ply`) | `shape/<model>-s<seed>/mesh.glb` (+ `state.pt`, `preview.glb`) |
 | 3. Texture and export | TRELLIS.2 native (for TRELLIS.2 shapes); TRELLIS.2 on any mesh | `texture/<model>/model.glb` |
 | + Photo reprojection (opt-in, off by default) | front view of the photo blended into the texture, optional face landmarks | `texture/<model>/post/reproject/model.glb` |
 
@@ -236,6 +236,13 @@ may not fit 6 GB (use latent resolution 512).
 
 It needs TRELLIS.2's shape encoder: `python download_models.py --pipelines 1024_cascade --with-shape-encoder`
 (0.7 GB; latent resolution 1024 uses the 1024 or 1024_cascade texture model, 512 the 512 one).
+
+**TripoSG shapes (optional).** For characters and faces, where TRELLIS.2's shape is weak (close-up portraits
+come out as cubes or flat cards), stage 2 offers TripoSG: its published weights (MIT) run by our own clean-room
+implementation (`stages/triposg/`, no FlashVDM), the same meshes as the official code bit for bit on CUDA. Shape
+only: texture it with TRELLIS.2 on any mesh. Allocator peak 3.1 GiB (Linux) to 4.3 GiB (6 GB laptop, Windows), RAM
+≤ 5 GiB; about 2 min per image on an RTX 3060 and 9–13 min on the Radeon 780M. Its weights are an extra download:
+`python download_models.py --with-triposg` (7.5 GB). Details: `stages/triposg/README.md`.
 
 **Photo reprojection (opt-in).** The input photo is projected onto the texels its camera sees and blended into the
 base color (screened Poisson on the texture atlas; metallic, roughness, normal map and geometry untouched). The
