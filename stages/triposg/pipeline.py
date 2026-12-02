@@ -88,6 +88,14 @@ def read_safetensors(path, device, dtype, keep=lambda k: True):
     return out
 
 
+def _release():
+    """Return the allocator's cached free blocks to the device. Allocation only (no change to any value): without
+    expandable segments (ROCm with the fork's env.sh, Windows) the decode's mix of small chunk temporaries and
+    256-512^3 grids otherwise fragments the pool (780M, staged app: 3.19 GiB allocated, 4.96 GiB reserved)."""
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 class TripoSG:
     """Each network is read from its file straight to `device` for its stage and dropped afterwards (one model on
     the GPU at a time, nothing kept in RAM). `device` = 'cuda' on NVIDIA and on AMD (ROCm) builds of PyTorch."""
@@ -189,6 +197,7 @@ class TripoSG:
             xs, ys, zs = torch.meshgrid(lin, lin, lin, indexing="ij")
             grid = sdf(torch.stack([xs, ys, zs], -1).view(-1, 3)).view(n, n, n)
             del xs, ys, zs
+            _release()       # the chunked queries leave many small cached blocks: return them before the big grids
             for d in range(dense_depth + 1, fine_depth + 1):
                 size = 2 ** d; half = size / 2
                 fine = F.interpolate(grid[None, None], scale_factor=2)[0, 0]
@@ -200,6 +209,7 @@ class TripoSG:
                 mark = F.max_pool3d(mark[None, None], kernel_size=k, stride=1, padding=k // 2)[0, 0]
                 low = torch.nonzero(mark).to(torch.int16)
                 del mark, cand, core
+                _release()
                 offs = torch.tensor([[a, b, c] for a in (0, 1) for b in (0, 1) for c in (0, 1)], device=dev, dtype=torch.int16)
                 # same ordering as the reference: offset-major (all points with offset 0, then offset 1, ...)
                 hi = torch.cat([low * 2 + o for o in offs], 0).to(torch.float16)
@@ -209,6 +219,7 @@ class TripoSG:
                 fine[idx[:, 0].long(), idx[:, 1].long(), idx[:, 2].long()] = vals
                 grid = fine
                 del pts, vals, idx, hi, low
+                _release()
         from skimage import measure
         g = grid.float().cpu().numpy()
         del grid
