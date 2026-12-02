@@ -164,6 +164,9 @@ python app.py --host 0.0.0.0 --auth user:pass   # from other devices on the loca
   removal → shape → texture and export (plus an opt-in photo reprojection). Stop after any stage, look at the
   result, change model or settings and continue from there; upload your own mesh to texture it. See
   [Staged mode](#staged-mode).
+- **Models**: every model is in the menus, with its download size when its weights are missing and greyed out, with the
+  reason, when it cannot run on this machine. A run that needs missing weights opens a window first: download, disk,
+  license, free space; then it downloads them (stop and resume) and starts. The app also starts with no weights at all.
 - **Gallery**: every GLB under `outputs/` (newest first) with thumbnails; select one to inspect it in
   3D, download it and see the parameters of its run.
 

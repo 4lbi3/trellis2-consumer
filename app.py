@@ -29,6 +29,7 @@ import gradio as gr
 
 import downloads_ui
 from engine import MESHOPT_MAX_FACES, ROOT, Engine, Timer, available_pipelines
+from model_weights import missing, pipeline_keys
 
 TITLE = "TRELLIS.2 on consumer GPUs"
 MAX_SEED = 2**31 - 1
@@ -220,12 +221,14 @@ def make_gallery(dirs):
 
 # ----------------------------------------------------------------------------- UI
 
-def build_ui(engine, out_root, gallery_dirs, staged_root=None, offered=tuple(PIPELINE_HELP), models=None):
-    """`offered`: TRELLIS.2 pipeline types in the menus. `models`: downloads_ui.Models (tests pass their own)."""
+def build_ui(engine, out_root, gallery_dirs, staged_root=None, offered=tuple(PIPELINE_HELP), models=None,
+             stream=True):
+    """`engine`: None when no TRELLIS.2 pipeline is downloaded yet; the runtime then builds it at the first run.
+    `offered`: TRELLIS.2 pipeline types in the menus. `models`: downloads_ui.Models (tests pass their own)."""
     from stages.registry import REGISTRY, Runtime, discover
     registry = discover(REGISTRY)
     models = models or downloads_ui.Models(registry)
-    runtime = Runtime(stream=engine.stream)
+    runtime = Runtime(stream=engine.stream if engine else stream)
     runtime.set_engine(engine)
     del engine                                     # only the runtime keeps it, so that it can be replaced
     # normal mode: TRELLIS.2's pipelines, then any other registered shape model (stages/)
@@ -351,19 +354,25 @@ def main():
         os.environ["ATTN_BACKEND"] = os.environ["SPARSE_ATTN_BACKEND"] = args.attn
 
     offered = [p for p in PIPELINE_HELP if p in (args.pipelines or PIPELINE_HELP)]
-    present = available_pipelines()
-    pipelines = [p for p in offered if p in present]      # loaded now; the others when a run needs them
-    if not pipelines:
-        raise SystemExit("No pipeline checkpoints found: run download_models.py first.")
+    # the complete ones are loaded now, the others when a run needs them (available_pipelines() alone does not look at
+    # DINOv3, BiRefNet and the structure decoder)
+    present = [p for p in available_pipelines() if not missing(pipeline_keys(p))]
+    pipelines = [p for p in offered if p in present]
     out_root = Path(args.outputs)
     gallery_dirs = [Path(d) for d in (args.gallery or [ROOT / "outputs"])]
     out_root.mkdir(parents=True, exist_ok=True)
 
     t0 = time.time()
-    engine = Engine(pipelines=pipelines, stream=not args.no_stream, verbose=False)
-    print(f"Engine ready in {time.time() - t0:.1f} s · pipelines {pipelines} · models {sorted(engine.pipe.models)}")
+    if pipelines:
+        engine = Engine(pipelines=pipelines, stream=not args.no_stream, verbose=False)
+        print(f"Engine ready in {time.time() - t0:.1f} s · pipelines {pipelines} · models {sorted(engine.pipe.models)}")
+    else:
+        engine = None
+        os.environ.setdefault("HF_HUB_OFFLINE", "1")      # as Engine does: only a download by the user goes online
+        os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+        print("No TRELLIS.2 pipeline is complete on this computer: the web UI offers the download at the first run.")
 
-    demo = build_ui(engine, out_root, gallery_dirs, Path(args.staged_outputs), offered)
+    demo = build_ui(engine, out_root, gallery_dirs, Path(args.staged_outputs), offered, stream=not args.no_stream)
     del engine                                # the runtime keeps it
     demo.queue(default_concurrency_limit=1)  # one GPU: one generation at a time, others wait in line
     auth = tuple(args.auth.split(":", 1)) if args.auth else None
