@@ -262,11 +262,13 @@ def build_ui(engine, out_root, gallery_dirs, staged_root=None):
             defaults = {f"model:{s.key}": s.export_defaults.get("alpha_mask", False) for s in others}
             pipeline.change(lambda p: gr.update(value=defaults.get(p, False)), [pipeline], [alpha_mask])
 
-        with gr.Tab("Staged"):
+        with gr.Tab("Staged") as staged_tab:
             from staged_ui import build_staged_tab
             from stages.reproject.core import landmarks_model, landmarks_python
-            build_staged_tab(registry, runtime, staged_root or out_root.parent / "staged",
-                             landmarks_ready=landmarks_python() is not None and landmarks_model() is not None)
+            current_jobs, jobs = build_staged_tab(
+                registry, runtime, staged_root or out_root.parent / "staged",
+                landmarks_ready=landmarks_python() is not None and landmarks_model() is not None)
+        staged_tab.select(current_jobs, None, [jobs], api_name=False, show_progress="hidden")
 
         with gr.Tab("Gallery") as gallery_tab:
             paths = gr.State([])

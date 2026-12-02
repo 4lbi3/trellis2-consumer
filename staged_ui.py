@@ -112,67 +112,125 @@ def build_staged_tab(registry, runtime, jobs_root, landmarks_ready):
         jobs = sorted((p for p in jobs_root.iterdir() if (p / "input.png").exists()), key=lambda p: p.name, reverse=True)
         return [(p.name, str(p)) for p in jobs]
 
-    def refresh(path):
+    def job_view(path, keep_image=False):
+        """Every component that depends on the open job (`tab` below): its results, or all empty with path None. The
+        viewers follow the pickers, and the run buttons work again (a run in progress elsewhere goes on)."""
         job = job_of(path)
         bg, sh, tx = _choices(job, "background"), _choices(job, "shape"), _choices(job, "texture")
-        return (gr.update(choices=list_jobs(), value=path),
+        image = gr.skip() if keep_image else (str(job.root / "input.png") if job else None)
+        return (path, gr.update(choices=list_jobs(), value=path), gr.update(visible=job is not None), image,
                 gr.update(choices=bg, value=bg[0][1] if bg else None),
                 gr.update(choices=sh, value=sh[0][1] if sh else None),
-                gr.update(choices=tx, value=tx[0][1] if tx else None),
-                str(job.root / "input.png") if job else None)
+                gr.update(choices=tx, value=tx[0][1] if tx else None), None,
+                gr.update(interactive=True), gr.update(interactive=True), gr.update(interactive=True))
+
+    def refresh_jobs(path):
+        return gr.update(choices=list_jobs(), value=path)
 
     # ------------------------------------------------------------------ actions
+    # A run is a chain: start_* (checks, creates the job if there is none, disables the button) -> run_* (the work, in
+    # the GPU queue; its result goes to a State) -> finish_* (shows it). finish_* reads the job open at that moment: a
+    # run that ends after the user moved to another job stays saved in its own job and does not touch the page. What
+    # a run works on (job, result of the stage before) goes through a hidden textbox: its value is fixed when the run is
+    # sent, while a State is read, and a dropdown checked against the choices of the open job, when a queued run begins.
 
-    def new_job(image):
-        if image is None:
-            raise gr.Error("Upload an image first.")
-        job = Job.create(jobs_root, image, registry, runtime)
-        return (str(job.root),) + refresh(str(job.root))
+    def request(path, source=None):
+        return json.dumps([path, source])
+
+    def of_request(text):
+        path, source = json.loads(text)
+        job = Path(path).resolve()
+        if job.parent != jobs_root.resolve() or (source and job not in Path(source).resolve().parents):
+            raise gr.Error("Not a job of this folder.")       # the text comes from the browser
+        return path, source
+
+    def new_job():
+        return job_view(None)
 
     def open_job(path):
-        return (path,) + refresh(path)
+        return job_view(path)
 
     def detach_job(path):
         """The user changed or removed the input image: the open job belongs to the old one, so it is closed (it
-        stays in the list) and the stages are emptied; the viewers follow the pickers."""
+        stays in the list) and the stages are emptied."""
         if not path:
-            return [gr.skip()] * 5
-        gr.Info("The image changed: press New job to work on it. The previous job stays in the list.")
-        return (None,) + refresh(None)[:4]
+            return [gr.skip()] * 11
+        gr.Info("The image changed, so the open job was closed. It stays in the list.")
+        return job_view(None, keep_image=True)
 
-    def run_background(path, key, progress=gr.Progress(track_tqdm=True)):
-        job = job_of(path)
-        if job is None:
-            raise gr.Error("Start a job first: upload an image and press New job.")
-        folder = job.run_background(key, progress=lambda f, t: progress(f, desc=t))
-        ch = _choices(job, "background")
-        return gr.update(choices=ch, value=str(folder)), str(folder / "rgba.png"), _summary(read_meta(folder))
+    def ensure_job(path, image):
+        if path:
+            return path
+        if image is None:
+            raise gr.Error("Upload an image first.")
+        return str(Job.create(jobs_root, image, registry, runtime).root)
+
+    def start_background(path, image):
+        path = ensure_job(path, image)
+        return request(path), path, refresh_jobs(path), gr.update(visible=True), gr.update(interactive=False)
+
+    def start_upload(path, image, file):
+        if file is None:
+            raise gr.Error("Choose a mesh file (.glb, .obj, .ply).")
+        path = ensure_job(path, image)
+        return request(path), path, refresh_jobs(path), gr.update(visible=True)
+
+    def start_shape(path, background):
+        if not path or not background:
+            raise gr.Error("Run stage 1 first (or pick its result).")
+        return request(path, background), gr.update(interactive=False)
+
+    def start_texture(path, shape):
+        if not path or not shape:
+            raise gr.Error("Run stage 2 first, upload a mesh, or pick a shape result.")
+        return request(path, shape), gr.update(interactive=False)
+
+    def enable():
+        return gr.update(interactive=True)
+
+    def arrived(path, result):
+        """Whether `result` (job, folder) of a finished run belongs to the open job."""
+        if not result:
+            return False
+        if result["job"] != path:
+            gr.Info(f"A run of job {Path(result['job']).name} has finished: its result is saved there.")
+            return False
+        return True
+
+    def run_background(req, key, progress=gr.Progress(track_tqdm=True)):
+        path, _ = of_request(req)
+        folder = job_of(path).run_background(key, progress=lambda f, t: progress(f, desc=t))
+        return {"job": path, "folder": str(folder)}
+
+    def finish_background(path, result):
+        if not arrived(path, result):
+            return [gr.skip()] * 3
+        folder = result["folder"]
+        return (gr.update(choices=_choices(job_of(path), "background"), value=folder),) + show_background(folder)
 
     def show_background(folder):
         if not folder:
             return None, ""
         return str(Path(folder) / "rgba.png"), _summary(read_meta(folder))
 
-    def run_shape(path, background, key, seed, randomize, steps, *opt_values, progress=gr.Progress(track_tqdm=True)):
-        job = job_of(path)
-        if job is None:
-            raise gr.Error("Start a job first.")
-        if not background:
-            raise gr.Error("Run stage 1 first (or pick its result).")
+    def run_shape(req, key, seed, randomize, steps, *opt_values, progress=gr.Progress(track_tqdm=True)):
+        path, background = of_request(req)
         if randomize:
             seed = random.randint(0, MAX_SEED)
         params = ShapeParams(seed=int(seed), steps=int(steps) or None, extra=shape_opts.values(key, opt_values))
-        folder = job.run_shape(key, params, background=background, progress=lambda f, t: progress(f, desc=t))
-        ch = _choices(job, "shape")
-        return gr.update(choices=ch, value=str(folder)), shape_preview(folder), _summary(read_meta(folder)), seed
+        folder = job_of(path).run_shape(key, params, background=background, progress=lambda f, t: progress(f, desc=t))
+        return {"job": path, "folder": str(folder), "seed": int(seed)}
 
-    def upload_mesh(path, file):
-        job = job_of(path)
-        if job is None or file is None:
-            raise gr.Error("Start a job and choose a mesh file (.glb, .obj, .ply).")
-        folder = job.add_mesh(file if isinstance(file, str) else file.name)
-        ch = _choices(job, "shape")
-        return gr.update(choices=ch, value=str(folder)), shape_preview(folder), _summary(read_meta(folder))
+    def upload_mesh(req, file):
+        path, _ = of_request(req)
+        return {"job": path, "folder": str(job_of(path).add_mesh(file if isinstance(file, str) else file.name))}
+
+    def finish_shape(path, result):
+        if not arrived(path, result):
+            return [gr.skip()] * 5
+        folder = result["folder"]
+        return (gr.update(choices=_choices(job_of(path), "shape"), value=folder),) + show_shape(path, folder) \
+            + (result.get("seed", gr.skip()),)
 
     def show_shape(path, folder):
         if not folder:
@@ -181,13 +239,10 @@ def build_staged_tab(registry, runtime, jobs_root, landmarks_ready):
         alpha = job.export_default(folder, "alpha_mask", False) if job else False
         return shape_preview(folder), _summary(read_meta(folder)), gr.update(value=alpha)
 
-    def run_texture(path, shape, key, seed, steps, texture_size, faces, simplifier, normal_map, remove_hidden,
-                    alpha_mask, reproject, landmarks, *opt_values, progress=gr.Progress(track_tqdm=True)):
+    def run_texture(req, key, seed, steps, texture_size, faces, simplifier, normal_map, remove_hidden, alpha_mask,
+                    reproject, landmarks, *opt_values, progress=gr.Progress(track_tqdm=True)):
+        path, shape = of_request(req)
         job = job_of(path)
-        if job is None:
-            raise gr.Error("Start a job first.")
-        if not shape:
-            raise gr.Error("Run stage 2 first, upload a mesh, or pick a shape result.")
         params = TextureParams(seed=int(seed), steps=int(steps) or None, texture_size=int(texture_size),
                                faces=int(faces), simplifier=simplifier, normal_map=bool(normal_map),
                                remove_hidden=bool(remove_hidden), alpha_mask=bool(alpha_mask),
@@ -196,26 +251,29 @@ def build_staged_tab(registry, runtime, jobs_root, landmarks_ready):
             folder = job.run_texture(key, params, shape=shape, progress=lambda f, t: progress(f, desc=t))
         except ValueError as e:
             raise gr.Error(str(e))
-        glb, meta = folder / "model.glb", read_meta(folder)
-        text = _summary(meta)
         if reproject:
             progress(0.95, desc="Reprojecting the photo")
-            post = job.run_post("reproject", texture=folder, landmarks=bool(landmarks))
-            pmeta = read_meta(post)
-            info = pmeta.get("info") or {}
-            text += "\n\n" + ("**Photo reprojected.** " if info.get("applied") else "**Photo not reprojected:** ") \
-                + str(info.get("reason", "")) + f" ({pmeta.get('seconds', '?')} s)"
-            glb = post / "model.glb"
-        ch = _choices(job, "texture")
-        return gr.update(choices=ch, value=str(folder)), str(glb), str(glb), text
+            job.run_post("reproject", texture=folder, landmarks=bool(landmarks))
+        return {"job": path, "folder": str(folder)}
+
+    def finish_texture(path, result):
+        if not arrived(path, result):
+            return [gr.skip()] * 4
+        folder = result["folder"]
+        return (gr.update(choices=_choices(job_of(path), "texture"), value=folder),) + show_texture(folder)
 
     def show_texture(folder):
         if not folder:
             return None, None, ""
         folder = Path(folder)
-        post = folder / "post" / "reproject" / "model.glb"
-        glb = post if post.exists() else folder / "model.glb"
-        return str(glb), str(glb), _summary(read_meta(folder))
+        glb, text = folder / "model.glb", _summary(read_meta(folder))
+        post = folder / "post" / "reproject"
+        if (post / "model.glb").exists():
+            glb, meta = post / "model.glb", read_meta(post)
+            info = meta.get("info") or {}
+            text += "\n\n" + ("**Photo reprojected.** " if info.get("applied") else "**Photo not reprojected:** ") \
+                + str(info.get("reason", "")) + f" ({meta.get('seconds', '?')} s)"
+        return str(glb), str(glb), text
 
     def texturer_changed(key):
         return tex_opts.show(key)
@@ -234,19 +292,21 @@ def build_staged_tab(registry, runtime, jobs_root, landmarks_ready):
     gr.Markdown("Each stage saves its result: stop, look, change model and continue from any stage. "
                 "Jobs are kept in the staged output folder.")
     job_path = gr.State(None)
+    bg_result, sh_result, tx_result = gr.State(None), gr.State(None), gr.State(None)   # last finished run per stage
+    bg_req, sh_req, up_req, tx_req = (gr.Textbox(visible=False) for _ in range(4))     # what the run sent works on
     with gr.Row():
         with gr.Column(scale=1):
             image = gr.Image(label="Input image", type="pil", image_mode="RGBA", height=260)
             with gr.Row():
-                new = gr.Button("New job", variant="primary")
-                jobs = gr.Dropdown(list_jobs(), label="Or open a job", value=None, scale=2)
+                new = gr.Button("New job", visible=False)     # only with a job open: the first run creates the job
+                jobs = gr.Dropdown(list_jobs(), label="Open a job", value=None, scale=2)
         with gr.Column(scale=2):
             with gr.Group():
                 gr.Markdown("### 1 · Background removal")
                 with gr.Row():
                     bg_model = gr.Dropdown([(s.label, s.key) for s in bg_specs],
                                            value=bg_specs[0].key if bg_specs else None, label="Model")
-                    bg_run = gr.Button("Remove background", scale=0)
+                    bg_run = gr.Button("Remove background", variant="primary", scale=0)
                 bg_pick = gr.Dropdown([], label="Result used by stage 2")
                 with gr.Row():                 # alone in a row: directly in the group it gets a thick border
                     bg_view = gr.Image(label="Cut-out", height=220, interactive=False)
@@ -308,20 +368,39 @@ def build_staged_tab(registry, runtime, jobs_root, landmarks_ready):
                 tx_file = gr.File(label="Download GLB", interactive=False)
                 tx_stats = gr.Markdown(elem_classes="stats")
 
-    gpu = dict(concurrency_id="gpu", concurrency_limit=1)
-    pickers = [jobs, bg_pick, sh_pick, tx_pick, image]
-    new.click(new_job, [image], [job_path] + pickers)
-    jobs.input(open_job, [jobs], [job_path] + pickers)
-    gr.on([image.input, image.clear], detach_job, [job_path], [job_path, jobs, bg_pick, sh_pick, tx_pick])
-    bg_run.click(run_background, [job_path, bg_model], [bg_pick, bg_view, bg_stats], **gpu)
+    # "multiple": with the default ("once") a run of a new job would be dropped while the old job's is still going
+    gpu = dict(concurrency_id="gpu", concurrency_limit=1, trigger_mode="multiple")
+    quiet = dict(show_progress="hidden")
+    tab = [job_path, jobs, new, image, bg_pick, sh_pick, tx_pick, sh_upload, bg_run, sh_run, tx_run]
+    new.click(new_job, None, tab)
+    jobs.input(open_job, [jobs], tab)
+    gr.on([image.input, image.clear], detach_job, [job_path], tab, queue=False)
+
+    start = bg_run.click(start_background, [job_path, image], [bg_req, job_path, jobs, new, bg_run], **quiet)
+    run = start.success(run_background, [bg_req, bg_model], [bg_result], show_progress_on=[bg_view], **gpu)
+    run.success(finish_background, [job_path, bg_result], [bg_pick, bg_view, bg_stats], **quiet)
+    run.then(enable, None, [bg_run], api_name=False, **quiet)
     bg_pick.change(show_background, [bg_pick], [bg_view, bg_stats])
+
     sh_model.change(shape_changed, [sh_model], [bg_model] + shape_opts.widgets)
-    sh_run.click(run_shape, [job_path, bg_pick, sh_model, sh_seed, sh_random, sh_steps] + shape_opts.widgets,
-                 [sh_pick, sh_view, sh_stats, sh_seed], **gpu)
-    sh_upload.upload(upload_mesh, [job_path, sh_upload], [sh_pick, sh_view, sh_stats], **gpu)
+    start = sh_run.click(start_shape, [job_path, bg_pick], [sh_req, sh_run], **quiet)
+    run = start.success(run_shape, [sh_req, sh_model, sh_seed, sh_random, sh_steps] + shape_opts.widgets,
+                        [sh_result], show_progress_on=[sh_view], **gpu)
+    run.success(finish_shape, [job_path, sh_result], [sh_pick, sh_view, sh_stats, tx_alpha, sh_seed], **quiet)
+    run.then(enable, None, [sh_run], api_name=False, **quiet)
+    start = sh_upload.upload(start_upload, [job_path, image, sh_upload], [up_req, job_path, jobs, new], **quiet)
+    run = start.success(upload_mesh, [up_req, sh_upload], [sh_result], show_progress_on=[sh_view], **gpu)
+    run.success(finish_shape, [job_path, sh_result], [sh_pick, sh_view, sh_stats, tx_alpha, sh_seed],
+                api_name="finish_upload", **quiet)
     sh_pick.change(show_shape, [job_path, sh_pick], [sh_view, sh_stats, tx_alpha])
+
     tx_model.change(texturer_changed, [tx_model], tex_opts.widgets)
-    tx_run.click(run_texture, [job_path, sh_pick, tx_model, tx_seed, tx_steps, tx_size, tx_faces, tx_simpl, tx_normal,
-                               tx_hidden, tx_alpha, tx_reproj, tx_lm] + tex_opts.widgets,
-                 [tx_pick, tx_view, tx_file, tx_stats], **gpu)
+    start = tx_run.click(start_texture, [job_path, sh_pick], [tx_req, tx_run], **quiet)
+    run = start.success(run_texture, [tx_req, tx_model, tx_seed, tx_steps, tx_size, tx_faces, tx_simpl,
+                                      tx_normal, tx_hidden, tx_alpha, tx_reproj, tx_lm] + tex_opts.widgets,
+                        [tx_result], show_progress_on=[tx_view], **gpu)
+    run.success(finish_texture, [job_path, tx_result], [tx_pick, tx_view, tx_file, tx_stats], **quiet)
+    run.then(enable, None, [tx_run], api_name=False, **quiet)
     tx_pick.change(show_texture, [tx_pick], [tx_view, tx_file, tx_stats])
+    # the list above was made when the server started: opening the tab brings the current one (app.py)
+    return lambda: gr.update(choices=list_jobs()), jobs
