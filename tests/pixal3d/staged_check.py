@@ -11,6 +11,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import os
+os.environ.setdefault("TRELLIS_ENABLE_PIXAL3D", "1")   # the model is gated until its release (stages/pixal3d.py)
 import torch
 if os.environ.get("VRAM_CAP_GIB"):
     torch.cuda.set_per_process_memory_fraction(

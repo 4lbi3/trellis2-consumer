@@ -28,6 +28,7 @@ ap.add_argument("--out", required=True)
 ap.add_argument("--cap", type=float, default=None)
 ap.add_argument("--texture-size", type=int, default=2048)
 ap.add_argument("--decimation", type=int, default=200000)
+ap.add_argument("--no-alpha-mask", action="store_true", help='"remove transparent backdrops" off (default: on)')
 a = ap.parse_args()
 
 import torch
@@ -57,7 +58,8 @@ for img in a.images:
     torch.cuda.reset_peak_memory_stats()
     t = time.time()
     try:
-        rep = eng.generate(img, out / f"{name}.glb", texture_size=a.texture_size, decimation=a.decimation)
+        rep = eng.generate(img, out / f"{name}.glb", texture_size=a.texture_size, decimation=a.decimation,
+                           alpha_mask=not a.no_alpha_mask)
         (out / f"{name}.json").write_text(json.dumps(rep, indent=1, default=str))
         import trimesh
         faces = sum(len(g.faces) for g in trimesh.load(out / f"{name}.glb", force="scene").geometry.values())
@@ -66,7 +68,7 @@ for img in a.images:
              "reserved_peak_gib": max(s["peak_reserved_gib"] for s in rep["stages"]),
              "allocated_peak_gib": max(s["peak_alloc_gib"] for s in rep["stages"]),
              "rss_peak_gib": max(s["max_rss_gib"] for s in rep["stages"]), "faces": faces,
-             "camera": rep["camera"], "attention": rep["attention"], "gpu_limit_gib": rep["gpu_limit_gib"],
+             "camera": rep["camera"], "alpha_mask": rep["params"]["alpha_mask"], "attention": rep["attention"], "gpu_limit_gib": rep["gpu_limit_gib"],
              "error": None}
     except Exception as e:  # an out-of-memory error is a result too
         traceback.print_exc()

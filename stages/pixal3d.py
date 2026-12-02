@@ -29,8 +29,16 @@ TRELLIS = (("microsoft/TRELLIS.2-4B", "af44b45f2e35a493886929c6d786e563ec68364d"
            ("microsoft/TRELLIS-image-large", "25e0d31ffbebe4b5a97464dd851910efc3002d96"),
            ("facebook/dinov3-vitl16-pretrain-lvd1689m", "ea8dc2863c51be0a264bab82070e3e8836b02d51"),
            ("ZhengPeng7/BiRefNet", "e2bf8e4460fc8fa32bba5ea4d94b3233d367b0e4"))
-# RTX 3060 12 GB with the allocator capped at 5.0 GiB (6 GB laptop budget), face close-up, full one-shot run
-PEAK_VRAM_GIB, PEAK_RAM_GIB = 4.3, 5.5
+# Allocator reserved peak and process RSS of the full one-shot run at the defaults (texture 2048, 200k faces), highest
+# of: RTX 3060 Laptop 6 GB native Windows (face close-up 4.87 / 6.02 GiB, goblet 4.86 / 6.02), Radeon 780M ROCm capped at 5.0
+# (face close-up 4.62 / 4.62), RTX 3060 12 GB Linux capped at 5.0 (face close-up device peak 4.20 / 5.41).
+PEAK_VRAM_GIB, PEAK_RAM_GIB = 4.9, 6.1
+MEASURED_ON = ("RTX 3060 Laptop 6 GB (native Windows), Radeon 780M (ROCm, allocator capped at 5.0 GiB), "
+               "RTX 3060 12 GB (Linux, capped at 5.0 GiB); WSL2 not measured")
+# Not offered until the release gate passes (docs/MODEL_REGISTRY.md: regression of the default path, the device checks
+# on the commit being merged). Until then the model is listed as unavailable unless this variable is 1.
+ENABLE_ENV = "TRELLIS_ENABLE_PIXAL3D"
+PLATFORMS = frozenset({"linux", "windows"})   # WSL2 added once measured there
 
 
 def converted_dir():
@@ -50,6 +58,9 @@ def model_paths():
 
 
 def available():
+    import os
+    if os.environ.get(ENABLE_ENV) != "1":
+        return False, f"not released yet (release gate pending); {ENABLE_ENV}=1 enables it for testing"
     d = converted_dir()
     need = [d / "pipeline.json", d / "naf_release.pth", d / "moge" / "moge.safetensors"]
     from models.pixal3d.weights import FLOW_FILES
@@ -171,10 +182,8 @@ class Pixal3DTexturer:
             offload(eng)
 
     def _texture(self, eng, params, output, ctx, state):
-        import inspect
         import torch
         from PIL import Image
-        import engine as base_engine
         from engine import plain_segments_where_paged
         from trellis2.modules.sparse import SparseTensor
         pipe = eng.pipe
@@ -195,14 +204,13 @@ class Pixal3DTexturer:
                 del slat, tex
             ctx.progress(0.7, "Exporting the GLB")
             with ctx.stage("export_glb"), plain_segments_where_paged():
-                kw = dict(texture_size=int(params.texture_size), decimation=int(params.faces),
-                          normal_map=bool(params.normal_map), remove_hidden=bool(params.remove_hidden),
-                          simplifier=params.simplifier)
-                if "alpha_mask" in inspect.signature(base_engine.Engine.export_glb).parameters:
-                    # "remove transparent backdrops": None -> the shape model's export_defaults (ON for Pixal3D)
-                    am = getattr(params, "alpha_mask", None)
-                    kw["alpha_mask"] = True if am is None else bool(am)
-                used = eng.export_glb(out, output, **kw)
+                # "remove transparent backdrops": None -> this model's export_defaults (ON); the staged Job resolves
+                # None itself, a direct call gets the same default here
+                alpha = True if params.alpha_mask is None else bool(params.alpha_mask)
+                used = eng.export_glb(out, output, texture_size=int(params.texture_size),
+                                      decimation=int(params.faces), normal_map=bool(params.normal_map),
+                                      remove_hidden=bool(params.remove_hidden), simplifier=params.simplifier,
+                                      alpha_mask=alpha)
         keys = ("normal_map", "remove_hidden", "one_sided", "texture_fill", "bvh", "simplifier", "alpha_mask")
         return TextureResult(glb=output, info={"seed": params.seed, "steps": sampler["steps"], **dict(zip(keys, used))})
 
@@ -212,15 +220,13 @@ class Pixal3DTexturer:
 
 def register(registry):
     weights = (PIXAL3D, MOGE) + TRELLIS
-    measured = "RTX 3060 12 GB capped at 5.0 GiB (6 GB budget), CUDA; ROCm not measured yet"
     registry.add(ModelSpec(
         stage="shape", key="pixal3d", label="Pixal3D — faces and portraits, pixel-aligned to the photo",
         factory=Pixal3DShape, state_format=STATE_FORMAT,
         # Pixal3D's textures carry alpha≈0 patches (the cheek of one face, measured 2026-12-01): "remove transparent backdrops" ON
         export_defaults={"alpha_mask": True},
-        # ROCm is supported by the code (no CUDA-only kernel) but not listed until measured on the Radeon 780M
-        requirements=Requirements(vram_gib=PEAK_VRAM_GIB, ram_gib=PEAK_RAM_GIB, backends=frozenset({"cuda"}),
-                                  license=LICENSE, weights=weights, measured_on=measured),
+        requirements=Requirements(vram_gib=PEAK_VRAM_GIB, ram_gib=PEAK_RAM_GIB, platforms=PLATFORMS,
+                                  license=LICENSE, weights=weights, measured_on=MEASURED_ON),
         options=(Option("fov", 0.0, "Camera field of view (radians; 0 = estimate with MoGe-2)", minimum=0.0,
                         maximum=1.5),),
         description="TRELLIS.2-family model conditioned on image features projected through the input camera: "
@@ -230,8 +236,8 @@ def register(registry):
     registry.add(ModelSpec(
         stage="texture", key="pixal3d", label="Pixal3D — native texture for Pixal3D shapes",
         factory=Pixal3DTexturer, accepts_states=(STATE_FORMAT,), accepts_external_mesh=False,
-        requirements=Requirements(vram_gib=PEAK_VRAM_GIB, ram_gib=PEAK_RAM_GIB, backends=frozenset({"cuda"}),
-                                  license=LICENSE, weights=weights, measured_on=measured),
+        requirements=Requirements(vram_gib=PEAK_VRAM_GIB, ram_gib=PEAK_RAM_GIB, platforms=PLATFORMS,
+                                  license=LICENSE, weights=weights, measured_on=MEASURED_ON),
         description="Pixal3D's projected texture flow on its own shape latent, the fork's export.",
         available=available,
     ))

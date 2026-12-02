@@ -53,9 +53,10 @@ class Pixal3DEngine(base.Engine):
     def generate(self, image, output, pipeline="pixal3d_1024", seed=42, steps=12, texture_size=1024,
                  decimation=200000, preprocessed=False, max_chart_faces=base.MAX_CHART_FACES, normal_map=True,
                  remove_hidden=True, bvh=None, texture_fill="gpu", one_sided=False, remesh_project=0.0,
-                 simplifier="auto", fov=None):
+                 simplifier="auto", fov=None, alpha_mask=True):
         """Image -> GLB. steps: sampling steps of every stage (Pixal3D's default 12); fov: camera FOV in radians
-        (None: MoGe-2 estimate, Pixal3D's default)."""
+        (None: MoGe-2 estimate, Pixal3D's default). alpha_mask: "remove transparent backdrops" (engine.glb_alpha_mask),
+        ON by default for Pixal3D, whose textures carry alpha~0 patches that OPAQUE viewers show black."""
         import cumesh.bvh
         import cumesh.remeshing
         import tiled_decoder
@@ -87,11 +88,12 @@ class Pixal3DEngine(base.Engine):
                 with timer("export_glb"), base.plain_segments_where_paged():
                     hold = [mesh]
                     del mesh
-                    normal_map, remove_hidden, one_sided, texture_fill, bvh_used, simplifier = self.export_glb(
-                        hold, output, texture_size=texture_size, decimation=decimation,
-                        max_chart_faces=max_chart_faces, normal_map=normal_map, remove_hidden=remove_hidden, bvh=bvh,
-                        texture_fill=texture_fill, one_sided=one_sided, remesh_project=remesh_project,
-                        simplifier=simplifier)
+                    normal_map, remove_hidden, one_sided, texture_fill, bvh_used, simplifier, alpha_masked = \
+                        self.export_glb(hold, output, texture_size=texture_size, decimation=decimation,
+                                        max_chart_faces=max_chart_faces, normal_map=normal_map,
+                                        remove_hidden=remove_hidden, bvh=bvh, texture_fill=texture_fill,
+                                        one_sided=one_sided, remesh_project=remesh_project, simplifier=simplifier,
+                                        alpha_mask=alpha_mask)
         finally:
             self.pipe.decode_shape_slat, self.pipe.decode_tex_slat, cumesh.remeshing.remesh_narrow_band_dc = saved
         return {
@@ -100,7 +102,8 @@ class Pixal3DEngine(base.Engine):
                        "decimation": decimation, "max_chart_faces": max_chart_faces, "normal_map": normal_map,
                        "remove_hidden": remove_hidden, "one_sided": one_sided, "remesh_project": remesh_project,
                        "simplifier": simplifier, "bvh": bvh_used, "texture_fill": texture_fill, "stream": self.stream,
-                       "rembg": self.rembg, "rembg_dtype": self.rembg_dtype, "fov": fov},
+                       "rembg": self.rembg, "rembg_dtype": self.rembg_dtype, "fov": fov,
+                       "alpha_mask": alpha_masked},
             "device": torch.cuda.get_device_name(0), "torch": torch.__version__, "gpu_limit_gib": self.gpu_limit_gib,
             "attention": base.attention_backends(),
             "stages": timer.rows, "total_seconds": round(sum(r["seconds"] for r in timer.rows), 1),
