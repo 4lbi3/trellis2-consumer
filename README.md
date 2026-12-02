@@ -315,6 +315,7 @@ registered here (its shape, then TRELLIS.2's texture).
 | `patches/cumesh-05`, `trellis2-10` | one-sided remesh (`--one-sided-remesh`): no inner surface inside thick parts | face budget (below) |
 | `patches/cumesh-06` | remesh projection (`--remesh-project`) that never flips or collapses a face | accuracy (below) |
 | `patches/flexgemm-02`, `engine.write_glb` | fixed launch configuration of the texture-bake kernel; textures encoded in parallel | export time, identical output (below) |
+| `patches/flexgemm-03` | fixed launch configuration of the sparse convolutions, no autotuning and no autotune cache | same output on every install, no tuning wait on first use (below) |
 | `patches/cumesh-07`, `trellis2-11` | deterministic export: the same state gives the same GLB, byte for byte | reproducibility (below) |
 | `patches/trellis2-13` | contiguous q/k/v before SDPA on ROCm | AOTriton is 2.4× slower on strided views (Performance notes) |
 | `shims/nvdiffrast` | `rasterize`/`interpolate` in pure PyTorch | no HIP port of nvdiffrast's rasterizer, its GL backend needs EGL; non-commercial license |
@@ -450,8 +451,9 @@ normalization over the voxel set. `shims/tiled_decoder.py` uses that:
   from its parent's row and its rank among the parent's children (prefix sums of the child counts),
   so the output comes out in the same order as before;
 - inside the tiles two kernels would otherwise change the last bits, because they pick their algorithm
-  by row count: FlexGEMM's split-K (autotuned per row count) is turned off, which is the kernel the
-  whole-object run uses at these sizes, and every Linear runs on at least 16384 rows (zero-padded):
+  by row count: FlexGEMM's split-K (upstream autotunes it per row count; `patches/flexgemm-03` fixes it
+  to 1) is turned off, which is the kernel the whole-object run uses at these sizes, and every Linear
+  runs on at least 16384 rows (zero-padded):
   cuBLAS picks other kernels for a few thousand rows for some of the decoders' shapes;
 - the mesh extraction writes its triangles straight into their final tensor, and the decoder output is
   released before it.
@@ -493,8 +495,9 @@ PyTorch allocated GiB per phase; time is the whole generation.
   (no expandable segments) still reserves 2.6–4.2 GiB in the decoders. Bonsai's GLB is byte-identical
   with and without tiles. Times: bonsai 20:34 tiled against 19:25 whole (sampling +52 s, the two
   decoders 47 s against 88 s), bowl 8:29, birdcage 6:51.
-- The first run after installing autotunes FlexGEMM's kernels (two minutes for bonsai's shape decoder on
-  the RTX 3060), with or without tiles: 116 s whole, 118 s tiled; later runs reuse the tuned choices.
+- Before `patches/flexgemm-03`, the first run after installing autotuned FlexGEMM's kernels (two minutes
+  for bonsai's shape decoder on the RTX 3060), with or without tiles: 116 s whole, 118 s tiled. There is
+  no tuning step any more.
 
 Growth with the object, decoders alone (bonsai's latents and a synthetic object made of two bonsai side
 by side, 21.6M voxels at 2048³; RTX 3060 12 GB, not capped):
@@ -808,7 +811,8 @@ Two more savings with byte-identical output (RTX 3060, `512`, 200k faces, textur
   time: 1.5 s, against 4 ms for the sampling itself. `patches/flexgemm-02` fixes the configuration
   autotuning picked most often (>80% of the cached keys on an RTX 3060 and a 780M). Each output value
   sums its 8 neighbours in the same order whatever the block sizes: all 12 configurations give
-  bit-identical results. The autotune cache also stops growing by one entry per export;
+  bit-identical results. The autotune cache also stopped growing by one entry per export (since
+  `patches/flexgemm-03` there is no autotune cache);
 - the WebP textures (base color, metallic-roughness, normal map) are encoded in parallel before trimesh
   writes the GLB (`engine.write_glb`), with the same PIL call: 0.45–0.6 → 0.36–0.41 s.
 
@@ -835,6 +839,37 @@ Two exports of the same state now give byte-identical GLBs (bust, boots and bowl
 previous export it differs as much as two previous runs differed from each other (mean surface distance
 0.012–0.05 voxel, same 99th percentile). Cost: the simplification takes 0.1–0.4 s more at `512` and ~1 s
 more at `1024_cascade` (about 2% of the export); same GPU memory peak.
+
+### Fixed FlexGEMM configurations
+
+Upstream FlexGEMM picks the launch configuration of its sparse-convolution kernels (block sizes, and
+how many parts split-K divides each sum into) by timing every candidate, the first time it meets a
+shape. It keeps the winners in an autotune file. This had three costs:
+
+- **a wait on first use**: 50–110 s extra in the shape decoder on the first object of an install, and
+  again, shorter, on objects of new sizes (8 objects in a row: 124 shapes tuned, ~190 s);
+- **different output on each install**: the winner follows the timing noise. Two installs on the
+  same GPU model (RTX 3060) disagreed on 6.6% of the shapes, which changed the GLB bytes of 3 of 4
+  objects at `512`. The order of earlier objects mattered too;
+- **almost nothing gained**: against a fixed configuration, 0.5–1% of the generation time.
+
+`patches/flexgemm-03` fixes one configuration per platform, the one autotuning picked most often for
+these decoders:
+
+- CUDA: B1=128 B2=128 BK=32, 4 warps, 4 stages (RTX 3060);
+- HIP: the same blocks, waves_per_eu 2, 8 warps, 2 stages (Radeon 780M);
+- split-K = 1 (picked for 95–98% of the shapes on both).
+
+There is no autotune file any more. `FLEX_GEMM_USE_AUTOTUNE_CACHE=1` and
+`FLEX_GEMM_AUTOSAVE_AUTOTUNE_CACHE=1` bring the upstream behaviour back. An old
+`cache/flex_gemm_autotune.json` is ignored and can be deleted.
+
+Measured on an RTX 3060, 4 objects, `512` and `1024_cascade`, 2 runs each, against autotuning with a
+complete autotune file:
+
+- time: −1.1% at `512` and −0.5% at `1024_cascade`, that is equal within the noise; the decoders
+  differ by 0.0–0.4 s;
+- bytes: two fresh installs give identical GLBs.
 
 ## Verification
 
