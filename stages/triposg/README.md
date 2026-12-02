@@ -6,7 +6,9 @@ run by our own implementation in pure PyTorch. It is meant for characters and fa
 
 **Status: optional stage-2 model `triposg` of the staged mode** (`docs/MODEL_REGISTRY.md`), measured within the ship
 limits on a 6 GB laptop (native Windows), an RTX 3060 12 GB (Linux) and a Radeon 780M (ROCm); see "Memory". It is
-listed when its weights are there: `python download_models.py --with-triposg` (the pinned snapshot, 7.5 GB), or a
+listed when its packages (scikit-image, tifffile, lazy-loader, in `requirements-lock.txt`) and its weights are there:
+`python download_models.py --with-triposg` (the pinned snapshot, 7.5 GB on top of TRELLIS.2's base models, which the
+command downloads first if they are missing; DINOv3 is gated and needs an account that accepted its license), or a
 folder with the same layout named by `TRIPOSG_WEIGHTS` (e.g. the reduced fp16 set of
 `tests/triposg/laptop/make_laptop_weights.py`, 3.7 GB: every tensor in it equals the fp32 one cast to fp16, compared
 tensor by tensor; meshes from the two sets were not compared). Shape only: texture it with `trellis2_mesh`.
@@ -91,11 +93,14 @@ informative only.
   commit before it (356849d), same device and same input: reserved peak 4.96 → 4.76 GiB on the 780M (allocated 3.19 GiB
   both times), 3.11 GiB unchanged on the RTX 3060 12 GB; mesh and textured GLB byte-identical on both. Why reserved stays
   above allocated is not identified. There is no before/after comparison on the laptop.
-- The 780M figures of this table were measured on a tree with uncommitted edits. By the session's records they were only
-  declared requirements, comments and this README; no snapshot was taken at launch.
+- The 780M figures of this table were measured on a tree with uncommitted edits. The edits recorded around the run
+  were to declared requirements, comments and this README; no snapshot was taken at launch.
 - The texture stage alone, on the laptop with a 4.5 GiB cap: reserved 4.36 GiB, the same GLB bytes as at 5.0.
 - The laptop's 6.02 GiB process RSS was already reached when the background stage ended; it did not rise during TripoSG,
   so for that stage it is only an upper bound.
+- Two images one after the other in one process (RTX 3060 12 GB, Linux): process RSS peak 5.31 GiB.
+- All TripoSG measurements on this page were made in environments where scikit-image had been installed separately, not
+  by setup.sh or setup.ps1: it was missing from `requirements-lock.txt` until after them.
 
 **RSS of TripoSG alone, in its own process** (cumulative peaks, fp32 weight files):
 

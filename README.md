@@ -242,8 +242,10 @@ as cubes or flat cards), stage 2 offers TripoSG: its published weights (MIT) run
 (`stages/triposg/`, no FlashVDM), the same meshes as the official code bit for bit on the RTX 3060 where both were
 run. Shape only: texture it with TRELLIS.2 on any mesh. Allocator reserved peak on one face close-up: 3.1 GiB (RTX
 3060 12 GB, Linux), 3.7 GiB (6 GB laptop, Windows), 4.8 GiB (Radeon 780M); about 2 min per image on an RTX 3060 and
-9–13 min on the Radeon 780M. The whole staged process peaked at 4.0–6.0 GiB of RAM. Its weights are an extra download:
-`python download_models.py --with-triposg` (7.5 GB). Details: `stages/triposg/README.md`.
+9–13 min on the Radeon 780M. The whole staged process peaked at 4.0–6.0 GiB of RAM on that one image. Its weights are
+an extra download, 7.5 GB on top of the base models: `python download_models.py --with-triposg` also downloads those
+first if they are missing (DINOv3 access required). An environment set up before scikit-image was added to
+`requirements-lock.txt` needs setup.sh (setup.ps1) again. Details: `stages/triposg/README.md`.
 
 **Photo reprojection (opt-in).** The input photo is projected onto the texels its camera sees and blended into the
 base color (screened Poisson on the texture atlas; metallic, roughness, normal map and geometry untouched). The

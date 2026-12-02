@@ -52,8 +52,9 @@ model cards. **This is not legal advice**: it is a list for whoever has to revie
 - **Native Windows** (`setup.ps1`): `triton-windows` 3.2 (MIT, community build of Triton for FlexGEMM's kernels);
   the CUDA Toolkit and Visual Studio Build Tools are only used to compile the extensions.
 - **Python**: transformers, timm, kornia, kornia_rs, huggingface_hub, hf-xet, safetensors, tokenizers, requests,
-  opencv-python-headless, regex, ninja (Apache-2.0); scikit-image (BSD-3-Clause; marching cubes of the optional TripoSG
-  module, CPU); numpy, scipy, sympy, mpmath, networkx, fsspec, idna, Jinja2,
+  opencv-python-headless, regex, ninja (Apache-2.0); scikit-image (BSD-3-Clause, with files under
+  BSD-2-Clause and MIT; marching cubes of the optional TripoSG module, CPU) and the two packages it needs, tifffile and
+  lazy-loader (BSD-3-Clause); numpy, scipy, sympy, mpmath, networkx, fsspec, idna, Jinja2,
   MarkupSafe, imageio, imageio-ffmpeg, prompt_toolkit, zstandard (BSD); trimesh, einops, PyYAML, setuptools, wheel,
   urllib3, filelock, charset-normalizer, moderngl, glcontext, inquirerpy, pfzy, wcwidth, rocm-bootstrap (MIT);
   certifi, tqdm (MPL-2.0 / MIT); pillow (MIT-CMU); typing_extensions (PSF-2.0); packaging (Apache-2.0 or BSD-2).

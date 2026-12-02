@@ -3,11 +3,15 @@
 Cheap to import: torch, transformers, trimesh and the networks are imported on first use only.
 Weights: the pinned Hugging Face snapshot (`python download_models.py --with-triposg`), or a local folder with the
 same layout named by the environment variable TRIPOSG_WEIGHTS (e.g. the reduced fp16 set of
-tests/triposg/laptop/make_laptop_weights.py; same results, since every weight is cast to fp16 when it loads).
+tests/triposg/laptop/make_laptop_weights.py: its tensors equal the fp32 ones cast to fp16, which is what the loader
+does; meshes from the two sets were not compared).
+Packages: scikit-image (marching cubes) with tifffile and lazy_loader, in requirements-lock.txt.
 Measured within the ship limits (allocator reserved peak <= 5.0 GiB, RSS <= 8 GiB) on an RTX 3060 12 GB (Linux),
 an RTX 3060 Laptop 6 GB (native Windows) and a Radeon 780M (ROCm): see stages/triposg/README.md.
 """
+import importlib.util
 import os
+import sys
 
 REPO, REV = "VAST-AI/TripoSG", "2c1c516d22d58db486a058d98d31bb6177344e06"
 ENV = "TRIPOSG_WEIGHTS"
@@ -18,6 +22,9 @@ FILES = ("model_index.json", "feature_extractor_dinov2/preprocessor_config.json"
 DOWNLOAD_PATTERNS = ["model_index.json", "feature_extractor_dinov2/*", "image_encoder_dinov2/*", "transformer/*",
                      "vae/*", "README.md", "LICENSE*"]
 GUIDANCE, STEPS = 7.0, 50
+# import name -> pinned requirement, the same pins as requirements-lock.txt (checked by tests/triposg/registry_check.py).
+# An environment set up before they were added to the lock does not have them.
+PACKAGES = {"skimage": "scikit-image==0.26.0", "tifffile": "tifffile==2026.11.26", "lazy_loader": "lazy-loader==0.6"}
 
 
 def weights_dir():
@@ -84,8 +91,15 @@ class TripoSGGenerator:
 
 
 def _available():
-    return (True, "") if weights_dir() is not None else \
-        (False, f"weights not downloaded (python download_models.py --with-triposg, or {ENV})")
+    why = []
+    # find_spec looks for the package without importing it
+    missing = [pin for name, pin in PACKAGES.items() if importlib.util.find_spec(name) is None]
+    if missing:
+        why.append(f"missing Python packages: run setup.sh (setup.ps1 on Windows) again, or "
+                   f"uv pip install -p \"{sys.executable}\" --no-deps {' '.join(missing)}")
+    if weights_dir() is None:
+        why.append(f"weights not downloaded (python download_models.py --with-triposg, or {ENV})")
+    return not why, "; ".join(why)
 
 
 def _spec():

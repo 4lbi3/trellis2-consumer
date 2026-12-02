@@ -2,9 +2,11 @@
 
 Usage: TRIPOSG_WEIGHTS=<folder with the TripoSG weights> python tests/triposg/registry_check.py
 Checks: discovery, availability, the ShapeGenerator protocol, the stage-2 artifact (mesh.glb, preview.glb, meta.json,
-no state), the interchange frame (centred, longest side 1, no axis swap), options and the default shape model.
+no state), the interchange frame (centred, longest side 1, no axis swap), options and the default shape model; that a
+missing package makes the model unavailable with the command to install it; that the pins equal requirements-lock.txt;
+that the availability check imports neither torch nor scikit-image.
 """
-import json, os, sys, tempfile
+import importlib.util, json, os, subprocess, sys, tempfile
 from pathlib import Path
 import numpy as np
 from PIL import Image
@@ -55,6 +57,26 @@ with tempfile.TemporaryDirectory() as d:
         gen.generate(rgba, ShapeParams(extra={"guidanc": 3}), None); raise SystemExit("unknown option accepted")
     except ValueError as e:
         print("unknown option rejected:", e)
+# the pins of the availability message are the lock's
+lock = (Path(__file__).resolve().parents[2] / "requirements-lock.txt").read_text().split()
+assert all(pin in lock for pin in T.PACKAGES.values()), [p for p in T.PACKAGES.values() if p not in lock]
+# a missing package: unavailable, with the command; each one alone and all together
+real = importlib.util.find_spec
+for gone in [{n} for n in T.PACKAGES] + [set(T.PACKAGES)]:
+    importlib.util.find_spec = lambda name, package=None: None if name in gone else real(name, package)
+    try:
+        ok, why = spec.check()
+    finally:
+        importlib.util.find_spec = real
+    assert not ok and "uv pip install" in why and all((T.PACKAGES[n] in why) == (n in gone) for n in T.PACKAGES), (gone, why)
+print("missing packages reported:", why)
+# the check itself is cheap: it loads neither torch nor the packages it looks for
+code = ("import sys; import stages.triposg as T; T._available(); "
+        "print([m for m in ('torch', 'numpy', 'skimage', 'tifffile', 'lazy_loader', 'transformers') if m in sys.modules])")
+loaded = subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).resolve().parents[2], check=True,
+                        capture_output=True, text=True).stdout.strip()
+assert loaded == "[]", loaded
 os.environ[T.ENV] = "/nonexistent"
-assert spec.check()[0] is False
+ok, why = spec.check()
+assert not ok and "weights not downloaded" in why and "missing Python packages" not in why, why
 print("frame", FRAME, "PASS")
