@@ -288,12 +288,10 @@ def pipeline_keys(pipeline):
     return COMMON + tuple(i.key for name, i in CKPTS.items() if name not in EXCLUDED[pipeline])
 
 
-def any_pipeline_keys(candidates=tuple(PIPELINES), otherwise="512"):
-    """For models that run on whichever pipeline is there: the first complete one, else `otherwise`."""
-    for p in candidates:
-        if not missing(pipeline_keys(p)):
-            return pipeline_keys(p)
-    return pipeline_keys(otherwise)
+@dataclass(frozen=True)
+class AnyPipeline:
+    """In a model's needs: one complete pipeline, whichever; resolve() chooses the same one for the whole run."""
+    preferred: str = ""                   # between equal choices (the model's default option), "" = no preference
 
 
 def mesh_texture_keys(extra=None):
@@ -301,18 +299,34 @@ def mesh_texture_keys(extra=None):
     (without options: any pipeline, as the model works with either resolution)."""
     resolution = (extra or {}).get("resolution")
     if resolution is None:
-        return ("trellis2_shape_enc",) + any_pipeline_keys(otherwise="1024")
+        return ("trellis2_shape_enc", AnyPipeline("1024"))
     if int(resolution) == 512:
         return ("trellis2_shape_enc",) + pipeline_keys("512")
     return ("trellis2_shape_enc",) + pipeline_keys("1024")       # a subset of 1024_cascade's
+
+
+def resolve(needs):
+    """Item keys of a run, once each. If something needs AnyPipeline, ONE pipeline serves every such need: the one that
+    leaves least to download together with the fixed needs (nothing, when one is complete or a spec names its own), then
+    the smallest, then the preferred one, then 512."""
+    needs = list(dict.fromkeys(needs))
+    keys = [n for n in needs if not isinstance(n, AnyPipeline)]
+    anyone = [n for n in needs if isinstance(n, AnyPipeline)]
+    if anyone:
+        def cost(p):
+            items = [ITEMS[k] for k in dict.fromkeys(keys + list(pipeline_keys(p)))]
+            return (sum(i.download_bytes for i in items if not i.present()), sum(i.total_bytes for i in items),
+                    not any(n.preferred == p for n in anyone), p != "512")
+        keys += pipeline_keys(min(PIPELINES, key=cost))
+    return list(dict.fromkeys(keys))
 
 
 PIXAL3D_KEYS = ("pixal3d", "trellis2_config", "trellis2_shape_dec", "trellis2_tex_dec", "trellis_ss_dec", "dinov3",
                 "birefnet")
 
 
-def missing(keys):
-    return [ITEMS[k] for k in dict.fromkeys(keys) if not ITEMS[k].present()]
+def missing(needs):
+    return [ITEMS[k] for k in resolve(needs) if not ITEMS[k].present()]
 
 
 # ----------------------------------------------------------------------------- the plan of a run

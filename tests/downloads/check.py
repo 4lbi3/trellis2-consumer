@@ -6,6 +6,7 @@ repository without a token)
 """
 import importlib.util
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -76,6 +77,29 @@ m = spec["texture", "trellis2_mesh"]
 assert {i.key for i in mw.plan([m], {"trellis2_mesh": {"resolution": 512}}).missing} >= {"trellis2_tex_512"}
 assert {i.key for i in mw.plan([m], {"trellis2_mesh": {"resolution": 1024}}).missing} >= {"trellis2_tex_1024"}
 
+
+# one pipeline for a whole run. TripoSG + texture on its mesh, empty disk: TripoSG, the shape encoder and ONE pipeline
+tripo = [spec["background", "birefnet"], spec["shape", "triposg"], m]
+for extra, p, other in (({}, "1024", "512"), ({"resolution": 1024}, "1024", "512"), ({"resolution": 512}, "512", "1024")):
+    got = mw.plan(tripo, {"trellis2_mesh": extra} if extra else None)
+    keys = {i.key for i in got.missing}
+    assert keys == {"triposg", "trellis2_shape_enc", *mw.pipeline_keys(p)} and f"trellis2_tex_{other}" not in keys, (extra, keys)
+    assert got.download_bytes == mw.ITEMS["triposg"].total_bytes + mw.ITEMS["trellis2_shape_enc"].total_bytes + total[p]
+    print(f"TripoSG + trellis2_mesh {extra or 'no options'}, empty disk: pipeline {p}, {got.download_bytes / 1e9:.2f} GB")
+assert mw.plan([spec["background", "birefnet"]]).download_bytes == total["512"]     # on its own: 512
+assert mw.plan([spec["background", "birefnet"], spec["shape", "trellis2_1024"]]).download_bytes == total["1024"]
+assert mw.plan([spec["background", "birefnet"], spec["shape", "trellis2_1024_cascade"], spec["texture", "trellis2"]]
+               ).download_bytes == total["1024_cascade"]
+# everything present at 512: nothing to download, unless 1024 is asked for, and then only its two models
+for k in mw.pipeline_keys("512") + ("triposg", "trellis2_shape_enc"):
+    put_item(k)
+assert mw.plan(tripo).ready and mw.plan(tripo, {"trellis2_mesh": {"resolution": 512}}).ready
+got = mw.plan(tripo, {"trellis2_mesh": {"resolution": 1024}})
+assert {i.key for i in got.missing} == {"trellis2_shape_1024", "trellis2_tex_1024"}, got.missing
+print(f"same run with everything at 512: nothing to download; at 1024: {got.download_bytes / 1e9:.2f} GB")
+shutil.rmtree(mw.hub_cache())
+assert mw.plan(tripo).missing
+
 for k in mw.pipeline_keys("1024_cascade"):
     put_item(k)
 states = {(s.stage, s.key): s.status().state for s in specs}
@@ -118,7 +142,6 @@ mw._disk = real_disk
 # file is kept, and the next call asks for the rest of it
 mw.ROOT = real_root                       # fetch() starts model_weights.py from there
 import http.server
-import shutil
 import struct
 import socket
 bi, CUT, ranges = mw.ITEMS["birefnet"], 30_000_000, []

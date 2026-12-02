@@ -91,7 +91,8 @@ class ModelSpec:
     description: str = ""
     # -> (ok, reason when not ok): can it run here (e.g. Python packages)? Missing weights are `needs`' business
     available: Callable[[], tuple] = lambda: (True, "")
-    # (options chosen or None) -> keys of model_weights.ITEMS the model reads, e.g. lambda extra: ("triposg",)
+    # (options chosen or None) -> keys of model_weights.ITEMS (or AnyPipeline) the model reads, e.g.
+    # lambda extra: ("triposg",)
     needs: Callable[[Optional[dict]], tuple] = lambda extra=None: ()
 
     def runnable(self) -> tuple:

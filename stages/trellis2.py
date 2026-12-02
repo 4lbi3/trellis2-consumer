@@ -437,8 +437,8 @@ class Trellis2MeshTexturer:
 # ----------------------------------------------------------------------------- registration
 
 def _any_pipeline(extra=None):
-    from model_weights import any_pipeline_keys
-    return any_pipeline_keys()
+    from model_weights import AnyPipeline
+    return (AnyPipeline(),)
 
 
 def _pipeline(p):
