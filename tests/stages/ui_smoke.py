@@ -26,9 +26,9 @@ def step(name, fn):
     return out
 
 
-def val(x):
-    """A dropdown output comes back as its update dict: the selected value."""
-    return x["value"] if isinstance(x, dict) and "value" in x else x
+def glb(outputs):
+    """The GLB among the outputs of finish_texture."""
+    return next(str(x) for x in outputs if str(x).endswith(".glb"))
 
 
 def req(x):
@@ -45,14 +45,14 @@ def main():
     c.predict(api_name="/new_job")
     start = step("start", lambda: c.predict(handle_file(image), api_name="/start_background"))
     step("background", lambda: c.predict(req(start), "birefnet", api_name="/run_background"))
-    bg = c.predict(api_name="/finish_background")
-    sh_req = req(c.predict(val(bg[0]), api_name="/start_shape"))
+    c.predict(api_name="/finish_background")
+    sh_req = req(c.predict(api_name="/start_shape"))         # on the cut-out just made: the session keeps the one used
     step("shape", lambda: c.predict(sh_req, "trellis2_512", 42, False, 0, api_name="/run_shape"))
-    sh = c.predict(api_name="/finish_shape")
-    tx_req = req(c.predict(val(sh[0]), api_name="/start_texture"))
+    c.predict(api_name="/finish_shape")
+    tx_req = req(c.predict(api_name="/start_texture"))
     step("texture_native", lambda: c.predict(tx_req, "trellis2", 42, 0, 1024, 200000, "auto", True, True, False,
                                              False, False, 1024, True, api_name="/run_texture"))
-    step("texture_native_result", lambda: c.predict(api_name="/finish_texture")[1])
+    step("texture_native_result", lambda: glb(c.predict(api_name="/finish_texture")))
     if mesh:
         c.predict(api_name="/new_job")
         start_m = step("start_mesh", lambda: c.predict(handle_file(mesh_image), api_name="/start_background"))
@@ -60,11 +60,11 @@ def main():
         c.predict(api_name="/finish_background")
         up = c.predict(handle_file(mesh_image), handle_file(mesh), api_name="/start_upload")
         step("upload_mesh", lambda: c.predict(req(up), handle_file(mesh), api_name="/upload_mesh"))
-        shape = c.predict(api_name="/finish_upload")
-        tx_req_m = req(c.predict(val(shape[0]), api_name="/start_texture"))
+        c.predict(api_name="/finish_upload")
+        tx_req_m = req(c.predict(api_name="/start_texture"))
         step("texture_mesh_reproject", lambda: c.predict(tx_req_m, "trellis2_mesh", 42, 0, 2048, 200000, "auto", True,
                                                          True, False, True, True, 1024, True, api_name="/run_texture"))
-        step("texture_mesh_result", lambda: c.predict(api_name="/finish_texture")[1])
+        step("texture_mesh_result", lambda: glb(c.predict(api_name="/finish_texture")))
     step("normal_512", lambda: c.predict(handle_file(image), "512", 42, False, 12, 1024, 200000, True, True, "gpu",
                                          "auto", False, api_name="/generate"))
     return 0

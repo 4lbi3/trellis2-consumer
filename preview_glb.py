@@ -31,34 +31,38 @@ def perspective(fovy=40, near=0.1, far=10):
                          [0, 0, -1, 0]], dtype=torch.float32)
 
 
-def render(mesh, eye, size, device):
+def render(mesh, eye, size, device, background=1.0):
+    """RGB view of a textured mesh; light grey when it has no UVs or no texture (the shapes of the staged mode)."""
     v = torch.tensor(mesh.vertices, dtype=torch.float32, device=device)
     f = torch.tensor(mesh.faces, dtype=torch.int32, device=device)
-    uv = torch.tensor(mesh.visual.uv, dtype=torch.float32, device=device)
-    tex = np.asarray(mesh.visual.material.baseColorTexture.convert("RGB"), dtype=np.float32) / 255
-    tex = torch.tensor(tex, device=device)
+    texture = getattr(getattr(mesh.visual, "material", None), "baseColorTexture", None)
+    uv = getattr(mesh.visual, "uv", None)
     mvp = (perspective() @ look_at(eye)).to(device)
     clip = torch.cat([v, torch.ones_like(v[:, :1])], 1) @ mvp.T
     rast, _ = dr.rasterize(None, clip[None], f, [size, size])
-    uvi, _ = dr.interpolate(uv[None], rast, f)
-    H, W = tex.shape[:2]
-    px = (uvi[0, ..., 0] * (W - 1)).round().long().clamp(0, W - 1)
-    py = ((1 - uvi[0, ..., 1]) * (H - 1)).round().long().clamp(0, H - 1)
-    color = tex[py, px]
+    if texture is None or uv is None or len(uv) != len(v):
+        color = torch.full((size, size, 3), 0.75, device=device)
+    else:
+        tex = torch.tensor(np.asarray(texture.convert("RGB"), dtype=np.float32) / 255, device=device)
+        uvi, _ = dr.interpolate(torch.tensor(uv, dtype=torch.float32, device=device)[None], rast, f)
+        H, W = tex.shape[:2]
+        px = (uvi[0, ..., 0] * (W - 1)).round().long().clamp(0, W - 1)
+        py = ((1 - uvi[0, ..., 1]) * (H - 1)).round().long().clamp(0, H - 1)
+        color = tex[py, px]
     # Lambertian shading from the face normal, light at the camera
     fid = rast[0, ..., 3].long() - 1
     tri = v[f.long()]
     n = torch.nn.functional.normalize(torch.linalg.cross(tri[:, 1] - tri[:, 0], tri[:, 2] - tri[:, 0]), dim=1)
     light = torch.nn.functional.normalize(torch.tensor(eye, dtype=torch.float32, device=device), dim=0)
     shade = (n[fid.clamp(min=0)] @ light).abs().clamp(0.25, 1.0)[..., None]
-    img = torch.where((fid >= 0)[..., None], color * (0.35 + 0.65 * shade), torch.ones_like(color))
+    img = torch.where((fid >= 0)[..., None], color * (0.35 + 0.65 * shade), torch.full_like(color, background))
     return (img.flip(0).cpu().numpy() * 255).astype(np.uint8)  # row 0 = y=-1 -> flip
 
 
-def thumbnail(glb, png, size=384, device="cpu"):
+def thumbnail(glb, png, size=384, device="cpu", background=1.0):
     """Single 3/4 view of a GLB, rendered on the CPU by default (does not use the GPU)."""
     mesh = trimesh.load(glb, force="mesh")
-    Image.fromarray(render(mesh, (1.5, 1.0, 1.9), size, device)).save(png)
+    Image.fromarray(render(mesh, (1.5, 1.0, 1.9), size, device, background)).save(png)
     return png
 
 

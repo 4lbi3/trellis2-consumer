@@ -2,7 +2,7 @@
 inspected, switch model and resume from any stage (layout in docs/MODEL_REGISTRY.md).
 
     <job>/input.png
-    <job>/background/<model>/rgba.png                     meta.json
+    <job>/background/<model>/rgba.png                     meta.json   (+ thumbnail.png in each artifact folder)
     <job>/shape/<model>-s<seed>[-<n>]/mesh.glb  state.pt  preview.glb  meta.json
     <job>/shape/upload-<n>/mesh.glb                      meta.json
     <job>/texture/<model>-<n>/model.glb                   meta.json
@@ -107,6 +107,37 @@ def shape_preview(folder):
     except Exception as e:  # the preview is a convenience
         print("preview material failed:", e)
     return str(path)
+
+
+def thumbnail(folder):
+    """A small picture of an artifact for the catalogues, made on the CPU when there is none newer than the result and
+    kept in its folder. None when it cannot be made."""
+    folder = Path(folder)
+    png, tmp = folder / "thumbnail.png", folder / "thumbnail.tmp.png"
+    try:
+        source = next(p for p in (folder / n for n in ("rgba.png", "preview.glb", "model.glb")) if p.exists())
+        if png.exists() and png.stat().st_mtime >= source.stat().st_mtime:
+            return str(png)
+        from PIL import Image, ImageChops
+        if source.name == "rgba.png":
+            image = Image.open(source).convert("RGBA")
+        else:
+            from preview_glb import thumbnail as render
+            level = 0.12 if source.name == "preview.glb" else 0.92
+            render(source, tmp, size=640, background=level)
+            image = Image.open(tmp).convert("RGB")
+            plain = Image.new("RGB", image.size, image.getpixel((0, 0)))
+            x0, y0, x1, y1 = ImageChops.difference(image, plain).getbbox() or (0, 0, *image.size)
+            margin = 16                        # the object fills the picture
+            image = image.crop((max(0, x0 - margin), max(0, y0 - margin), min(image.width, x1 + margin),
+                                min(image.height, y1 + margin)))
+        image.thumbnail((384, 384))
+        image.save(tmp)
+        os.replace(tmp, png)                   # never a half-written picture
+        return str(png)
+    except Exception as e:  # a missing picture must not hide the result
+        print(f"thumbnail failed for {folder}: {type(e).__name__}: {e}")
+        return None
 
 
 def load_mesh(path):

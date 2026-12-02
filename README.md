@@ -160,9 +160,10 @@ python app.py --host 0.0.0.0 --auth user:pass   # from other devices on the loca
   image after background removal, progress, the resulting GLB in an interactive 3D viewer, a download
   button and per-stage time and memory. Advanced also holds the final simplification (auto, CuMesh or
   meshoptimizer).
-- **Staged**: the same job in three stages, each with its own model and its result saved: background
-  removal → shape → texture and export (plus an opt-in photo reprojection). Stop after any stage, look at the
-  result, change model or settings and continue from there; upload your own mesh to texture it. See
+- **Staged**: the same job in three phases, each in its own tab with its own model and its result saved: background
+  removal → shape → texture and export (plus an opt-in photo reprojection). Every tab reads from left to right: the
+  input and the settings, then the output and the pictures of all the job's results. Stop after any phase, look at the
+  result, change model or settings and continue from there; use your own mesh to texture it. See
   [Staged mode](#staged-mode).
 - **Models**: every model is in the menus, with its download size when its weights are missing and greyed out, with the
   reason, when it cannot run on this machine. A run that needs missing weights opens a window first: download, disk,
@@ -195,8 +196,11 @@ shapes with different seeds and texture the one you like, or texture the same sh
 budget, the simplifier (meshoptimizer at or below 50k faces), the normal map, the hidden-surface removal and the
 texture size are the normal mode's export options, now in stage 3.
 
-In the Staged tab there is no job to create by hand: the first run on an image (background removal, or a mesh upload)
-creates it. "New job" appears only with a job open and empties the page; a run in progress goes on and its result is
+In the Staged tab the newest result of a phase is the input of the next one. A click on another picture shows that
+result; "Continue to Shape" and "Use for Texture" make it the input of the next phase. An external mesh is loaded in the
+texture phase ("Use an external mesh").
+
+There is no job to create by hand: the first run on an image (background removal, or an external mesh) creates it. "New job" appears only with a job open and empties the page; a run in progress goes on and its result is
 saved in its own job. Changing the input image closes the open job, which stays in the list.
 
 **Same result as the normal mode.** TRELLIS.2 shape + native texture gives the normal mode's GLB byte for byte for

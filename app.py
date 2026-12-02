@@ -28,6 +28,7 @@ from pathlib import Path
 import gradio as gr
 
 import downloads_ui
+import staged_ui
 from engine import MESHOPT_MAX_FACES, ROOT, Engine, Timer, available_pipelines
 from model_weights import missing, pipeline_keys
 
@@ -301,9 +302,8 @@ def build_ui(engine, out_root, gallery_dirs, staged_root=None, offered=tuple(PIP
             pipeline.change(lambda p: gr.update(value=defaults.get(p, False)), [pipeline], [alpha_mask])
 
         with gr.Tab("Staged") as staged_tab:
-            from staged_ui import build_staged_tab
             from stages.reproject.core import landmarks_model, landmarks_python
-            current_jobs, jobs, staged_menus = build_staged_tab(
+            current_jobs, jobs, staged_menus = staged_ui.build_staged_tab(
                 registry, runtime, staged_root or out_root.parent / "staged", window,
                 landmarks_ready=landmarks_python() is not None and landmarks_model() is not None)
         staged_tab.select(current_jobs, None, [jobs], api_name=False, show_progress="hidden")
@@ -376,7 +376,7 @@ def main():
     del engine                                # the runtime keeps it
     demo.queue(default_concurrency_limit=1)  # one GPU: one generation at a time, others wait in line
     auth = tuple(args.auth.split(":", 1)) if args.auth else None
-    demo.launch(server_name=args.host, server_port=args.port, auth=auth, ssr_mode=False, css=CSS + downloads_ui.CSS,
+    demo.launch(server_name=args.host, server_port=args.port, auth=auth, ssr_mode=False, css=CSS + downloads_ui.CSS + staged_ui.CSS,
                 allowed_paths=[str(out_root), str(THUMBS), args.staged_outputs] + [str(d) for d in gallery_dirs])
 
 
