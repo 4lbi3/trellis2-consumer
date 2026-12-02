@@ -1,7 +1,8 @@
 """CPU check of model_weights.py and the registry's status: no GPU, no torch (a stub stands in for it), no weights read.
 
 Usage: python tests/downloads/check.py [--network]      (--network: real downloads from Hugging Face, 450 MB, in a
-temporary cache: cancel, resume, a second download at the same time, no network, a gated repository without a token)
+temporary cache: cancel, resume, a second download at the same time, no network, a TLS connection cut in the middle, a gated
+repository without a token)
 """
 import importlib.util
 import os
@@ -112,12 +113,77 @@ except mw.DownloadError as e:
     assert e.kind == "disk", e.kind
     print("disk:", e)
 mw._disk = real_disk
+
+# a connection that drops in the middle, against a local server that stands in for Hugging Face: "network", the partial
+# file is kept, and the next call asks for the rest of it
+mw.ROOT = real_root                       # fetch() starts model_weights.py from there
+import http.server
+import shutil
+import struct
+import socket
+bi, CUT, ranges = mw.ITEMS["birefnet"], 30_000_000, []
+shutil.rmtree(bi._folder())
+
+
+class Server(http.server.BaseHTTPRequestHandler):
+    how = "close"
+
+    def log_message(self, *a):
+        pass
+
+    def reply(self, body):
+        name = self.path.split(f"/resolve/{bi.revision}/")[1]
+        size, sha = next((s, h) for n, s, h in bi.files if n == name)
+        start = int((self.headers.get("Range") or "bytes=0-").split("=")[1].split("-")[0])
+        self.send_response(206 if start else 200)
+        for k, v in (("ETag", f'"{sha or name}"'), ("X-Repo-Commit", bi.revision), ("Content-Length", str(size - start)),
+                     ("Content-Range", f"bytes {start}-{size - 1}/{size}")):
+            self.send_header(k, v)
+        self.end_headers()
+        if body:
+            if sha:
+                ranges.append(start)
+            self.wfile.write(b"\0" * (min(CUT, size - start) if sha else size))
+            self.wfile.flush()
+            if sha:
+                if self.how == "reset":    # RST instead of a regular close
+                    self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                self.connection.close()
+
+    def do_HEAD(self):
+        self.reply(False)
+
+    def do_GET(self):
+        self.reply(True)
+
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Server)
+server.handle_error = lambda *a: None
+threading.Thread(target=server.serve_forever, daemon=True).start()
+os.environ["HF_ENDPOINT"] = f"http://127.0.0.1:{server.server_port}"
+for Server.how in ("close", "reset"):
+    had = bi.fetched_bytes()
+    try:
+        for _ in mw.fetch([bi]):
+            pass
+        raise SystemExit("not cut")
+    except mw.DownloadError as e:
+        print(f"cut ({Server.how}): {e.kind}: {e}; partial {bi.fetched_bytes()} bytes, ranges asked {ranges}")
+        assert e.kind == "network", e.kind
+    assert bi.fetched_bytes() > had, bi.fetched_bytes()
+assert ranges[0] == 0 and ranges[-1] > 0, ranges
+del os.environ["HF_ENDPOINT"]
+for module in ("httpx", "httpcore"):       # huggingface_hub 1.x: the same errors with other classes
+    e = type("RemoteProtocolError", (Exception,), {"__module__": module})("peer closed connection")
+    assert mw._classify(e, bi)[0] == "network", module
+assert mw._classify(ValueError("x"), bi)[0] == "other"
+help_ = mw.ITEMS["dinov3"].gate_help
+assert mw.ITEMS["dinov3"].gate_url in help_ and "hf auth login" in help_ and "DINOv3 License" in help_ and not bi.gate_help
+server.shutdown()
+shutil.rmtree(bi._folder())
 print("offline PASS")
 
 if "--network" in sys.argv:
-    mw.ROOT = real_root
-    (mw.ITEMS["birefnet"]._folder() / "blobs" / f"{sha}.incomplete").unlink()
-
     def run_fetch(keys, stop_at=None, env=None):
         cancel, kind, seen, old = threading.Event(), None, [], dict(os.environ)
         os.environ.update(env or {})
@@ -134,11 +200,40 @@ if "--network" in sys.argv:
             os.environ.update(old)
         return kind, seen
 
-    import shutil
-    shutil.rmtree(mw.ITEMS["birefnet"]._folder())
     shutil.rmtree(mw.ITEMS["dinov3"]._folder())
     assert run_fetch(["dinov3"])[0] == "gated"
     assert run_fetch(["birefnet"], env={"HTTPS_PROXY": "http://127.0.0.1:9", "https_proxy": "http://127.0.0.1:9"})[0] == "network"
+    # a TLS connection cut in the middle: a CONNECT proxy that drops everything after 60 MB
+    import select
+    passed = [0]
+
+    class Proxy(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_CONNECT(self):
+            host, port = self.path.split(":")
+            if passed[0] >= 60_000_000:
+                return self.send_error(502)
+            up = socket.create_connection((host, int(port)))
+            self.send_response(200)
+            self.end_headers()
+            while passed[0] < 60_000_000:
+                for a in select.select([self.connection, up], [], [], 30)[0]:
+                    data = a.recv(65536)
+                    if not data:
+                        return up.close()
+                    (up if a is self.connection else self.connection).sendall(data)
+                    passed[0] += len(data)
+            up.close()
+
+    proxy = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+    proxy.handle_error = lambda *a: None
+    threading.Thread(target=proxy.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{proxy.server_port}"
+    assert run_fetch(["birefnet"], env={"HTTPS_PROXY": url, "https_proxy": url})[0] == "network"
+    assert mw.ITEMS["birefnet"].fetched_bytes() > 10_000_000
+    print("TLS connection cut: partial", mw.ITEMS["birefnet"].fetched_bytes())
     kind, seen = run_fetch(["birefnet"], stop_at=100_000_000)
     left = mw.ITEMS["birefnet"].download_bytes
     assert kind == "cancelled" and left <= mw.ITEMS["birefnet"].total_bytes - 100_000_000, (kind, left)

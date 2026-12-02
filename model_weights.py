@@ -90,6 +90,16 @@ class Item:
         return f"https://huggingface.co/{self.repo}" if self.gated else ""
 
     @property
+    def gate_help(self):
+        """What to do to get a gated item ("" when it is not gated); fit to show before and after a failed download."""
+        if not self.gated:
+            return ""
+        return (f"{self.name} needs your own access. 1. Log in to huggingface.co, open {self.gate_url}, fill in the form "
+                f"and accept the {self.license}; wait until the page says that access was granted. 2. On this machine, "
+                "in the project's environment, run `hf auth login` with an access token of the same account (it can be "
+                "read-only). 3. Start again.")
+
+    @property
     def total_bytes(self):
         return sum(size for _, size, _ in self.files)
 
@@ -367,11 +377,6 @@ def plan(specs, extra=None):
 
 # ----------------------------------------------------------------------------- the download
 
-def _gated_message(item):
-    return (f"{item.name} is gated: accept its license on {item.gate_url} with your Hugging Face account, then log in "
-            "on this machine with `hf auth login`")
-
-
 def fetch(items, cancel=None):
     """Generator of Progress until every item is present; raises DownloadError. Setting the threading.Event `cancel`
     (or closing the generator) stops it; a new call with the same items resumes."""
@@ -433,9 +438,10 @@ def fetch(items, cancel=None):
 def _classify(error, item):
     """(kind, message) of an exception in the child. Messages are ours: the library's may hold signed URLs."""
     import errno
+    import ssl
     import urllib.error
+    from http.client import HTTPException
 
-    import requests
     from huggingface_hub import errors
     if isinstance(error, DownloadError):
         return error.kind, str(error)
@@ -445,12 +451,18 @@ def _classify(error, item):
         e = e.__cause__ or e.__context__
     status = {getattr(getattr(e, "response", None), "status_code", None) for e in chain}
     if any(isinstance(e, errors.GatedRepoError) for e in chain) or (item.gated and status & {401, 403}):
-        return "gated", _gated_message(item)
+        return "gated", item.gate_help
     if any(getattr(e, "errno", None) == errno.ENOSPC or getattr(e, "winerror", None) == 112 for e in chain):
         return "disk", f"The disk is full while fetching {item.name}; free some space and start again: it resumes"
-    if any(isinstance(e, (requests.ConnectionError, requests.Timeout, errors.LocalEntryNotFoundError, TimeoutError,
-                          errors.OfflineModeIsEnabled, urllib.error.URLError)) for e in chain):
-        return "network", f"No connection to the server of {item.name}; check the network and start again: it resumes"
+    # requests in huggingface_hub 0.x, httpx from 1.0: any of their errors without an HTTP answer is the connection (also
+    # one that drops in the middle of a file: ChunkedEncodingError, RemoteProtocolError), or the server failing (5xx, 429)
+    http = [e for e in chain if type(e).__module__.split(".")[0] in ("requests", "urllib3", "httpx", "httpcore")]
+    broken = bool(http) and not (status - {None})
+    if broken or any(c and (c >= 500 or c == 429) for c in status) or any(isinstance(e, (
+            ConnectionError, TimeoutError, ssl.SSLError, HTTPException, urllib.error.URLError,
+            errors.LocalEntryNotFoundError, errors.OfflineModeIsEnabled)) for e in chain):
+        return "network", (f"The connection to the server of {item.name} failed or dropped; check the network and start "
+                           "again: it resumes")
     return "other", f"{item.name}: {type(error).__name__} (details in the console)"
 
 

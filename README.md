@@ -249,12 +249,12 @@ first if they are missing (DINOv3 access required). An environment set up before
 
 **Pixal3D shapes and textures (optional).** A TRELLIS.2-family model that follows the photo closely on the visible
 side (faces, close-ups): a stage 2 model with its own native texture in stage 3 (`models/pixal3d/`). Its weights (MIT)
-are an extra download of 23.3 GB, of which 12.4 GB stay after conversion (16.7 GB on disk at the peak, computed from
-the file sizes): `python download_models.py --pixal3d` also downloads the base models first if they are missing
-(DINOv3 access required). `setup.sh` and `setup.ps1` install its two packages (MoGe-2 and utils3d-moge); an
-environment set up without them needs setup.sh (setup.ps1) again. It is offered on Linux and native Windows, not under
-WSL2 (not measured there). The pinned Pixal3D `pipeline.json` names RMBG-2.0 in its rembg field, which our code never
-reads: background removal for Pixal3D is always BiRefNet.
+are an extra download of 23.3 GB, of which 12.4 GB stay after conversion (16.7 GB on disk at the peak, measured):
+`python download_models.py --pixal3d` also downloads the base models first if they are missing (DINOv3 access
+required). `setup.sh` and `setup.ps1` install its two packages (MoGe-2 and utils3d-moge); an environment set up
+without them needs setup.sh (setup.ps1) again. It is offered on Linux and native Windows, not under WSL2 (not measured
+there). The pinned Pixal3D `pipeline.json` names RMBG-2.0 in its rembg field, which our code never reads: background
+removal for Pixal3D is always BiRefNet.
 
 **Photo reprojection (opt-in).** The input photo is projected onto the texels its camera sees and blended into the
 base color (screened Poisson on the texture atlas; metallic, roughness, normal map and geometry untouched). The
