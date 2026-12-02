@@ -14,9 +14,12 @@ Mesh frame: glTF (+Y up, subject facing +Z = the input camera), inside the unit 
 """
 from __future__ import annotations
 
+import importlib.util
+import os
+import sys
 from pathlib import Path
 
-from stages.registry import ModelSpec, Option, Requirements, ShapeResult, TextureResult
+from stages.registry import ModelSpec, Option, Requirements, ShapeResult, TextureResult, weights_present
 
 STATE_FORMAT = "pixal3d.shape_slat/v1"
 DEFAULT_STEPS = 12
@@ -41,10 +44,16 @@ ENABLE_ENV = "TRELLIS_ENABLE_PIXAL3D"
 PLATFORMS = frozenset({"linux", "windows"})   # WSL2 added once measured there
 
 
+# import name -> pinned requirement, the same pins as setup.sh and setup.ps1 (checked by tests/pixal3d/registry_check.py).
+# Both are needed: without utils3d_moge, MoGe falls back to the fork's utils3d, which has no `pt` module, and fails.
+PACKAGES = {"moge": "moge @ git+https://github.com/microsoft/MoGe.git@74fbce054ebed49800de42d0ad0e83495065719a",
+            "utils3d_moge": "utils3d-moge @ git+https://github.com/EasternJournalist/utils3d-moge.git"
+                            "@62f09d58509485564e24d5d9f6aac9ee9ebc0c37"}
+
+
 def converted_dir():
-    """Where download_models.py --pixal3d puts the converted Pixal3D files."""
-    from engine import ROOT
-    return Path(ROOT) / "cache" / "pixal3d" / PIXAL3D[1]
+    """Where download_models.py --pixal3d puts the converted Pixal3D files (engine.ROOT, without importing engine)."""
+    return Path(__file__).resolve().parents[1] / "cache" / "pixal3d" / PIXAL3D[1]
 
 
 def model_paths():
@@ -58,24 +67,24 @@ def model_paths():
 
 
 def available():
-    import os
+    """No import of torch or of the model code: files, pinned snapshots and find_spec only."""
     if os.environ.get(ENABLE_ENV) != "1":
         return False, f"not released yet (release gate pending); {ENABLE_ENV}=1 enables it for testing"
-    d = converted_dir()
-    need = [d / "pipeline.json", d / "naf_release.pth", d / "moge" / "moge.safetensors"]
-    from models.pixal3d.weights import FLOW_FILES
-    need += [d / "ckpts" / f"{f}.safetensors" for f in FLOW_FILES]
-    missing = [p.name for p in need if not p.exists()]
+    why = []
+    missing = [pin for name, pin in PACKAGES.items() if importlib.util.find_spec(name) is None]
     if missing:
-        return False, f"Pixal3D weights not downloaded (python download_models.py --pixal3d): {missing[:3]}"
-    try:
-        model_paths()
-    except Exception:
-        return False, "TRELLIS.2 weights not downloaded (python download_models.py)"
-    import importlib.util
-    if importlib.util.find_spec("moge") is None:
-        return False, "MoGe-2 not installed (setup with WITH_PIXAL3D=1)"
-    return True, ""
+        why.append("missing Python packages: run setup.sh (setup.ps1 on Windows) again with WITH_PIXAL3D=1, or "
+                   f"uv pip install -p \"{sys.executable}\" --no-deps " + " ".join(f'"{m}"' for m in missing))
+    from models.pixal3d.weights import FLOW_FILES     # constants; the module imports torch only inside its functions
+    d = converted_dir()
+    need = [d / "pipeline.json", d / "naf_release.pth", d / "moge" / "moge.json", d / "moge" / "moge.safetensors"]
+    need += [d / "ckpts" / f"{f}.safetensors" for f in FLOW_FILES]
+    absent = [p.name for p in need if not p.exists()]
+    if absent:
+        why.append(f"Pixal3D weights not downloaded (python download_models.py --pixal3d): {absent[:3]}")
+    if not all(weights_present(repo, rev) for repo, rev in TRELLIS):
+        why.append("TRELLIS.2 weights not downloaded (python download_models.py)")
+    return not why, "; ".join(why)
 
 
 def shared_engine(runtime):
