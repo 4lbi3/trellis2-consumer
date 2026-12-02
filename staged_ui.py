@@ -17,6 +17,7 @@ import gradio as gr
 from PIL import Image
 
 from downloads_ui import Menu, refresh
+from engine import MESHOPT_MAX_FACES
 from stages.artifacts import Job, read_meta, shape_preview, thumbnail
 from stages.registry import ShapeParams, TextureParams
 
@@ -415,6 +416,9 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
         """A TRELLIS.2 job of Generate with the settings of its report: in the shape phase until its shape is made
         again, then with what was made since."""
         p, page = generated(folder), job_view(str(folder))
+        faces = p.get("decimation") or 0
+        if p.get("simplifier") == ("meshopt" if faces <= MESHOPT_MAX_FACES else "cumesh"):
+            p["simplifier"] = "auto"           # the report has what "auto" chose for those faces
         results = results_of(page)
         page.update(settings(results))
         steps = p.get("steps") or registry.default("texture").recommended.get("steps", 0)

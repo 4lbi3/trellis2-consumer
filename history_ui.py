@@ -25,7 +25,9 @@ def find_report(glb):
     for cand in (glb.with_suffix(".json"), glb.parent / "report.json"):
         if cand.exists():
             try:
-                return json.loads(cand.read_text())
+                report = json.loads(cand.read_text())
+                if isinstance(report, dict):
+                    return report
             except Exception:
                 pass
     return None

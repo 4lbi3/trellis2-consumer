@@ -173,10 +173,11 @@ def summary(report):
              + (" · hidden faces dropped" if p.get('remove_hidden') else "")
              + (" · meshoptimizer simplification" if p.get('simplifier') == "meshopt" else "")
              + (" · transparent backdrops removed (alpha mask)" if p.get('alpha_mask') else "")
-             + (f" · export BVH {p['bvh']}, texture fill {p['texture_fill']}" if p.get('bvh') else ""),
+             + (f" · export BVH {p['bvh']}, texture fill {p.get('texture_fill', '?')}" if p.get('bvh') else ""),
              "", "| Stage | Seconds | GPU peak (GiB) | Process RAM (GiB) |", "|---|---|---|---|"]
     for r in report.get("stages", []):
-        lines.append(f"| {r['stage']} | {r['seconds']} | {r['peak_alloc_gib']} | {r['rss_now_gib']} |")
+        cells = [str(r.get(k, "")) for k in ("stage", "seconds", "peak_alloc_gib", "rss_now_gib")]  # old ones lack some
+        lines.append(f"| {' | '.join(cells)} |")
     if report.get("glb_bytes"):
         lines.append(f"\nGLB size: {report['glb_bytes'] / 2**20:.1f} MiB")
     return "\n".join(lines)
