@@ -23,7 +23,6 @@ $env:TRELLIS_SDPA_CHUNK_ELEMS = "1099511627776"
 if (-not $env:PYTORCH_CUDA_ALLOC_CONF) { $env:PYTORCH_CUDA_ALLOC_CONF = "garbage_collection_threshold:0.8,max_split_size_mb:256" }
 if (-not $env:HF_HOME) { $env:HF_HOME = Join-Path $env:USERPROFILE ".cache\huggingface" }
 $env:TRITON_CACHE_DIR = Join-Path $Root "cache\triton"
-$env:FLEX_GEMM_AUTOTUNE_CACHE_PATH = Join-Path $Root "cache\flex_gemm_autotune.json"
 $env:PYTHONUTF8 = "1"
 
 # Site-specific overrides (not versioned), e.g. $env:HF_HOME = "D:\huggingface"

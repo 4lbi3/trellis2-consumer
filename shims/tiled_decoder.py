@@ -26,9 +26,10 @@ Exactness (tests/tiling/decode_check.py compares with the whole-object decoder b
 subdivision logits of level T are computed on the whole level, as before. Inside a tile the same
 kernels run on fewer rows, and two of them pick their algorithm by row count:
 - FlexGEMM's sparse convolution sums each output row over its neighbours in a fixed kernel-offset
-  order, but its split-K variant (the default) splits that sum by an amount autotuned per row count;
-  inside the tiles split-K is turned off (masked_implicit_gemm: the kernel the whole-object run uses
-  at these sizes, where the autotuned split is 1);
+  order, but its split-K variant (the default) splits that sum by an amount upstream autotunes per row
+  count; inside the tiles split-K is turned off (masked_implicit_gemm: the kernel the whole-object run
+  uses at these sizes). patches/flexgemm-03 fixes the split to 1 everywhere, so this is now a guard
+  that keeps tiles exact if the split ever depends on the row count again;
 - cuBLAS picks another GEMM kernel below ~8k rows for some decoder shapes; inside the tiles every
   Linear runs on at least lean_decoder.MIN_GEMM_ROWS rows (zero-padded), which gives the bits of the
   large row counts (tests/tiling/gemm_pad_sweep.py, RTX 3060 and Radeon 780M).
@@ -186,7 +187,7 @@ def plan_tiles(coords, R, budget_vox, growth):
 
 
 class _NoSplitK:
-    """Turn off FlexGEMM's split-K inside the tiles (its split count is autotuned per row count)."""
+    """Turn off FlexGEMM's split-K inside the tiles (upstream autotunes its split count per row count)."""
 
     def __enter__(self):
         from trellis2.modules.sparse.conv import config

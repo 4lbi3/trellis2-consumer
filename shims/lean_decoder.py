@@ -9,9 +9,9 @@ decoder runs. On a large object (bonsai, 10.8M output voxels) the texture decode
 
 Everything here only changes when memory is allocated and freed, not what is computed (decoder
 outputs verified bitwise equal, on the RTX 3060 and on the 780M, for the bonsai latents at 1024).
-The one place where a kernel sees a different shape is conv1 run per child slot (below): FlexGEMM
-autotunes per shape, so on another GPU that slice could in principle pick a different tiling and
-move the last bit of an fp16 value.
+The one place where a kernel sees a different shape is conv1 run per child slot (below): upstream
+FlexGEMM autotunes per shape, so that slice could pick a different tiling and move the last bit of an
+fp16 value; with patches/flexgemm-03 every shape uses the same fixed configuration.
 - ConvNeXt blocks: the row-wise MLP runs in row blocks with SiLU in place, the residual added in place;
 - upsampling (C2S) blocks: the input is released once the skip branch has been upsampled, SiLU runs
   in place, and the repeated skip connection is added as a broadcast view instead of a copy;

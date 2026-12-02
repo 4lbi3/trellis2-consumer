@@ -1,0 +1,86 @@
+diff --git a/flex_gemm/__init__.py b/flex_gemm/__init__.py
+index 4568a0b..2e71750 100644
+--- a/flex_gemm/__init__.py
++++ b/flex_gemm/__init__.py
+@@ -1,6 +1,9 @@
+ import os
+-USE_AUTOTUNE_CACHE = os.environ.get('FLEX_GEMM_USE_AUTOTUNE_CACHE', '1') == '1'
+-AUTOSAVE_AUTOTUNE_CACHE = os.environ.get('FLEX_GEMM_AUTOSAVE_AUTOTUNE_CACHE', '1') == '1'
++# patches/flexgemm-03: no autotune cache file by default. The inference kernels have one fixed
++# configuration each (spconv/config.py, grid_sample/config.py), and a cache file left by an older
++# install would override the fixed split-K. Set both variables to 1 to get the upstream behaviour.
++USE_AUTOTUNE_CACHE = os.environ.get('FLEX_GEMM_USE_AUTOTUNE_CACHE', '0') == '1'
++AUTOSAVE_AUTOTUNE_CACHE = os.environ.get('FLEX_GEMM_AUTOSAVE_AUTOTUNE_CACHE', '0') == '1'
+ AUTOTUNE_CACHE_PATH = os.environ.get(
+     'FLEX_GEMM_AUTOTUNE_CACHE_PATH',
+     os.path.expanduser('~/.flex_gemm/autotune_cache.json')
+diff --git a/flex_gemm/kernels/triton/spconv/config.py b/flex_gemm/kernels/triton/spconv/config.py
+index 9595209..1e7c279 100644
+--- a/flex_gemm/kernels/triton/spconv/config.py
++++ b/flex_gemm/kernels/triton/spconv/config.py
+@@ -81,3 +81,17 @@ autotune_config = get_autotune_config(
+         ],
+     }
+ )
++
++# Sparse convolutions: one fixed launch configuration per platform, no autotuning (patches/flexgemm-03).
++# Autotuning timed every configuration above for each new shape (50-110 s on the first object of an
++# install, and again on objects of new sizes) and gained ~1% at best; its choice follows the timing
++# noise, so two installs on the same GPU picked differently and wrote different bytes (the block size
++# sets the order of the fp16 sums). These are the configurations autotuning picked most often for the
++# TRELLIS.2 decoders: RTX 3060 (CUDA) and Radeon 780M (HIP). Platform-wide, also on the GPUs that
++# have their own list above.
++autotune_config = get_autotune_config(
++    platform={
++        'cuda': [triton.Config({'B1': 128, 'B2': 128, 'BK': 32}, num_stages=4, num_warps=4)],
++        'hip': [triton.Config({'B1': 128, 'B2': 128, 'BK': 32, 'waves_per_eu': 2}, num_stages=2, num_warps=8)],
++    }
++)
+diff --git a/flex_gemm/kernels/triton/spconv/sparse_conv_implicit_gemm_splitk.py b/flex_gemm/kernels/triton/spconv/sparse_conv_implicit_gemm_splitk.py
+index 2debbe6..048e032 100644
+--- a/flex_gemm/kernels/triton/spconv/sparse_conv_implicit_gemm_splitk.py
++++ b/flex_gemm/kernels/triton/spconv/sparse_conv_implicit_gemm_splitk.py
+@@ -177,6 +177,7 @@ def sparse_conv_bwd_weight_implicit_gemm_splitk_kernel(
+ 
+ 
+ def sparse_conv_fwd_implicit_gemm_splitk_configs(input, weight, bias, neighbor, TRANSPOSE_WEIGHT=False, **kwargs):
++    return [{'SPLITK': 1}]  # patches/flexgemm-03: no split-K autotuning (see spconv/config.py)
+     M = neighbor.shape[0]
+     Co = weight.shape[2] if TRANSPOSE_WEIGHT else weight.shape[0]
+     MAX_NB1 = (M + 128 - 1) // 128
+diff --git a/flex_gemm/kernels/triton/spconv/sparse_conv_masked_implicit_gemm_splitk.py b/flex_gemm/kernels/triton/spconv/sparse_conv_masked_implicit_gemm_splitk.py
+index 5446b1a..56ab96c 100644
+--- a/flex_gemm/kernels/triton/spconv/sparse_conv_masked_implicit_gemm_splitk.py
++++ b/flex_gemm/kernels/triton/spconv/sparse_conv_masked_implicit_gemm_splitk.py
+@@ -198,6 +198,7 @@ def sparse_conv_bwd_weight_masked_implicit_gemm_splitk_kernel(
+ 
+ 
+ def sparse_conv_fwd_masked_implicit_gemm_splitk_configs(input, weight, bias, neighbor, sorted_idx, valid_kernel, valid_kernel_seg, TRANSPOSE_WEIGHT=False, **kwargs):
++    return [{'SPLITK': 1}]  # patches/flexgemm-03: no split-K autotuning (see spconv/config.py)
+     M = neighbor.shape[0]
+     Co = weight.shape[2] if TRANSPOSE_WEIGHT else weight.shape[0]
+     MAX_NB1 = (M + 128 - 1) // 128
+diff --git a/flex_gemm/kernels/triton/spconv/sparse_submanifold_conv_fwd_implicit_gemm_splitk.py b/flex_gemm/kernels/triton/spconv/sparse_submanifold_conv_fwd_implicit_gemm_splitk.py
+index 40ee3cc..4c78711 100644
+--- a/flex_gemm/kernels/triton/spconv/sparse_submanifold_conv_fwd_implicit_gemm_splitk.py
++++ b/flex_gemm/kernels/triton/spconv/sparse_submanifold_conv_fwd_implicit_gemm_splitk.py
+@@ -95,6 +95,7 @@ def sparse_submanifold_conv_fwd_implicit_gemm_splitk_kernel(
+ 
+ 
+ def sparse_submanifold_conv_fwd_implicit_gemm_splitk_configs(input, weight, bias, neighbor):
++    return [{'SPLITK': 1}]  # patches/flexgemm-03: no split-K autotuning (see spconv/config.py)
+     N, Co = neighbor.shape[0], weight.shape[0]
+     MAX_NB1 = (N + 128 - 1) // 128
+     MAX_NB2 = (Co + 128 - 1) // 128
+diff --git a/flex_gemm/kernels/triton/spconv/sparse_submanifold_conv_fwd_masked_implicit_gemm_splitk.py b/flex_gemm/kernels/triton/spconv/sparse_submanifold_conv_fwd_masked_implicit_gemm_splitk.py
+index 9038fd7..abbb597 100644
+--- a/flex_gemm/kernels/triton/spconv/sparse_submanifold_conv_fwd_masked_implicit_gemm_splitk.py
++++ b/flex_gemm/kernels/triton/spconv/sparse_submanifold_conv_fwd_masked_implicit_gemm_splitk.py
+@@ -107,6 +107,7 @@ def sparse_submanifold_conv_fwd_masked_implicit_gemm_splitk_kernel(
+ 
+ 
+ def sparse_submanifold_conv_fwd_masked_implicit_gemm_splitk_configs(input, weight, bias, neighbor, sorted_idx, valid_kernel, valid_kernel_seg):
++    return [{'SPLITK': 1}]  # patches/flexgemm-03: no split-K autotuning (see spconv/config.py)
+     N, Co = neighbor.shape[0], weight.shape[0]
+     MAX_NB1 = (N + 128 - 1) // 128
+     MAX_NB2 = (Co + 128 - 1) // 128
