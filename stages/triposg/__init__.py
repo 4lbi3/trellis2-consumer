@@ -63,6 +63,8 @@ class TripoSGGenerator:
         from .pipeline import prepare_image
         opts = options_with_defaults(_spec(), params.extra or {})
         guidance, steps = float(opts["guidance"]), int(params.steps or STEPS)
+        if self.runtime is not None:
+            self.runtime.prepare_gpu()
         impl = self._impl()
         ctx.progress(0.0, "TripoSG: image encoder")
         with ctx.stage("triposg_image"):

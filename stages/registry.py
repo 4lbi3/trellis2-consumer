@@ -245,7 +245,7 @@ class Runtime:
 
     def __init__(self, stream=True, verbose=False):
         self.stream, self.verbose = stream, verbose
-        self._engine = None
+        self._engine, self._gpu_ready = None, False
         self.cache = {}                   # models may keep shared objects here (key: their module name)
 
     def engine(self, pipelines=None):
@@ -260,6 +260,17 @@ class Runtime:
             release_memory()
             self._engine = Engine(pipelines=union, stream=self.stream, verbose=self.verbose)
         return self._engine
+
+    def prepare_gpu(self):
+        """For models that use the GPU without engine(), before their first stage: the engine's allocator cap (native
+        Windows and WSL2), and CUDA initialized so that the stage's device peak is recorded. Once per process; nothing to
+        do when an engine exists (it set the cap)."""
+        if self._engine is None and not self._gpu_ready:
+            import torch
+            from engine import limit_gpu_memory
+            limit_gpu_memory()
+            torch.cuda.init()
+            self._gpu_ready = True
 
     def current_engine(self):
         """The engine built so far (None before the first engine() call); never builds one."""

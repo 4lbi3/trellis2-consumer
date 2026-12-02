@@ -200,6 +200,7 @@ class BiRefNetFP32Remover:
     def remove(self, image, ctx):
         import types
         import torch
+        self.runtime.prepare_gpu()
         model = self._load()
         try:
             with torch.no_grad(), ctx.stage("background"):

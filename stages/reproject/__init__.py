@@ -14,6 +14,8 @@ class Reproject:
         import numpy as np
         from stages.registry import options_with_defaults
         from stages.reproject.core import Options, reproject
+        if self.runtime is not None:
+            self.runtime.prepare_gpu()
         opts = options_with_defaults(_SPEC[0], options)
         alpha = np.array(rgba.getchannel("A")) if rgba.mode == "RGBA" else None
         photo = getattr(ctx, "input_image", None)

@@ -141,10 +141,12 @@ mw._disk = real_disk
 # a connection that drops in the middle, against a local server that stands in for Hugging Face: "network", the partial
 # file is kept, and the next call asks for the rest of it
 mw.ROOT = real_root                       # fetch() starts model_weights.py from there
+import array
 import http.server
 import struct
 import socket
 bi, CUT, ranges = mw.ITEMS["birefnet"], 30_000_000, []
+content = lambda start, end: array.array("Q", range(start // 8, end // 8 + 1)).tobytes()[start % 8:][:end - start]
 shutil.rmtree(bi._folder())
 
 
@@ -166,7 +168,7 @@ class Server(http.server.BaseHTTPRequestHandler):
         if body:
             if sha:
                 ranges.append(start)
-            self.wfile.write(b"\0" * (min(CUT, size - start) if sha else size))
+            self.wfile.write(content(start, min(start + CUT, size)) if sha else b"\0" * size)
             self.wfile.flush()
             if sha:
                 if self.how == "reset":    # RST instead of a regular close
@@ -193,7 +195,14 @@ for Server.how in ("close", "reset"):
     except mw.DownloadError as e:
         print(f"cut ({Server.how}): {e.kind}: {e}; partial {bi.fetched_bytes()} bytes, ranges asked {ranges}")
         assert e.kind == "network", e.kind
-    assert bi.fetched_bytes() > had, bi.fetched_bytes()
+    # nothing is lost. A regular close also keeps new data; a reset may not (on native Windows no new byte was kept), so it
+    # only has to keep what was there
+    assert bi.fetched_bytes() > had if Server.how == "close" else bi.fetched_bytes() >= had, (had, bi.fetched_bytes())
+    part = bi._folder() / "blobs" / f"{bi.files[-1][2]}.incomplete"
+    data = part.read_bytes()               # byte for byte the start of the file: the resume writes at the right place
+    assert data and data == content(0, len(data)), len(data)
+    assert bi.fetched_bytes() == len(data) + sum(size for _, size, h in bi.files if not h)
+    assert ranges[-1] == had - (had and sum(size for _, size, h in bi.files if not h)), (ranges, had)
 assert ranges[0] == 0 and ranges[-1] > 0, ranges
 del os.environ["HF_ENDPOINT"]
 for module in ("httpx", "httpcore"):       # huggingface_hub 1.x: the same errors with other classes
@@ -204,6 +213,22 @@ help_ = mw.ITEMS["dinov3"].gate_help
 assert mw.ITEMS["dinov3"].gate_url in help_ and "hf auth login" in help_ and "DINOv3 License" in help_ and not bi.gate_help
 server.shutdown()
 shutil.rmtree(bi._folder())
+
+# Runtime.prepare_gpu: the allocator cap and CUDA init once, and only when there is no engine
+from stages.registry import Runtime
+calls, had_engine = [], sys.modules.get("engine")
+sys.modules["engine"] = types.SimpleNamespace(limit_gpu_memory=lambda: calls.append("cap"))
+sys.modules["torch"].cuda = types.SimpleNamespace(init=lambda: calls.append("init"))
+rt = Runtime()
+rt.prepare_gpu(), rt.prepare_gpu()
+assert calls == ["cap", "init"], calls
+rt = Runtime()
+rt.set_engine(object())
+rt.prepare_gpu()
+assert calls == ["cap", "init"], calls
+del sys.modules["engine"], sys.modules["torch"].cuda
+if had_engine is not None:
+    sys.modules["engine"] = had_engine
 print("offline PASS")
 
 if "--network" in sys.argv:
