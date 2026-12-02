@@ -162,7 +162,9 @@ def build_history_tab(library, staged, summary):
     details = [h_image, h_mesh, h_file, h_info, h_input, go, chosen]
     kind.change(clear, None, details, **quiet).then(scan, [kind], [gallery, rows, count], api_name=False)
     again.click(scan, [kind], [gallery, rows, count], api_name=False)
-    gallery.select(select, [kind, rows], details, **quiet)
+    # "multiple": with the default a click made while the one before is being answered is lost ("always_last" repeats
+    # the data of the first), and the page would show and open another result than the one framed
+    gallery.select(select, [kind, rows], details, trigger_mode="multiple", **quiet)
     # the Staged tab is opened first, then filled: Gradio 6.15 misbehaves when a tab never opened gets updates
     # (an event without a function on the server starts no chain, hence the empty one)
     opened = go.click(lambda: None, None, None, js=click_tab("Staged"), **quiet)

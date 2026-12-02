@@ -788,9 +788,10 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
         """Browser side: a click on that phase's card."""
         return f"""() => document.querySelector('#phases input[value="{phase}"]').click()"""
 
-    bg_gallery.select(pick(view_background), [bg_items], of_background, api_name=False, **quiet)
-    sh_gallery.select(pick(view_shape), [sh_items], of_shape, api_name=False, **quiet)
-    tx_gallery.select(pick(view_texture), [tx_items], of_texture, api_name=False, **quiet)
+    each = dict(trigger_mode="multiple")       # a choice made while the one before is being answered counts
+    bg_gallery.select(pick(view_background), [bg_items], of_background, api_name=False, **each, **quiet)
+    sh_gallery.select(pick(view_shape), [sh_items], of_shape, api_name=False, **each, **quiet)
+    tx_gallery.select(pick(view_texture), [tx_items], of_texture, api_name=False, **each, **quiet)
     bg_use.click(use_background, [job_path, bg_shown], to_shape, **quiet) \
         .success(None, None, None, js=open_phase("shape"), api_name=False)
     used = sh_use.click(use_shape, [job_path, sh_shown], to_texture, **quiet)
@@ -830,8 +831,8 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
 
     # "input": the user's choices, not those of offer_texturers. A dropdown also sends it when it loses the focus with
     # nothing changed, so the choice of tx_again is kept
-    follow(tx_model.input(choose_texturer, [sh_used, tx_model, tx_again], way, api_name=False, **quiet))
-    follow(tx_again.input(choose_texturer, [sh_used, tx_model, tx_again], way, api_name=False, **quiet))
+    follow(tx_model.input(choose_texturer, [sh_used, tx_model, tx_again], way, api_name=False, **each, **quiet))
+    follow(tx_again.input(choose_texturer, [sh_used, tx_model, tx_again], way, api_name=False, **each, **quiet))
     tx_reset.click(lambda folder, key: recommend_texture(folder, key, None), [sh_used, tx_key], values, api_name=False,
                    **quiet)
     window.guard(tx_run, need_texture, [job_path, sh_used, tx_key] + tex_opts.widgets, chain(
