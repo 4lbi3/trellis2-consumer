@@ -192,6 +192,10 @@ shapes with different seeds and texture the one you like, or texture the same sh
 budget, the simplifier (meshoptimizer at or below 50k faces), the normal map, the hidden-surface removal and the
 texture size are the normal mode's export options, now in stage 3.
 
+In the Staged tab there is no job to create by hand: the first run on an image (background removal, or a mesh upload)
+creates it. "New job" appears only with a job open and empties the page; a run in progress goes on and its result is
+saved in its own job. Changing the input image closes the open job, which stays in the list.
+
 **Same result as the normal mode.** TRELLIS.2 shape + native texture gives the normal mode's GLB byte for byte for
 the same image, pipeline, seed and export options: stage 2 keeps the shape latent, the texture conditioning and the
 random generator's state, stage 3 continues from there with the same calls (`tests/stages/native_equivalence.py`;
