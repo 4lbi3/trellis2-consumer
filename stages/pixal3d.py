@@ -34,8 +34,10 @@ TRELLIS = (("microsoft/TRELLIS.2-4B", "af44b45f2e35a493886929c6d786e563ec68364d"
            ("ZhengPeng7/BiRefNet", "e2bf8e4460fc8fa32bba5ea4d94b3233d367b0e4"))
 # Allocator reserved peak and process RSS of the full one-shot run at the defaults (texture 2048, 200k faces), highest
 # of: RTX 3060 Laptop 6 GB native Windows (face close-up 4.87 / 6.02 GiB, goblet 4.86 / 6.02), Radeon 780M ROCm capped at 5.0
-# (face close-up 4.62 / 4.62), RTX 3060 12 GB Linux capped at 5.0 (face close-up device peak 4.20 / 5.41).
-PEAK_VRAM_GIB, PEAK_RAM_GIB = 4.9, 6.1
+# (face close-up 4.62 / 4.70), RTX 3060 12 GB Linux capped at 5.0 (face close-up 4.01 / 5.48). The laptop's RSS is the peak of loading the
+# checkpoints, not of a stage. RAM: the app holds both engines; the highest there is 7.03 GiB (RTX 3060 12 GB, staged
+# job, a Pixal3D shape after TRELLIS.2's texture stage); one Pixal3D run in the app: 6.16 GiB.
+PEAK_VRAM_GIB, PEAK_RAM_GIB = 4.9, 7.1
 MEASURED_ON = ("RTX 3060 Laptop 6 GB (native Windows), Radeon 780M (ROCm, allocator capped at 5.0 GiB), "
                "RTX 3060 12 GB (Linux, capped at 5.0 GiB); WSL2 not measured")
 # Not offered until the release gate passes (docs/MODEL_REGISTRY.md: regression of the default path, the device checks

@@ -30,8 +30,10 @@ WEIGHTS = (("microsoft/TRELLIS.2-4B", "af44b45f2e35a493886929c6d786e563ec68364d"
 PIPELINE_LABELS = {"512": "TRELLIS.2 512 — fastest",
                    "1024": "TRELLIS.2 1024 direct — more detail",
                    "1024_cascade": "TRELLIS.2 1024 cascade — 512 shape refined to 1024"}
-# measured with the normal mode (README: 6 GB laptop and Radeon 780M); the shape stage alone is lower
-PIPELINE_PEAKS = {"512": (3.9, 4.0), "1024": (4.9, 5.1), "1024_cascade": (4.9, 4.6)}
+# (allocator reserved, process RSS) GiB, the worst measured; the shape stage alone is lower. RSS: about 6.0 on native
+# Windows is the peak of loading the checkpoints (RTX 3060 Laptop, 512), not of a stage; 1024 on Windows was not
+# measured (RTX 3060 12 GB, whole run: 5.4). 1024_cascade: 6.2 is the reference of docs/MODEL_REGISTRY.md.
+PIPELINE_PEAKS = {"512": (3.9, 6.0), "1024": (4.9, 6.0), "1024_cascade": (4.9, 6.2)}
 
 
 # ----------------------------------------------------------------------------- helpers
@@ -458,14 +460,19 @@ def register(registry):
     add(ModelSpec(
         stage="background", key="birefnet", label="BiRefNet (MIT) — the normal mode's", default=True,
         factory=BiRefNetRemover,
-        requirements=Requirements(vram_gib=1.5, ram_gib=2.5, license="code MIT, weights MIT", weights=WEIGHTS[2:],
-                                  measured_on="normal mode, RTX 3060 Laptop 6 GB and Radeon 780M"),
+        requirements=Requirements(vram_gib=2.4, ram_gib=6.0, license="code MIT, weights MIT", weights=WEIGHTS[2:],
+                                  measured_on="reserved: RTX 3060 Laptop 6 GB (Windows) 2.32, Radeon 780M 2.01, RTX 3060 "
+                                              "12 GB 1.79; process RSS: laptop 5.99 (peak of loading the checkpoints, "
+                                              "not of this stage), Radeon 780M 3.25, RTX 3060 12 GB 3.17"),
         available=lambda: _why(bool(_available_pipelines()), "TRELLIS.2 checkpoints not downloaded")))
     add(ModelSpec(
         stage="background", key="birefnet_fp32", label="BiRefNet fp32 (MIT) — full-precision masks",
         factory=BiRefNetFP32Remover,
-        requirements=Requirements(vram_gib=3.5, ram_gib=2.5, license="code MIT, weights MIT", weights=WEIGHTS[2:],
-                                  measured_on="RTX 3060 12 GB, Radeon 780M (Pixal3D's preprocessing: 3.4 GiB)"),
+        requirements=Requirements(vram_gib=4.9, ram_gib=6.1, license="code MIT, weights MIT", weights=WEIGHTS[2:],
+                                  measured_on="reserved: RTX 3060 Laptop 6 GB (Windows, 5.0 GiB cap) 4.86, an upper "
+                                              "bound under the cap (allocated there: 3.14), RTX 3060 12 GB 3.57, Radeon "
+                                              "780M 3.43; process RSS: laptop 6.02 with Pixal3D's engine (peak of "
+                                              "loading the checkpoints; this stage: 2.4-3.2)"),
         description="Same model as the default in full precision: slightly different soft edges; the preferred "
                     "cut-out of models measured with it (Pixal3D).",
         available=lambda: _why(bool(_available_pipelines()), "TRELLIS.2 checkpoints not downloaded")))
@@ -476,7 +483,8 @@ def register(registry):
             stage="shape", key=f"trellis2_{p}", label=PIPELINE_LABELS[p], default=(p == "512"),
             factory=lambda runtime, p=p: Trellis2Shape(runtime, p),
             requirements=Requirements(vram_gib=vram, ram_gib=ram, license=LICENSE, weights=WEIGHTS,
-                                      measured_on="normal mode, RTX 3060 Laptop 6 GB and Radeon 780M"),
+                                      measured_on="normal mode, RTX 3060 Laptop 6 GB and Radeon 780M; process RSS: see "
+                                                  "PIPELINE_PEAKS"),
             state_format=STATE_FORMAT,
             description="The normal mode's shape; its state lets the native texturer finish the normal mode's GLB.",
             available=lambda p=p: _why(p in _available_pipelines(), f"TRELLIS.2 {p} checkpoints not downloaded")))
@@ -484,8 +492,10 @@ def register(registry):
     add(ModelSpec(
         stage="texture", key="trellis2", label="TRELLIS.2 (native, for TRELLIS.2 shapes)", default=True,
         factory=Trellis2NativeTexturer,
-        requirements=Requirements(vram_gib=4.9, ram_gib=5.1, license=LICENSE, weights=WEIGHTS[:2],
-                                  measured_on="normal mode, RTX 3060 Laptop 6 GB and Radeon 780M"),
+        requirements=Requirements(vram_gib=4.9, ram_gib=6.0, license=LICENSE, weights=WEIGHTS[:2],
+                                  measured_on="normal mode, RTX 3060 Laptop 6 GB and Radeon 780M; process RSS: laptop 5.99 "
+                                              "(Windows, peak of loading the checkpoints), RTX 3060 12 GB 5.37 (1024); "
+                                              "without an allocator cap the 12 GB card reserved up to 5.62"),
         accepts_states=(STATE_FORMAT,), accepts_external_mesh=False,
         description="Same GLB as the normal mode for the same seed and export options.",
         available=lambda: _why(bool(_available_pipelines()), "TRELLIS.2 checkpoints not downloaded")))
@@ -493,8 +503,10 @@ def register(registry):
     add(ModelSpec(
         stage="texture", key="trellis2_mesh", label="TRELLIS.2 texture on any mesh",
         factory=Trellis2MeshTexturer,
-        requirements=Requirements(vram_gib=5.0, ram_gib=5.0, license=LICENSE,
-                                  weights=WEIGHTS[:2], measured_on="(to be measured)"),
+        requirements=Requirements(vram_gib=5.0, ram_gib=5.9, license=LICENSE, weights=WEIGHTS[:2],
+                                  measured_on="reserved: Radeon 780M 4.56 (5.46 without an allocator cap), RTX 3060 12 GB "
+                                              "3.54 (5.0 GiB cap); process RSS: RTX 3060 12 GB 5.80 after a Pixal3D shape "
+                                              "in the same process, Radeon 780M 4.0-4.5"),
         options=(Option("resolution", 1024, "Texture latent resolution", choices=(512, 1024),
                         info="1024 needs the 1024 or 1024_cascade checkpoints"),
                  Option("remesh", True, "Remesh before simplifying",

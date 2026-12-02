@@ -51,10 +51,11 @@ def register(registry):
     spec = ModelSpec(
         stage="post", key="reproject", label="Photo reprojection (front view)",
         factory=Reproject,
-        requirements=Requirements(vram_gib=2.0, ram_gib=2.0,
+        requirements=Requirements(vram_gib=2.1, ram_gib=4.2,
                                   license="our code (MIT); OpenCV Apache-2.0; MediaPipe Face Landmarker Apache-2.0 "
                                           "(optional, own environment)",
-                                  measured_on="RTX 3060 (prototype: 1.6-1.7 GiB allocated, RSS 1.8-2.0 GiB)"),
+                                  measured_on="Radeon 780M: reserved 2.04, process RSS 4.2 (staged job: includes the earlier "
+                                              "stages); RTX 3060 (prototype: 1.6-1.7 GiB allocated, RSS 1.8-2.0 GiB)"),
         options=(Option("landmarks", False, "Align faces with landmarks",
                         info="MediaPipe Face Landmarker (Apache-2.0); needs tools/setup_landmarks.sh"),
                  Option("min_iou", 0.88, "Minimum silhouette IoU", minimum=0, maximum=1),
