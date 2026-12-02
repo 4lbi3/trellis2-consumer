@@ -85,7 +85,9 @@ def make_generate(engine, out_root, registry=None, runtime=None):
         from stages.artifacts import Job, read_meta
         from stages.registry import ShapeParams, TextureParams
         job = Job.create(out_root, image, registry, runtime)
-        bg = job.run_background(registry.default("background").key)
+        pref = registry.get("shape", key).preferred_background
+        bg_key = pref if pref and pref in {s.key for s in registry.list("background")} else registry.default("background").key
+        bg = job.run_background(bg_key)
         processed = str(bg / "rgba.png")
         yield processed, None, None, "Background removed. Generating the shape…", seed
         shape = job.run_shape(key, ShapeParams(seed=int(seed)), background=bg,

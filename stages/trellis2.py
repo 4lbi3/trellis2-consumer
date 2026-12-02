@@ -187,6 +187,41 @@ class BiRefNetRemover:
         pass
 
 
+class BiRefNetFP32Remover:
+    """BiRefNet in fp32 (the normal mode runs it in fp16: equivalent masks for TRELLIS.2, 4x faster). Its own copy of
+    the weights, streamed from the file like the engine's models; the same cut-out calls as the normal mode."""
+
+    def __init__(self, runtime):
+        self.runtime, self.model = runtime, None
+
+    def _load(self):
+        if self.model is None:
+            from pathlib import Path
+            from trellis2.pipelines import rembg
+            from engine import REMBG, model_snapshot
+            d = Path(model_snapshot(REMBG["birefnet"]))
+            m = rembg.BiRefNet(model_name=str(d))
+            m.model.requires_grad_(False)
+            if self.runtime.stream:
+                import streaming_models
+                streaming_models.StreamedModule(m.model, d / "model.safetensors", "rembg_fp32")
+            self.model = m
+        return self.model
+
+    def remove(self, image, ctx):
+        import types
+        import torch
+        model = self._load()
+        try:
+            with torch.no_grad(), ctx.stage("background"):
+                return cutout(types.SimpleNamespace(low_vram=True, device="cuda", rembg_model=model), image)
+        finally:
+            model.cpu()
+
+    def unload(self):
+        self.model = None
+
+
 class Trellis2Shape:
     def __init__(self, runtime, pipeline):
         self.runtime, self.pipeline = runtime, pipeline
@@ -425,6 +460,14 @@ def register(registry):
         factory=BiRefNetRemover,
         requirements=Requirements(vram_gib=1.5, ram_gib=2.5, license="code MIT, weights MIT", weights=WEIGHTS[2:],
                                   measured_on="normal mode, RTX 3060 Laptop 6 GB and Radeon 780M"),
+        available=lambda: _why(bool(_available_pipelines()), "TRELLIS.2 checkpoints not downloaded")))
+    add(ModelSpec(
+        stage="background", key="birefnet_fp32", label="BiRefNet fp32 (MIT) — full-precision masks",
+        factory=BiRefNetFP32Remover,
+        requirements=Requirements(vram_gib=3.5, ram_gib=2.5, license="code MIT, weights MIT", weights=WEIGHTS[2:],
+                                  measured_on="RTX 3060 12 GB, Radeon 780M (Pixal3D's preprocessing: 3.4 GiB)"),
+        description="Same model as the default in full precision: slightly different soft edges; the preferred "
+                    "cut-out of models measured with it (Pixal3D).",
         available=lambda: _why(bool(_available_pipelines()), "TRELLIS.2 checkpoints not downloaded")))
 
     for p in ("512", "1024", "1024_cascade"):

@@ -76,6 +76,9 @@ class ModelSpec:
     # shape generators: defaults of the common export options for their shapes, e.g. {"alpha_mask": True} for a
     # model whose textures carry transparent backdrops (TextureParams fields left at None take these)
     export_defaults: dict = field(default_factory=dict)
+    # shape generators: the background model whose cut-outs they were measured with (the staged UI pre-selects it and
+    # the normal mode uses it; another background still works, the job records a warning). None = the stage default
+    preferred_background: Optional[str] = None
     description: str = ""
     available: Callable[[], tuple] = lambda: (True, "")   # -> (ok, reason when not ok)
 

@@ -160,6 +160,14 @@ class Job:
         folder.mkdir(parents=True)
         ctx, t0 = self._context(folder, progress, verbose), time.perf_counter()
         model = self._model("shape", key)
+        warnings = []
+        preferred = self.registry.get("shape", key).preferred_background
+        used = read_meta(background).get("model")
+        if preferred and used and used != preferred:
+            label = self.registry.specs["background"][preferred].label if preferred in self.registry.specs["background"] \
+                else preferred
+            warnings.append(f"cut-out made with {used!r}; this model was measured with {label!r} ({preferred})")
+            print("warning:", warnings[-1])
         result = model.generate(self.rgba(background), params, ctx)
         with ctx.stage("save"):
             save_mesh(result.mesh, folder / "mesh.glb")
@@ -169,6 +177,8 @@ class Job:
                 torch.save(result.state, folder / "state.pt")
         extra = {"faces": int(len(result.mesh.faces)),
                  "state_format": result.state.get("format") if result.state else None}
+        if warnings:
+            extra["warnings"] = warnings
         _write_meta(folder, self._meta("shape", key, params, background, ctx, t0, result.info, extra))
         return folder
 

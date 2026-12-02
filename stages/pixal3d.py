@@ -225,6 +225,9 @@ def register(registry):
         factory=Pixal3DShape, state_format=STATE_FORMAT,
         # Pixal3D's textures carry alpha≈0 patches (the cheek of one face, measured 2026-12-01): "remove transparent backdrops" ON
         export_defaults={"alpha_mask": True},
+        # measured with fp32 BiRefNet masks (as the original): the fork's fp16 masks gave visibly worse textures
+        # (dark or see-through eyes, a pale patch) on 3 of 3 checked faces
+        preferred_background="birefnet_fp32",
         requirements=Requirements(vram_gib=PEAK_VRAM_GIB, ram_gib=PEAK_RAM_GIB, platforms=PLATFORMS,
                                   license=LICENSE, weights=weights, measured_on=MEASURED_ON),
         options=(Option("fov", 0.0, "Camera field of view (radians; 0 = estimate with MoGe-2)", minimum=0.0,

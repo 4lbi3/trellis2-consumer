@@ -46,6 +46,7 @@ def _summary(meta):
              + (f" · GPU reserved peak {meta['reserved_peak_gib']} GiB" if meta.get("reserved_peak_gib") else "")
              + (f" · device peak {meta['device_peak_gib']} GiB" if meta.get("device_peak_gib") else "")
              + (f" · RSS peak {meta['max_rss_gib']} GiB" if meta.get("max_rss_gib") else "")]
+    lines += [f"⚠ {w}" for w in meta.get("warnings") or []]
     info = meta.get("info") or {}
     shown = {k: v for k, v in info.items() if k not in ("log", "camera") and not isinstance(v, (dict, list))}
     if shown:
@@ -211,8 +212,14 @@ def build_staged_tab(registry, runtime, jobs_root, landmarks_ready):
     def texturer_changed(key):
         return tex_opts.show(key)
 
+    bg_keys = {s.key for s in bg_specs}
+
     def shape_changed(key):
-        return shape_opts.show(key)
+        """The shape model's options, and its preferred background model pre-selected in stage 1 (if listed)."""
+        pref = next((s.preferred_background for s in shape_specs if s.key == key), None)
+        bg = gr.update(value=pref or (bg_specs[0].key if bg_specs else None)) if (pref in bg_keys or not pref) \
+            else gr.update()
+        return [bg] + list(shape_opts.show(key))
 
     # ------------------------------------------------------------------ layout
 
@@ -299,7 +306,7 @@ def build_staged_tab(registry, runtime, jobs_root, landmarks_ready):
     jobs.input(open_job, [jobs], [job_path] + pickers)
     bg_run.click(run_background, [job_path, bg_model], [bg_pick, bg_view, bg_stats], **gpu)
     bg_pick.change(show_background, [bg_pick], [bg_view, bg_stats])
-    sh_model.change(shape_changed, [sh_model], shape_opts.widgets)
+    sh_model.change(shape_changed, [sh_model], [bg_model] + shape_opts.widgets)
     sh_run.click(run_shape, [job_path, bg_pick, sh_model, sh_seed, sh_random, sh_steps] + shape_opts.widgets,
                  [sh_pick, sh_view, sh_stats, sh_seed], **gpu)
     sh_upload.upload(upload_mesh, [job_path, sh_upload], [sh_pick, sh_view, sh_stats], **gpu)
