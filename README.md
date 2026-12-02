@@ -599,8 +599,10 @@ same frame). It adds 2–3 seconds to the export.
   same decoded mesh only the normal texture changes; geometry, UVs, tangents and the other textures stay byte-identical
   (six objects, RTX 3060).
   The normals are computed a block of faces at a time: on a 22M-face mesh (RTX 3060) the step takes 0.7 GiB on top of
-  its inputs instead of 2.1 before trellis2-19, in 0.34 s instead of 0.10 s, and the export's peak is the one of before
-  (allocated 4.36 GiB, reserved 4.71 under a 5.5 GiB cap). `tests/normal_map/winding_check.py`
+  its inputs instead of 2.1 before trellis2-19, in 0.34 s instead of 0.10 s, and the export's allocated peak is the one of
+  before (bonsai at `1024`, full pipeline: 4.36 GiB). Its reserved peak under a 5.5 GiB cap is 5.00 GiB, against 4.71
+  without `patches/flexgemm-03`; part of it is cache the allocator keeps when there is room: under a 5.0 GiB cap the same
+  run reserves 4.79 GiB and writes the same GLB, byte for byte. `tests/normal_map/winding_check.py`
   (CPU, seconds) flips half of the faces of two meshes at random and checks that the baked normals stay the same.
 - A pair of boots at `512`: generation 4:28 (the same image at `1024` took 40 minutes), export ~20 s.
   At 20k faces with the normal map, seams, wrinkles and laces are sharper than at 100k faces without
