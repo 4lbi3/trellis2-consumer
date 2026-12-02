@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
+import struct
 import time
 from datetime import datetime
 from pathlib import Path
@@ -19,6 +21,10 @@ from pathlib import Path
 from stages.registry import REGISTRY, Context, Runtime, ShapeParams, TextureParams, discover
 
 PREVIEW_FACES = 200_000                   # the shape preview shown in the browser
+# double-sided: the triangles of a raw TRELLIS.2 surface are not all oriented outwards, and viewers hide the others
+PREVIEW_MATERIAL = {"name": "preview", "doubleSided": True,
+                    "pbrMetallicRoughness": {"baseColorFactor": [0.35, 0.35, 0.36, 1.0], "metallicFactor": 0.0,
+                                             "roughnessFactor": 0.8}}
 
 
 def _free(path: Path) -> Path:
@@ -68,6 +74,39 @@ def preview(mesh, max_faces=PREVIEW_FACES):
     except Exception as e:  # the preview is a convenience
         print("preview simplification failed:", e)
         return mesh
+
+
+def add_preview_material(path):
+    """PREVIEW_MATERIAL on the parts of a GLB without material or vertex colors, in place (only the JSON chunk
+    changes). Returns True when the file was changed."""
+    path = Path(path)
+    data = path.read_bytes()
+    n = int.from_bytes(data[12:16], "little")
+    js, rest = json.loads(data[20:20 + n]), data[20 + n:]
+    bare = [p for m in js.get("meshes", []) for p in m["primitives"]
+            if "material" not in p and "COLOR_0" not in p["attributes"]]
+    if not bare:
+        return False
+    js.setdefault("materials", []).append(PREVIEW_MATERIAL)
+    for p in bare:
+        p["material"] = len(js["materials"]) - 1
+    jb = json.dumps(js, separators=(",", ":")).encode("utf-8")
+    jb += b" " * (-len(jb) % 4)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(struct.pack("<III", 0x46546C67, 2, 12 + 8 + len(jb) + len(rest))
+                    + struct.pack("<II", len(jb), 0x4E4F534A) + jb + rest)
+    os.replace(tmp, path)                      # never a half-written preview
+    return True
+
+
+def shape_preview(folder):
+    """The preview of a shape artifact, for the viewer; those saved without material get it here."""
+    path = Path(folder) / "preview.glb"
+    try:
+        add_preview_material(path)
+    except Exception as e:  # the preview is a convenience
+        print("preview material failed:", e)
+    return str(path)
 
 
 def load_mesh(path):
@@ -172,6 +211,7 @@ class Job:
         with ctx.stage("save"):
             save_mesh(result.mesh, folder / "mesh.glb")
             save_mesh(preview(result.mesh), folder / "preview.glb")
+            shape_preview(folder)
             if result.state is not None:
                 import torch
                 torch.save(result.state, folder / "state.pt")
@@ -189,6 +229,7 @@ class Job:
         folder.mkdir(parents=True)
         save_mesh(mesh, folder / "mesh.glb")
         save_mesh(preview(mesh), folder / "preview.glb")
+        shape_preview(folder)
         _write_meta(folder, self._meta("shape", "upload", {"source": Path(path).name}, None, None,
                                        time.perf_counter(), extra={"faces": int(len(mesh.faces)),
                                                                    "state_format": None}))

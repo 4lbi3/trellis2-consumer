@@ -1,4 +1,4 @@
-"""Web UI for TRELLIS.2 on AMD GPUs: generate GLBs from images and browse every GLB produced.
+"""Web UI for TRELLIS.2 on consumer GPUs: generate GLBs from images and browse every GLB produced.
 
 Tabs: Generate (the normal mode: image -> GLB in one go), Staged (background removal -> shape -> texture, a model per
 stage and every result saved, staged_ui.py) and Gallery.
@@ -29,7 +29,14 @@ import gradio as gr
 
 from engine import MESHOPT_MAX_FACES, ROOT, Engine, Timer, available_pipelines
 
+TITLE = "TRELLIS.2 on consumer GPUs"
 MAX_SEED = 2**31 - 1
+# the tables of seconds and memory: one line per cell, scrolling sideways when the column is narrow
+CSS = """
+.stats { padding: 8px 12px; }
+.stats table { display: block; width: max-content; max-width: 100%; overflow-x: auto; }
+.stats th, .stats td { white-space: nowrap; word-break: normal; overflow-wrap: normal; }
+"""
 THUMBS = ROOT / "cache" / "thumbnails"
 PIPELINE_HELP = {
     "512": "512 — fastest (a few minutes)",
@@ -208,8 +215,8 @@ def build_ui(engine, out_root, gallery_dirs, staged_root=None):
     generate = make_generate(engine, out_root, registry, runtime)
     scan, select = make_gallery(gallery_dirs)
 
-    with gr.Blocks(title="TRELLIS.2 on ROCm") as demo:
-        gr.Markdown("## TRELLIS.2 on ROCm — image to 3D")
+    with gr.Blocks(title=TITLE) as demo:
+        gr.Markdown(f"## {TITLE} — image to 3D")
         with gr.Tab("Generate"):
             with gr.Row():
                 with gr.Column(scale=1):
@@ -242,13 +249,11 @@ def build_ui(engine, out_root, gallery_dirs, staged_root=None):
                                                       "transparent glass")
                     run = gr.Button("Generate", variant="primary")
                 with gr.Column(scale=2):
-                    with gr.Row():
-                        processed = gr.Image(label="Background removed", type="pil", height=240,
-                                             interactive=False)
-                        stats = gr.Markdown()
+                    processed = gr.Image(label="Background removed", type="pil", height=240, interactive=False)
                     model = gr.Model3D(label="Result", height=520, display_mode="solid",
                                        clear_color=(0.92, 0.92, 0.92, 1.0))
                     download = gr.File(label="Download GLB", interactive=False)
+                    stats = gr.Markdown(elem_classes="stats")
             run.click(generate, [image, pipeline, seed, randomize, steps, texture, decimation, normal_map,
                        remove_hidden, export_device, simplifier, alpha_mask],
                       [processed, model, download, stats, seed], concurrency_id="gpu", concurrency_limit=1)
@@ -276,7 +281,7 @@ def build_ui(engine, out_root, gallery_dirs, staged_root=None):
                     g_model = gr.Model3D(label="Selected model", height=520, display_mode="solid",
                                          clear_color=(0.92, 0.92, 0.92, 1.0))
                     g_file = gr.File(label="Download GLB", interactive=False)
-                    g_info = gr.Markdown()
+                    g_info = gr.Markdown(elem_classes="stats")
             refresh.click(scan, None, [gallery, paths, count])
             gallery_tab.select(scan, None, [gallery, paths, count])
             gallery.select(select, [paths], [g_model, g_file, g_info])
@@ -317,7 +322,7 @@ def main():
     demo = build_ui(engine, out_root, gallery_dirs, Path(args.staged_outputs))
     demo.queue(default_concurrency_limit=1)  # one GPU: one generation at a time, others wait in line
     auth = tuple(args.auth.split(":", 1)) if args.auth else None
-    demo.launch(server_name=args.host, server_port=args.port, auth=auth, ssr_mode=False,
+    demo.launch(server_name=args.host, server_port=args.port, auth=auth, ssr_mode=False, css=CSS,
                 allowed_paths=[str(out_root), str(THUMBS), args.staged_outputs] + [str(d) for d in gallery_dirs])
 
 

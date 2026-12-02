@@ -11,7 +11,7 @@ from pathlib import Path
 
 import gradio as gr
 
-from stages.artifacts import Job, read_meta
+from stages.artifacts import Job, read_meta, shape_preview
 from stages.registry import ShapeParams, TextureParams
 
 MAX_SEED = 2**31 - 1
@@ -50,6 +50,7 @@ def _summary(meta):
     info = meta.get("info") or {}
     shown = {k: v for k, v in info.items() if k not in ("log", "camera") and not isinstance(v, (dict, list))}
     if shown:
+        lines.append("")                       # a new paragraph: one newline would join the two lines
         lines.append(" · ".join(f"{k} {v}" for k, v in shown.items()))
     if meta.get("stages"):
         lines += ["", "| Step | Seconds | GPU peak (GiB) | Device peak (GiB) | RSS (GiB) |", "|---|---|---|---|---|"]
@@ -131,6 +132,14 @@ def build_staged_tab(registry, runtime, jobs_root, landmarks_ready):
     def open_job(path):
         return (path,) + refresh(path)
 
+    def detach_job(path):
+        """The user changed or removed the input image: the open job belongs to the old one, so it is closed (it
+        stays in the list) and the stages are emptied; the viewers follow the pickers."""
+        if not path:
+            return [gr.skip()] * 5
+        gr.Info("The image changed: press New job to work on it. The previous job stays in the list.")
+        return (None,) + refresh(None)[:4]
+
     def run_background(path, key, progress=gr.Progress(track_tqdm=True)):
         job = job_of(path)
         if job is None:
@@ -155,8 +164,7 @@ def build_staged_tab(registry, runtime, jobs_root, landmarks_ready):
         params = ShapeParams(seed=int(seed), steps=int(steps) or None, extra=shape_opts.values(key, opt_values))
         folder = job.run_shape(key, params, background=background, progress=lambda f, t: progress(f, desc=t))
         ch = _choices(job, "shape")
-        return (gr.update(choices=ch, value=str(folder)), str(folder / "preview.glb"), _summary(read_meta(folder)),
-                seed)
+        return gr.update(choices=ch, value=str(folder)), shape_preview(folder), _summary(read_meta(folder)), seed
 
     def upload_mesh(path, file):
         job = job_of(path)
@@ -164,14 +172,14 @@ def build_staged_tab(registry, runtime, jobs_root, landmarks_ready):
             raise gr.Error("Start a job and choose a mesh file (.glb, .obj, .ply).")
         folder = job.add_mesh(file if isinstance(file, str) else file.name)
         ch = _choices(job, "shape")
-        return gr.update(choices=ch, value=str(folder)), str(folder / "preview.glb"), _summary(read_meta(folder))
+        return gr.update(choices=ch, value=str(folder)), shape_preview(folder), _summary(read_meta(folder))
 
     def show_shape(path, folder):
         if not folder:
             return None, "", gr.update()
         job = job_of(path)
         alpha = job.export_default(folder, "alpha_mask", False) if job else False
-        return str(Path(folder) / "preview.glb"), _summary(read_meta(folder)), gr.update(value=alpha)
+        return shape_preview(folder), _summary(read_meta(folder)), gr.update(value=alpha)
 
     def run_texture(path, shape, key, seed, steps, texture_size, faces, simplifier, normal_map, remove_hidden,
                     alpha_mask, reproject, landmarks, *opt_values, progress=gr.Progress(track_tqdm=True)):
@@ -240,9 +248,9 @@ def build_staged_tab(registry, runtime, jobs_root, landmarks_ready):
                                            value=bg_specs[0].key if bg_specs else None, label="Model")
                     bg_run = gr.Button("Remove background", scale=0)
                 bg_pick = gr.Dropdown([], label="Result used by stage 2")
-                with gr.Row():
+                with gr.Row():                 # alone in a row: directly in the group it gets a thick border
                     bg_view = gr.Image(label="Cut-out", height=220, interactive=False)
-                    bg_stats = gr.Markdown()
+                bg_stats = gr.Markdown(elem_classes="stats")
 
     with gr.Group():
         gr.Markdown("### 2 · Shape")
@@ -257,10 +265,10 @@ def build_staged_tab(registry, runtime, jobs_root, landmarks_ready):
                 sh_run = gr.Button("Generate shape", variant="primary")
                 sh_upload = gr.File(label="…or upload a mesh (.glb, .obj, .ply)", file_types=[".glb", ".obj", ".ply"])
                 sh_pick = gr.Dropdown([], label="Shape used by stage 3")
-                sh_stats = gr.Markdown()
             with gr.Column(scale=2):
                 sh_view = gr.Model3D(label="Shape (preview)", height=420, display_mode="solid",
-                                     clear_color=(0.92, 0.92, 0.92, 1.0))
+                                     clear_color=(0.1, 0.1, 0.11, 1.0))
+                sh_stats = gr.Markdown(elem_classes="stats")
 
     with gr.Group():
         gr.Markdown("### 3 · Texture and export")
@@ -298,12 +306,13 @@ def build_staged_tab(registry, runtime, jobs_root, landmarks_ready):
                 tx_view = gr.Model3D(label="Result", height=480, display_mode="solid",
                                      clear_color=(0.92, 0.92, 0.92, 1.0))
                 tx_file = gr.File(label="Download GLB", interactive=False)
-                tx_stats = gr.Markdown()
+                tx_stats = gr.Markdown(elem_classes="stats")
 
     gpu = dict(concurrency_id="gpu", concurrency_limit=1)
     pickers = [jobs, bg_pick, sh_pick, tx_pick, image]
     new.click(new_job, [image], [job_path] + pickers)
     jobs.input(open_job, [jobs], [job_path] + pickers)
+    gr.on([image.input, image.clear], detach_job, [job_path], [job_path, jobs, bg_pick, sh_pick, tx_pick])
     bg_run.click(run_background, [job_path, bg_model], [bg_pick, bg_view, bg_stats], **gpu)
     bg_pick.change(show_background, [bg_pick], [bg_view, bg_stats])
     sh_model.change(shape_changed, [sh_model], [bg_model] + shape_opts.widgets)
