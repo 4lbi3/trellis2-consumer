@@ -194,11 +194,11 @@ def fake_registry():
     used = {}
 
     class Background:
-        def __init__(self, color):
-            self.color = color
+        def __init__(self, colors):
+            self.colors = list(colors)
 
-        def remove(self, image, ctx):
-            return Image.new("RGBA", (8, 8), self.color)
+        def remove(self, image, ctx):                 # each run its own color: a wrong folder shows
+            return Image.new("RGBA", (8, 8), self.colors.pop(0))
 
         def unload(self):
             pass
@@ -231,8 +231,9 @@ def fake_registry():
 
     reg = Registry()
     req = Requirements(vram_gib=0, ram_gib=0)
-    for key, color, default in (("red", (255, 0, 0, 255), True), ("blue", (0, 0, 255, 255), False)):
-        reg.add(ModelSpec("background", key, key, lambda rt, c=color: Background(c), req, default=default))
+    for key, colors, default in (("red", [(255, 0, 0, 255), (128, 0, 0, 255)], True),
+                                 ("blue", [(0, 0, 255, 255)], False)):
+        reg.add(ModelSpec("background", key, key, lambda rt, c=colors: Background(c), req, default=default))
     reg.add(ModelSpec("shape", "box", "box", lambda rt: Shape(), req, default=True))
     reg.add(ModelSpec("texture", "paint", "paint", lambda rt: Texture(), req, default=True))
     reg.add(ModelSpec("post", "copy", "copy", lambda rt: Post(), req, default=True))
@@ -276,21 +277,23 @@ def _():
         for fmt in ("windows", "posix"):
             reg, used = fake_registry()
             job = Job.create(jobs, Image.new("RGB", (8, 8)), registry=reg, name=f"job-{fmt}")
-            red = job.run_background("red")
-            shape = job.run_shape("box", ShapeParams())
+            job.run_background("red")
+            red = job.run_background("red")           # a second run of the same model: background/red-2
+            assert red.name == "red-2", red
+            shape = job.run_shape("box", ShapeParams(), background=red)
             tex = job.run_texture("paint", TextureParams(), shape=shape)
             post = job.run_post("copy", texture=tex)
             for folder, names in ((shape, ("parent",)), (tex, ("parent", "background")), (post, ("parent",
                                                                                                   "background"))):
                 meta = read_meta(folder)
                 assert all("\\" not in meta[n] for n in names), (folder, meta)       # new metadata: "/" only
-            assert read_meta(tex)["background"] == "background/red", read_meta(tex)
+            assert read_meta(tex)["background"] == "background/red-2", read_meta(tex)
             job.run_background("blue")                # the newest cut-out: a wrong fallback would pick it
             if fmt == "windows":
                 for folder in (shape, tex, post):
                     windows_refs(folder)
-                assert read_meta(tex)["background"] == "background\\red" and \
-                    read_meta(shape)["parent"] == "background\\red"
+                assert read_meta(tex)["background"] == "background\\red-2" and \
+                    read_meta(shape)["parent"] == "background\\red-2"
             # open: the staged tab finds the results the texture was made from
             assert before(job.root, tex, "parent") == str(shape), before(job.root, tex, "parent")
             assert before(job.root, tex, "background") == str(red), before(job.root, tex, "background")
@@ -299,9 +302,11 @@ def _():
             used.clear()
             tex2 = job.run_texture("paint", TextureParams(), shape=shape)      # the shape's own cut-out
             post2 = job.run_post("copy", texture=tex)                         # the texture's own cut-out
-            assert used == {"texture": (255, 0, 0, 255), "post": (255, 0, 0, 255)}, (fmt, used)
-            assert read_meta(tex2)["background"] == "background/red" and read_meta(post2)["background"] == \
-                "background/red", (read_meta(tex2), read_meta(post2))
+            assert post2.name == "copy-2", post2                              # a second post: post/copy-2
+            assert used == {"texture": (128, 0, 0, 255), "post": (128, 0, 0, 255)}, (fmt, used)
+            assert read_meta(tex2)["background"] == "background/red-2" and read_meta(post2)["background"] == \
+                "background/red-2", (read_meta(tex2), read_meta(post2))
+            assert before(job.root, post2, "parent") == str(tex) and before(job.root, post2, "background") == str(red)
             print(f"    {fmt}: ok")
     finally:
         registry.gpu_visible = real
