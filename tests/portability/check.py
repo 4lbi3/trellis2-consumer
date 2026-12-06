@@ -133,14 +133,16 @@ def _():
     assert all(Path(v).is_absolute() for v in written["models"].values()), written["models"]
     assert "shape_slat_flow_model_1024" not in written["models"]
 
-    # before: relative to the snapshot, '..' climbs from the link's target and misses the session folder
+    # before: relative to the snapshot. POSIX: '..' climbs from the link's target and misses the session folder.
+    # Windows resolves '..' in the text of the path, so there the link alone does not break it (different drives do)
     old_failed = False
     try:
         load_with_upstream(snap, os.path.relpath(cfg, snap))
     except Exception as e:
         old_failed = True
         print(f"    relative to the snapshot (before): {type(e).__name__}")
-    assert old_failed, "the relative path through the symlink was expected to miss the session pipeline.json"
+    if os.name != "nt":
+        assert old_failed, "the relative path through the symlink was expected to miss the session pipeline.json"
 
     got = load_with_upstream(*engine.pipeline_location(cfg))
     expected = {os.path.realpath(f"{f}.safetensors") for f in files} - {
