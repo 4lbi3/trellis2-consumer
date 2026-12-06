@@ -57,6 +57,17 @@ def _size(path):
         return -1
 
 
+def discard(path):
+    """Remove a damaged file of the Hugging Face cache: the snapshot's entry and the blob it points to. Left in place, the
+    blob would be handed back by the next download as it is, with no request to the server."""
+    blob = os.path.realpath(path)
+    for p in (path, blob):
+        try:
+            os.remove(p)
+        except FileNotFoundError:
+            pass
+
+
 def _disk(path):
     """(device id, free bytes) of the disk that holds `path` or will hold it."""
     p = Path(path).absolute()
@@ -138,27 +149,39 @@ class Item:
     def fetched_bytes(self):
         done = 0
         for name, size, sha in self.files:
-            if _size(self.path(name)) == size:
+            local = _size(self.path(name))
+            if local == size:
                 done += size
-            elif sha:                     # a large file's blob is named by its SHA-256
+            elif sha and local < 0:       # a large file's blob is named by its SHA-256 (one of the wrong size is
+                                          # fetched again from zero)
                 blob = self._folder() / "blobs" / sha
                 done += min(size, max(_size(blob), _size(f"{blob}.incomplete"), 0))
         return done
 
     def fetch(self, report):
+        """Each file not there with its size. One there with another size (truncated, damaged) is removed first and
+        fetched again; every file is checked against its size at the end, a large one also against its SHA-256."""
         from huggingface_hub import hf_hub_download
         for name, size, sha in self.files:
             if _size(self.path(name)) == size:
                 continue
             report("download", self, name)
-            path = hf_hub_download(self.repo, name, revision=self.revision)
+            for force in (False, True):
+                if os.path.lexists(self.path(name)):
+                    discard(self.path(name))
+                # force: a blob of the same name left elsewhere in the cache would be handed back again
+                path = hf_hub_download(self.repo, name, revision=self.revision, force_download=force)
+                if _size(path) == size:
+                    break
+                got = _size(path)
+                discard(path)
+                if force:
+                    raise DownloadError("other", f"{name} arrived with {got} bytes instead of {size} and was removed: "
+                                                 "try again")
             if sha:
                 report("check", self, name)
                 if pixal3d_weights.sha256(path) != sha:
-                    blob = os.path.realpath(path)
-                    os.remove(path)
-                    if os.path.exists(blob):
-                        os.remove(blob)
+                    discard(path)
                     raise DownloadError("other", f"{name} arrived damaged (SHA-256) and was removed: try again")
 
 

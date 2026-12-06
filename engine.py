@@ -423,12 +423,28 @@ def model_snapshot(repo, local_only=True):
 
 
 def available_pipelines():
-    """Pipeline types whose checkpoints are all downloaded locally."""
+    """Pipeline types whose checkpoints are all downloaded locally. A snapshot without pipeline.json (a download cut
+    before it) has none; one that cannot be read is removed, so that the plan of the next run fetches it again."""
     try:
         snap = Path(model_snapshot(MAIN_REPO))
     except Exception:
         return []
-    models = json.loads((snap / "pipeline.json").read_text())["args"]["models"]
+    manifest = snap / "pipeline.json"
+    try:
+        models = json.loads(manifest.read_text(encoding="utf-8"))["args"]["models"]
+        if not all(isinstance(v, str) for v in models.values()):
+            raise TypeError("a model that is not a path")
+    except FileNotFoundError:
+        return []
+    except (ValueError, KeyError, TypeError, AttributeError) as e:     # ValueError: also JSON and UTF-8 errors
+        from model_weights import discard
+        discard(manifest)
+        print(f"{MAIN_REPO}: pipeline.json could not be read ({type(e).__name__}) and was removed; the web UI fetches "
+              "it again with the next run that needs TRELLIS.2", file=sys.stderr)
+        return []
+    except OSError as e:
+        print(f"{MAIN_REPO}: pipeline.json could not be read ({e.strerror})", file=sys.stderr)
+        return []
     ok = []
     for p in PIPELINES:
         needed = [v for k, v in models.items() if k not in EXCLUDED[p] and v.startswith("ckpts/")]
