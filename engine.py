@@ -29,6 +29,7 @@ import json
 import os
 import sys
 import time
+import traceback
 from pathlib import Path
 
 import torch
@@ -210,6 +211,33 @@ def release_memory():
         torch.cuda.empty_cache()
     if _MALLOC_TRIM is not None:
         _MALLOC_TRIM(0)
+
+
+def offload_models(pipe, *extra):
+    """Every model of a low_vram pipeline (and `extra` modules) back at rest, off the GPU. The upstream pipeline
+    moves a model to the GPU before use and back after without try/finally: after an error while a model loads, runs
+    or decodes (an out-of-memory error above all) its weights would otherwise stay on the GPU for every later job of
+    the process. Streamed models go back to "meta" (shims/streaming_models.py), the others to the CPU; the shape
+    decoder's low_vram flag, set only around its use, is reset. pipe None: only `extra`. Nothing to do in all-gpu
+    mode (models live on the GPU) or for a model already at rest."""
+    if pipe is not None and not pipe.low_vram:
+        return
+    models = list(pipe.models.values()) + [pipe.image_cond_model, pipe.rembg_model] if pipe is not None else []
+    for m in models + list(extra):
+        if m is not None:
+            m.cpu()
+    decoder = pipe.models.get("shape_slat_decoder") if pipe is not None else None
+    if decoder is not None and getattr(decoder, "low_vram", False):
+        decoder.low_vram = False
+
+
+def recover_after_failure(pipe, exc, *extra):
+    """After a failed job: the models at rest (offload_models), the locals of the frames that raised `exc` dropped
+    (the job's GPU tensors would stay alive as long as the caller holds the exception), memory released. The
+    traceback keeps its files and lines; only its local variables are gone."""
+    offload_models(pipe, *extra)
+    traceback.clear_frames(exc.__traceback__)
+    release_memory()
 
 
 def chunked_layer_norm(module, x, original, max_elements=8 * 1024 * 1024):
@@ -551,8 +579,12 @@ class Engine:
 
     def preprocess(self, image):
         """Background removal (if the image has no alpha) + crop; returns an RGBA PIL image."""
-        with torch.no_grad():
-            return self.pipe.preprocess_image(image)
+        try:
+            with torch.no_grad():
+                return self.pipe.preprocess_image(image)
+        except BaseException as e:
+            recover_after_failure(self.pipe, e)
+            raise
 
     def generate(self, image, output, pipeline="512", seed=42, steps=12, texture_size=1024,
                  decimation=200000, preprocessed=False, max_chart_faces=MAX_CHART_FACES, normal_map=True,
@@ -594,6 +626,10 @@ class Engine:
             return self._generate(timer, image, output, pipeline, seed, steps, texture_size, decimation,
                                   preprocessed, max_chart_faces, normal_map, remove_hidden, bvh, texture_fill,
                                   one_sided, remesh_project, simplifier, sampler, bvh_stats, alpha_mask)
+        except BaseException as e:
+            # the engine owns the recovery: the process (web UI) keeps it for the next job
+            recover_after_failure(self.pipe, e)
+            raise
         finally:
             self.pipe.decode_shape_slat, self.pipe.decode_tex_slat, cumesh.remeshing.remesh_narrow_band_dc = saved
 

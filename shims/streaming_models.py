@@ -103,9 +103,16 @@ class StreamedModule:
             self._offload()
             self._move_resident(device)
         else:
-            if self.loaded_on != device:
-                self._materialize(device)
-            self._move_resident(device)
+            try:
+                if self.loaded_on != device:
+                    self._materialize(device)
+                self._move_resident(device)
+            except BaseException:
+                # a failed load (e.g. out of memory at the n-th tensor) leaves the module at rest, not half on the
+                # device: the tensors already read are freed, the next .to(device) reads every weight again
+                self._offload()
+                self._move_resident(torch.device("cpu"))
+                raise
         return self.module
 
 

@@ -150,14 +150,16 @@ def subdivision_guides(slat_coords, voxels, resolution, levels):
 
 
 def offload(pipe, *extra):
-    """Every model of the pipeline (and `extra` modules) off the GPU, also after an error: with low_vram the
-    pipeline moves a model to the GPU before use and back after, without try/finally, so an out-of-memory
-    error inside a model would otherwise leave its weights on the GPU for every later job."""
-    if pipe is None or not pipe.low_vram:
-        return
-    for m in list(pipe.models.values()) + [pipe.image_cond_model, pipe.rembg_model] + list(extra):
-        if m is not None:
-            m.cpu()
+    """Every model of the pipeline (and `extra` modules) off the GPU, also after an error (engine.offload_models)."""
+    from engine import offload_models
+    offload_models(pipe, *extra)
+
+
+def recover(pipe, exc, *extra):
+    """After a failed stage: models at rest, the failed frames' tensors dropped, memory released
+    (engine.recover_after_failure). The stages still offload in `finally` on success, as before."""
+    from engine import recover_after_failure
+    recover_after_failure(pipe, exc, *extra)
 
 
 # ----------------------------------------------------------------------------- models
@@ -172,6 +174,9 @@ class BiRefNetRemover:
         try:
             with torch.no_grad(), ctx.stage("background"):
                 return cutout(pipe, image)
+        except BaseException as e:
+            recover(pipe, e)
+            raise
         finally:
             offload(pipe)
 
@@ -208,6 +213,9 @@ class BiRefNetFP32Remover:
         try:
             with torch.no_grad(), ctx.stage("background"):
                 return cutout(types.SimpleNamespace(low_vram=True, device="cuda", rembg_model=model), image)
+        except BaseException as e:
+            recover(None, e, model)
+            raise
         finally:
             model.cpu()
 
@@ -223,6 +231,9 @@ class Trellis2Shape:
         pipe = self.runtime.engine([self.pipeline]).pipe
         try:
             return self._generate(rgba, params, ctx)
+        except BaseException as e:
+            recover(pipe, e)
+            raise
         finally:
             offload(pipe)
 
@@ -282,6 +293,9 @@ class Trellis2NativeTexturer:
     def texture(self, mesh, rgba, params, output, ctx, state=None):
         try:
             return self._texture(mesh, rgba, params, output, ctx, state)
+        except BaseException as e:
+            recover(getattr(self.runtime.current_engine(), 'pipe', None), e)
+            raise
         finally:
             offload(getattr(self.runtime.current_engine(), 'pipe', None))
 
@@ -375,6 +389,9 @@ class Trellis2MeshTexturer:
     def texture(self, mesh, rgba, params, output, ctx, state=None):
         try:
             return self._texture(mesh, rgba, params, output, ctx, state)
+        except BaseException as e:
+            recover(getattr(self.runtime.current_engine(), 'pipe', None), e, self.encoder)
+            raise
         finally:
             offload(getattr(self.runtime.current_engine(), 'pipe', None), self.encoder)
 
