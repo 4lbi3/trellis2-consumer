@@ -101,11 +101,17 @@ class ModelSpec:
     needs: Callable[[Optional[dict]], tuple] = lambda extra=None: ()
 
     def runnable(self) -> tuple:
-        """(ok, reason): the declared backend and platform plus the model's own availability, weights aside."""
-        if current_backend() not in self.requirements.backends:
-            return False, f"not supported on {current_backend()}"
+        """(ok, reason): the declared backend and platform, a GPU this process can use, and the model's own
+        availability, weights aside (so that no download is offered for a model that could not start)."""
+        backend = current_backend()
+        if backend not in self.requirements.backends:
+            return False, CPU_ONLY if backend == "cpu" else f"not supported on {backend}"
         if current_platform() not in self.requirements.platforms:
             return False, f"not supported on {current_platform()}"
+        if backend != "cpu":
+            ok, why = gpu_visible()
+            if not ok:
+                return False, why
         try:
             return self.available()
         except Exception as e:  # a broken check must not break the listing
@@ -300,12 +306,42 @@ class Runtime:
         self._engine = engine
 
 
+DEVICE_MASKS = ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")
+CPU_ONLY = "PyTorch here is a CPU-only build: install the CUDA or ROCm build (setup.sh, setup.ps1)"
+
+
 def current_backend() -> str:
+    """The backend PyTorch was built for: "rocm", "cuda", or "cpu" (a CPU-only build, or no PyTorch). Only the
+    build: gpu_visible() says whether this process sees a device."""
     try:
         import torch
-        return "rocm" if torch.version.hip is not None else "cuda"
     except ImportError:
-        return "cuda"
+        return "cpu"
+    if getattr(torch.version, "hip", None) is not None:
+        return "rocm"
+    return "cuda" if getattr(torch.version, "cuda", None) is not None else "cpu"
+
+
+def gpu_visible() -> tuple:
+    """(ok, reason): whether this process sees a GPU of its backend. ROCm builds answer through torch.cuda too."""
+    import os
+    backend = current_backend()
+    if backend == "cpu":
+        return False, CPU_ONLY
+    masks = {v: os.environ[v] for v in DEVICE_MASKS if v in os.environ}
+    for name, value in masks.items():
+        # a list that starts empty or with -1 hides every device; the ROCm runtime aborts the process on "-1"
+        # instead of answering, so torch is not asked
+        if value.split(",")[0].strip() in ("", "-1"):
+            return False, f"no GPU visible to this process ({name}={value!r})"
+    try:
+        import torch
+        if torch.cuda.is_available():
+            return True, ""
+    except Exception as e:  # a broken driver must not break the listing
+        return False, f"GPU check failed: {type(e).__name__}: {e}"
+    return False, (f"PyTorch ({backend}) sees no GPU: check the driver"
+                   + "".join(f", {k}={v!r}" for k, v in masks.items()))
 
 
 def current_platform() -> str:

@@ -19,7 +19,7 @@ from PIL import Image
 
 from downloads_ui import Menu, refresh
 from engine import MESHOPT_MAX_FACES, InputImageError
-from stages.artifacts import Job, read_meta, shape_preview, texture_models, thumbnail
+from stages.artifacts import Job, meta_ref, read_meta, shape_preview, texture_models, thumbnail
 from stages.registry import ShapeParams, TextureParams
 
 MAX_SEED = 2**31 - 1
@@ -264,7 +264,8 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
     menus = {stage: Menu(window.models, [(s.label, s.key, [(stage, s.key)]) for s in specs])
              for stage, specs in (("background", bg_specs), ("shape", shape_specs))}
     post_specs = {s.key: s for s in registry.list("post")}
-    bg_default, shape_default = (menus[s].read()[2] for s in ("background", "shape"))
+    # the first that can run here, else the stage default (shown as not available): its settings fill the page
+    bg_default, shape_default = (menus[s].read()[2] or registry.default(s).key for s in ("background", "shape"))
 
     shown = []                                # (dropdown, its Menu)
 
@@ -320,7 +321,7 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
     def offer_texturers(folder):
         """The entries that work on this mesh, the one that continues from its state chosen."""
         choices, notes, ready = texturer_menu(folder).read()
-        entry = next(iter(texturers(folder)), None) if folder else ready
+        entry = next(iter(texturers(folder)), None) if folder else ready or next(iter(texturers(None)), None)
         return {tx_model: gr.update(choices=choices, value=entry), tx_note: notes,
                 **choose_texturer(folder, entry, False)}
 
@@ -491,8 +492,7 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
 
     def before(job, folder, name):
         """The folder of the result that `folder` was made from, as its meta.json names it."""
-        relative = read_meta(folder).get(name)
-        path = job / str(relative).replace("\\", "/") if relative else None      # a job made on Windows
+        path = meta_ref(job, read_meta(folder), name)
         return str(path) if path and (path / "meta.json").exists() else None
 
     def settings(results):
@@ -782,6 +782,7 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
                     sh_upload = gr.UploadButton("Use an external mesh (.glb, .obj, .ply)", size="sm",
                                                 file_types=[".glb", ".obj", ".ply"])
                     choices, notes, first = texturer_menu(None).read()
+                    first = first or next(iter(texturers(None)))      # none can run here: the first, not available
                     start = recommended_texture(registry, way_of(texturers(None)[first], False).key, None)
                     start = {k: v for k, v in start.items() if k != "alpha_mask" and not isinstance(v, dict)}
                     # what the recommended values were last set for: [texturer, steps]

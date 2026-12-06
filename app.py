@@ -221,7 +221,8 @@ def build_ui(engine, out_root, gallery_dirs, staged_root=None, offered=tuple(PIP
                         gr.Markdown(notes, elem_classes="dl-note")
                     gr.Markdown(staged_ui.RECOMMENDED_NOTE, elem_classes="dl-note")
                     reset = gr.Button("Set the recommended values again", size="sm")
-                    start = {k: v for k, v in recommended(registry, first).items() if not isinstance(v, dict)}
+                    start = recommended(registry, first or offered[0])     # nothing can run here: the first
+                    start = {k: v for k, v in start.items() if not isinstance(v, dict)}
                     with gr.Row():
                         seed = gr.Number(value=42, precision=0, label="Seed", minimum=0, maximum=MAX_SEED)
                         randomize = gr.Checkbox(value=False, label="Random seed")
@@ -327,14 +328,19 @@ def main():
     out_root.mkdir(parents=True, exist_ok=True)
 
     t0 = time.time()
-    if pipelines:
+    from stages.registry import gpu_visible
+    gpu, why = gpu_visible()
+    if pipelines and gpu:
         engine = Engine(pipelines=pipelines, stream=not args.no_stream, verbose=False)
         print(f"Engine ready in {time.time() - t0:.1f} s · pipelines {pipelines} · models {sorted(engine.pipe.models)}")
     else:
         engine = None
         os.environ.setdefault("HF_HUB_OFFLINE", "1")      # as Engine does: only a download by the user goes online
         os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
-        print("No TRELLIS.2 pipeline is complete on this computer: the web UI offers the download at the first run.")
+        if not gpu:                               # History stays; python download_models.py still downloads
+            print(f"No generation on this computer: {why}.")
+        else:
+            print("No TRELLIS.2 pipeline is complete on this computer: the web UI offers the download at the first run.")
 
     demo = build_ui(engine, out_root, gallery_dirs, Path(args.staged_outputs), offered, stream=not args.no_stream)
     del engine                                # the runtime keeps it

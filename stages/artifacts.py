@@ -52,6 +52,18 @@ def read_meta(folder) -> dict:
         return {}
 
 
+def meta_ref(job, meta, name):
+    """The folder of the job that meta.json names under `name` ("parent", "background"), or None. Jobs saved on
+    Windows before references were written with "/" hold e.g. "background\\birefnet": read on every system."""
+    relative = meta.get(name)
+    return Path(job) / str(relative).replace("\\", "/") if relative else None
+
+
+def _ref(job, folder):
+    """How meta.json stores a folder of the job: relative to it, with "/" on every system."""
+    return Path(folder).relative_to(job).as_posix()
+
+
 def save_mesh(mesh, path: Path):
     from engine import write_glb
     write_glb(mesh, path)
@@ -218,7 +230,7 @@ class Job:
         spec = self.registry.get(stage, key) if key != "upload" else None
         meta = {"stage": stage, "model": key, "label": spec.label if spec else "uploaded mesh",
                 "params": dataclasses.asdict(params) if dataclasses.is_dataclass(params) else params,
-                "parent": str(Path(parent).relative_to(self.root)) if parent else None,
+                "parent": _ref(self.root, parent) if parent else None,
                 "created": datetime.now().isoformat(timespec="seconds"),
                 "seconds": round(time.perf_counter() - t0, 1), "info": info or {},
                 "stages": ctx.timer.rows if ctx else []}
@@ -286,8 +298,7 @@ class Job:
         shape = Path(shape or self.latest("shape") or self._missing("shape"))
         smeta = read_meta(shape)
         if background is None:
-            parent = smeta.get("parent")
-            background = self.root / parent if parent else self.latest("background")
+            background = meta_ref(self.root, smeta, "parent") or self.latest("background")
         background = Path(background or self._missing("background"))
         spec = self.registry.get("texture", key)
         state = self.state(shape) if spec.accepts_states else None
@@ -310,14 +321,14 @@ class Job:
         result = model.texture(mesh, self.rgba(background), params, folder / "model.glb", ctx, state=state)
         del mesh, state
         _write_meta(folder, self._meta("texture", key, params, shape, ctx, t0, result.info,
-                                       {"background": str(background.relative_to(self.root)),
+                                       {"background": _ref(self.root, background),
                                         "glb_bytes": (folder / "model.glb").stat().st_size}))
         return folder
 
     def run_post(self, key, texture=None, background=None, progress=None, verbose=False, **options):
         texture = Path(texture or self.latest("texture") or self._missing("texture"))
         tmeta = read_meta(texture)
-        background = Path(background or self.root / tmeta["background"])
+        background = Path(background or meta_ref(self.root, tmeta, "background") or self._missing("background"))
         folder = _free(texture / "post" / key)
         folder.mkdir(parents=True)
         ctx, t0 = self._context(folder, progress, verbose), time.perf_counter()
@@ -325,7 +336,7 @@ class Job:
         model = self._model("post", key)
         report = model.apply(texture / "model.glb", self.rgba(background), folder / "model.glb", ctx, **options)
         _write_meta(folder, self._meta("post", key, options, texture, ctx, t0, report,
-                                       {"background": str(background.relative_to(self.root))}))
+                                       {"background": _ref(self.root, background)}))
         return folder
 
     def export_default(self, shape, name, fallback):
