@@ -120,11 +120,15 @@ there themselves, except the GLB a texturer writes to `output` and files in `ctx
 
 ```
 <job>/input.png
-<job>/background/<model>/rgba.png        meta.json
-<job>/shape/<model>-s<seed>/mesh.glb     state.pt (if any)   preview.glb   meta.json
-<job>/texture/<model>-<n>/model.glb      meta.json
-<job>/texture/<model>-<n>/post/<post>/model.glb   meta.json
+<job>/background/<model>[-<n>]/rgba.png        meta.json
+<job>/shape/<model>-s<seed>[-<n>]/mesh.glb     state.pt (if any)   preview.glb   meta.json
+<job>/texture/<model>[-<n>]/model.glb          meta.json
+<job>/texture/<model>[-<n>]/post/<post>[-<n>]/model.glb   meta.json
 ```
+
+Every run writes a new folder (`-2`, `-3`... from the second on), so a result is never overwritten and the results
+made from it keep pointing at it. Jobs saved before this rule (one `background/<model>` and one `post/<post>` folder,
+rewritten by each run) open as they are.
 
 `meta.json` records the model key, params, the parent artifact, per-step timings and memory peaks. A shape
 artifact can also come from an uploaded mesh (`shape/upload-<n>/mesh.glb`, no state).

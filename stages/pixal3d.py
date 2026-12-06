@@ -18,7 +18,7 @@ import importlib.util
 import sys
 from pathlib import Path
 
-from stages.registry import ModelSpec, Option, Requirements, ShapeResult, TextureResult
+from stages.registry import ModelSpec, Option, Requirements, ShapeResult, TextureResult, export_backends
 
 STATE_FORMAT = "pixal3d.shape_slat/v1"
 DEFAULT_STEPS = 12
@@ -213,7 +213,7 @@ class Pixal3DTexturer:
                 used = eng.export_glb(out, output, texture_size=int(params.texture_size),
                                       decimation=int(params.faces), normal_map=bool(params.normal_map),
                                       remove_hidden=bool(params.remove_hidden), simplifier=params.simplifier,
-                                      alpha_mask=alpha)
+                                      alpha_mask=alpha, **export_backends(params.export_device))
         keys = ("normal_map", "remove_hidden", "one_sided", "texture_fill", "bvh", "simplifier", "alpha_mask")
         return TextureResult(glb=output, info={"seed": params.seed, "steps": sampler["steps"], **dict(zip(keys, used))})
 

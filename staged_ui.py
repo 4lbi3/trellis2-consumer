@@ -6,6 +6,7 @@ Models come from the registry (stages/, docs/MODEL_REGISTRY.md), all of them: we
 a run starts (downloads_ui.py). Jobs are folders under the staged output directory (layout in stages/artifacts.py).
 """
 import base64
+import hashlib
 import io
 import json
 import random
@@ -18,7 +19,7 @@ from PIL import Image
 
 from downloads_ui import Menu, refresh
 from engine import MESHOPT_MAX_FACES, InputImageError
-from stages.artifacts import Job, read_meta, shape_preview, thumbnail
+from stages.artifacts import Job, read_meta, shape_preview, texture_models, thumbnail
 from stages.registry import ShapeParams, TextureParams
 
 MAX_SEED = 2**31 - 1
@@ -113,11 +114,44 @@ def caption(folder):
     return " · ".join(bits)
 
 
+def ref(path):
+    """A short name of a result's file or folder, the same at every listing: the end of its caption, so that no two
+    pictures of a list share a caption even when model, seed and settings are the same (see `clicked`)."""
+    return "#" + hashlib.sha1(str(Path(path).resolve()).encode()).hexdigest()[:8]
+
+
 def clicked(event, captions):
-    """The index of the picture of a gallery's click, None when the list has changed since the page sent it: the click
-    names another caption than the one now at that place."""
+    """The index of the picture of a gallery's click, found by its caption (unique, `ref`): where it was clicked, or
+    where the list has moved it since the page sent the click; None when it is no longer in the list."""
     i, value = event.index, event.value if isinstance(event.value, dict) else {}
-    return i if isinstance(i, int) and 0 <= i < len(captions) and value.get("caption") == captions[i] else None
+    name = value.get("caption")
+    if isinstance(i, int) and 0 <= i < len(captions) and captions[i] == name:
+        return i
+    places = [j for j, text in enumerate(captions) if text == name]
+    return places[0] if len(places) == 1 else None
+
+
+def versions(folder):
+    """The post-processed versions of a texture result (`<folder>/post/<model>[-<n>]`), newest first."""
+    found = [p for p in Path(folder).glob("post/*") if (p / "model.glb").exists() and (p / "meta.json").exists()]
+    return sorted(found, key=lambda p: (p / "meta.json").stat().st_mtime, reverse=True)
+
+
+def post_note(meta, bold=False):
+    """What a post-process did to a texture, from its meta.json: applied, or skipped (its GLB is then a copy of the
+    original). `bold`: the line of the result's details, with the reason of a skip and the seconds."""
+    info = meta.get("info") or {}
+    applied = bool(info.get("applied"))
+    if meta.get("model") == "reproject":
+        text = "photo reprojected" if applied else "photo not reprojected"
+    else:
+        text = f"{meta.get('label') or meta.get('model', '?')} {'applied' if applied else 'not applied'}"
+    if (meta.get("params") or {}).get("landmarks"):
+        text += " (face landmarks)"
+    if not bold:
+        return text
+    text = text[0].upper() + text[1:]
+    return (f"**{text}.**" if applied else f"**{text}:** {info.get('reason', '')}") + f" ({meta.get('seconds', '?')} s)"
 
 
 def _short(folder):
@@ -261,7 +295,7 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
         return ways["mesh"] if "mesh" in ways and (again or "state" not in ways) else ways["state"]
 
     def texturer_menu(folder):
-        return Menu(window.models, [(entry, entry, [("texture", way_of(ways, False).key)])
+        return Menu(window.models, [(entry, entry, texture_models(registry, way_of(ways, False).key, folder))
                                     for entry, ways in texturers(folder).items()])
 
     def texturer_labels(folder):
@@ -312,7 +346,7 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
         job = job_of(path)
         folders = [str(f) for f in job.artifacts(stage)] if job else []
         items = [(thumbnail(f) or Image.new("RGB", (64, 64), (60, 60, 60)),
-                  caption(f) + (f" · {tag}" if f == used else "")) for f in folders]
+                  caption(f) + (f" · {tag}" if f == used else "") + f" · {ref(f)}") for f in folders]
         chosen = folders.index(shown_folder) if shown_folder in folders else None
         return gr.update(value=items, selected_index=chosen), [[f, text] for f, (_, text) in zip(folders, items)]
 
@@ -326,17 +360,22 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
         return {sh_shown: folder, sh_view: shape_preview(folder) if folder else None,
                 sh_info: headline(meta), sh_stats: _table(meta), sh_use: gr.update(interactive=bool(folder))}
 
-    def view_texture(folder):
+    def view_texture(folder, file=None):
+        """A texture result: the GLB `file` of it (the original or a post-processed version), by default the newest
+        post-processed version if there is one, as before versions could be chosen."""
         if not folder:
             return {tx_shown: None, tx_view: None, tx_file: None, tx_info: "", tx_stats: _table({})}
         folder, meta = Path(folder), read_meta(folder)
+        newer = versions(folder)
         glb, text = folder / "model.glb", headline(meta)
-        post = folder / "post" / "reproject"
-        if (post / "model.glb").exists():
-            glb, done = post / "model.glb", read_meta(post)
-            info = done.get("info") or {}
-            text += "\n\n" + ("**Photo reprojected.** " if info.get("applied") else "**Photo not reprojected:** ") \
-                + str(info.get("reason", "")) + f" ({done.get('seconds', '?')} s)"
+        if file and Path(file).resolve().parent in [folder.resolve()] + [p.resolve() for p in newer]:
+            glb = Path(file)
+        elif not file and newer:
+            glb = newer[0] / "model.glb"
+        if glb.parent.resolve() != folder.resolve():
+            text += "\n\n" + post_note(read_meta(glb.parent), bold=True)
+        elif newer:
+            text += "\n\n**Original texture**, without post-processing (History lists the processed versions too)."
         return {tx_shown: str(folder), tx_view: str(glb), tx_file: str(glb), tx_info: text, tx_stats: _table(meta)}
 
     def use_background(path, folder):
@@ -363,9 +402,10 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
         return {tx_gallery: gallery, tx_items: folders,
                 tx_card: _card("texture", folder, _short(folder) if folder else "Nothing yet")}
 
-    def job_view(path, keep_image=False, chosen=None):
+    def job_view(path, keep_image=False, chosen=None, texture_file=None):
         """The whole page for a job: every phase's newest result (or that of `chosen`), all empty with path None. The
-        run buttons work again (a run in progress elsewhere goes on)."""
+        run buttons work again (a run in progress elsewhere goes on). `texture_file`: the GLB of the texture result
+        to show (see view_texture)."""
         job = job_of(path)
         newest = {s: str(job.latest(s)) if job and job.latest(s) else None for s, _ in PHASES} | (chosen or {})
         page = {job_path: path, job_name: title(path),
@@ -375,7 +415,7 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
             page[image] = str(job.root / "input.png") if job else None
         return {**page, **view_background(newest["background"]), **use_background(path, newest["background"]),
                 **view_shape(newest["shape"]), **use_shape(path, newest["shape"]),
-                **view_texture(newest["texture"]), **list_textures(path, newest["texture"])}
+                **view_texture(newest["texture"], texture_file), **list_textures(path, newest["texture"])}
 
     # ------------------------------------------------------------------ actions
     # A run is a chain: start_* (checks, creates the job if there is none, disables the button) -> run_* (the work, in
@@ -397,15 +437,19 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
     def new_job():
         return job_view(None)
 
-    def open_result(folder):
+    def open_result(target):
         """A result of History: its job, with it shown, the results it was made from as the inputs before it, and the
-        settings of each. A job of Generate without results of the phases (`folder` is the job): see open_generated."""
-        folder = Path(folder).resolve()
-        if folder.parent in roots and generated(folder):
-            return open_generated(folder)
-        job, phase = folder.parents[1], folder.parent.name
-        if job.parent not in roots or phase not in dict(PHASES):
+        settings of each. `target`: the file chosen in History, inside the result's folder (a texture's GLB: the
+        original or a post-processed version), or the folder. A job of Generate without results of the phases
+        (`target` is the job): see open_generated."""
+        target = Path(target).resolve()
+        if target.parent in roots and generated(target):
+            return open_generated(target)
+        folder = next((f for f in (target, *target.parents) if len(f.parents) > 2 and f.parents[2] in roots), None)
+        if folder is None or folder.parent.name not in dict(PHASES) or not (folder / "meta.json").exists():
             raise gr.Error("Not a result of a job.")
+        job, phase = folder.parents[1], folder.parent.name
+        file = str(target) if phase == "texture" and target.suffix == ".glb" else None
         chosen = {phase: str(folder)}
         if phase == "texture":
             chosen["shape"] = before(job, folder, "parent")
@@ -413,11 +457,12 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
         elif phase == "shape":
             chosen["background"] = before(job, folder, "parent")
         chosen = {k: v for k, v in chosen.items() if v}
-        page = job_view(str(job), chosen=chosen)
+        page = job_view(str(job), chosen=chosen, texture_file=file)
         return {**page, **settings(results_of(page)), landing: phase}
 
     def results_of(page):
-        return {"background": page[bg_used], "shape": page[sh_used], "texture": page[tx_shown]}
+        return {"background": page[bg_used], "shape": page[sh_used], "texture": page[tx_shown],
+                "texture_file": page[tx_file]}
 
     def open_generated(folder):
         """A TRELLIS.2 job of Generate with the settings of its report: in the shape phase until its shape is made
@@ -435,8 +480,14 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
             page[sh_from] = GENERATED_NOTE
         if not results["texture"]:
             page.update(texture_settings(results["shape"], registry.default("texture").key, {
-                "simplifier": "auto", "alpha_mask": False, **p, "faces": p.get("decimation"), "steps": steps}, steps))
+                "simplifier": "auto", "alpha_mask": False, **p, "faces": p.get("decimation"), "steps": steps,
+                "export_device": export_device(p)}, steps))
         return {**page, landing: "texture" if results["shape"] else "shape"}
+
+    def export_device(used):
+        """The export device of a saved result: its own setting, else what its export used (the report of Generate,
+        the "info" of a texture saved before the setting existed: always the GPU then)."""
+        return used.get("export_device") or ("cpu" if used.get("texture_fill") == "telea" else "gpu")
 
     def before(job, folder, name):
         """The folder of the result that `folder` was made from, as its meta.json names it."""
@@ -447,16 +498,23 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
     def settings(results):
         """The settings that made the results {phase: folder}, as far as their models are registered here. The States
         keep the recommended values from taking their place."""
-        page, meta = {}, {phase: read_meta(f) if f else {} for phase, f in results.items()}
+        page = {}
+        meta = {phase: read_meta(results[phase]) if results[phase] else {} for phase, _ in PHASES}
         params = {phase: m.get("params") or {} for phase, m in meta.items()}
         if meta["background"].get("model") in registry.specs["background"]:
             page[bg_model] = meta["background"]["model"]
         if meta["shape"].get("model") in registry.specs["shape"]:
             page.update(shape_settings(meta["shape"]["model"], params["shape"]))
         if meta["texture"]:
-            steps = params["texture"].get("steps") or (meta["texture"].get("info") or {}).get("steps") or 0
-            page.update(texture_settings(results["shape"], meta["texture"].get("model"), params["texture"], steps))
-            page[tx_reproj] = (Path(results["texture"]) / "post" / "reproject" / "model.glb").exists()
+            info = meta["texture"].get("info") or {}
+            steps = params["texture"].get("steps") or info.get("steps") or 0
+            p = {**params["texture"], "export_device": export_device({**info, **params["texture"]})}
+            page.update(texture_settings(results["shape"], meta["texture"].get("model"), p, steps))
+            # the version shown: the original (no post-process) or a post-process with its own settings
+            shown = Path(results["texture_file"]).parent.resolve() if results.get("texture_file") else None
+            post = read_meta(shown) if shown and shown != Path(results["texture"]).resolve() else {}
+            page[tx_reproj] = post.get("model") == "reproject"
+            page[tx_lm] = bool(page[tx_reproj] and (post.get("params") or {}).get("landmarks"))
         return page
 
     def shape_settings(key, p):
@@ -472,7 +530,7 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
             return {}
         again = way_of(texturers(mesh)[entry], False).key != key
         fields = ((tx_size, "texture_size"), (tx_faces, "faces"), (tx_simpl, "simplifier"), (tx_normal, "normal_map"),
-                  (tx_hidden, "remove_hidden"), (tx_alpha, "alpha_mask"))
+                  (tx_hidden, "remove_hidden"), (tx_alpha, "alpha_mask"), (tx_export, "export_device"))
         return {tx_model: entry, **choose_texturer(mesh, entry, again), tx_applied: [key, steps],
                 tx_seed: p.get("seed", 42), tx_steps: steps,
                 **{widget: p[name] for widget, name in fields if p.get(name) is not None},
@@ -508,7 +566,7 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
         spec, fmt = registry.get("texture", key), read_meta(shape).get("state_format")
         if not spec.accepts_external_mesh and fmt not in spec.accepts_states:
             raise gr.Error(f"{spec.label} needs a shape made by its own model; choose another model for this one.")
-        return [("texture", key)], {key: tex_opts.values(key, opt_values)}
+        return texture_models(registry, key, shape), {key: tex_opts.values(key, opt_values)}
 
     def start_background(path, image):
         path = ensure_job(path, image)
@@ -583,26 +641,29 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
         return page
 
     def run_texture(req, key, seed, steps, texture_size, faces, simplifier, normal_map, remove_hidden, alpha_mask,
-                    reproject, landmarks, *opt_values, progress=gr.Progress(track_tqdm=True)):
+                    reproject, landmarks, *rest, progress=gr.Progress(track_tqdm=True)):
+        """`rest`: the values of the texturers' options, then the export device (last: the API keeps its order)."""
         path, shape = of_request(req)
         job = job_of(path)
+        opt_values, device = rest[:len(tex_opts.slots)], rest[len(tex_opts.slots):] or ("gpu",)
         params = TextureParams(seed=int(seed), steps=int(steps) or None, texture_size=int(texture_size),
                                faces=int(faces), simplifier=simplifier, normal_map=bool(normal_map),
                                remove_hidden=bool(remove_hidden), alpha_mask=bool(alpha_mask),
-                               extra=tex_opts.values(key, opt_values))
+                               export_device=device[0] or "gpu", extra=tex_opts.values(key, opt_values))
         try:
             folder = job.run_texture(key, params, shape=shape, progress=lambda f, t: progress(f, desc=t))
         except ValueError as e:
             raise gr.Error(str(e))
+        glb = folder / "model.glb"
         if reproject:
             progress(0.95, desc="Reprojecting the photo")
-            job.run_post("reproject", texture=folder, landmarks=bool(landmarks))
-        return {"job": path, "folder": str(folder)}
+            glb = job.run_post("reproject", texture=folder, landmarks=bool(landmarks)) / "model.glb"
+        return {"job": path, "folder": str(folder), "file": str(glb)}
 
     def finish_texture(path, result):
         if not arrived(path, result):
             return {job_path: gr.skip()}
-        return {**view_texture(result["folder"]), **list_textures(path, result["folder"])}
+        return {**view_texture(result["folder"], result.get("file")), **list_textures(path, result["folder"])}
 
     def pick(view):
         """A click on a catalogue's picture: shows that result; the next phase keeps the one it uses."""
@@ -752,6 +813,9 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
                         tx_again = gr.Checkbox(value=False, interactive=False, label="Encode the mesh again",
                                                info="Instead of continuing from its saved state. Only for a mesh "
                                                     "that the chosen model can texture in both ways")
+                        tx_export = gr.Radio([("GPU (faster)", "gpu"), ("CPU (previous behavior)", "cpu")],
+                                             value="gpu", label="Export: closest-point queries and texture fill",
+                                             info="Same surface; CPU = libigl + cv2 inpainting")
                     with gr.Accordion("Photo reprojection (experimental, off by default)", open=False):
                         tx_reproj = gr.Checkbox(value=False, label="Project the photo onto the front",
                                                 info="Sharper front detail where the shape matches the photo; the "
@@ -853,7 +917,7 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
     window.guard(tx_run, need_texture, [job_path, sh_used, tx_key] + tex_opts.widgets, chain(
         tx_run, start_texture, ([job_path, sh_used], [tx_req, tx_run]),
         run_texture, ([tx_req, tx_key, tx_seed, tx_steps, tx_size, tx_faces, tx_simpl, tx_normal, tx_hidden, tx_alpha,
-                       tx_reproj, tx_lm] + tex_opts.widgets, [tx_result]), tx_view,
+                       tx_reproj, tx_lm] + tex_opts.widgets + [tx_export], [tx_result]), tx_view,
         finish_texture, ([job_path, tx_result], [job_path] + of_texture + textures)), shown)
 
     def opened(event):
@@ -863,7 +927,7 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
 
     restored = list(dict.fromkeys(
         tab + [bg_model, sh_model, sh_applied, sh_seed, sh_random, sh_steps, shape_opts.sheet, tx_model, tx_seed,
-               tx_reproj, landing] + shape_opts.widgets + way + values))
+               tx_reproj, tx_lm, tx_export, landing] + shape_opts.widgets + way + values))
 
     def open_from(event, folder):
         """On `event`, with the tab open: the result (or the job of Generate) in the State `folder`, in its phase."""

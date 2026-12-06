@@ -31,6 +31,7 @@ import history_ui
 import staged_ui
 from engine import MESHOPT_MAX_FACES, ROOT, Engine, InputImageError, Timer, available_pipelines
 from model_weights import missing, pipeline_keys
+from stages.registry import export_backends
 
 TITLE = "TRELLIS.2 on consumer GPUs"
 MAX_SEED = 2**31 - 1
@@ -60,7 +61,7 @@ def make_generate(out_root, registry, runtime):
         if pipeline.startswith("model:"):
             # another registered shape model: background removal, that model, then TRELLIS.2's texture on its mesh
             yield from generate_staged(image, pipeline[len("model:"):], seed, steps, texture_size, decimation,
-                                       normal_map, remove_hidden, simplifier, alpha_mask, progress)
+                                       normal_map, remove_hidden, export_device, simplifier, alpha_mask, progress)
             return
         job = out_root / datetime.now().strftime("%Y%m%d-%H%M%S")
         job.mkdir(parents=True, exist_ok=True)
@@ -81,9 +82,7 @@ def make_generate(out_root, registry, runtime):
                                  steps=int(steps), texture_size=int(texture_size),
                                  decimation=int(decimation), normal_map=bool(normal_map),
                                  remove_hidden=bool(remove_hidden), preprocessed=True,
-                                 bvh=None if export_device == "gpu" else "cpu",
-                                 texture_fill="gpu" if export_device == "gpu" else "telea",
-                                 simplifier=simplifier, alpha_mask=bool(alpha_mask))
+                                 **export_backends(export_device), simplifier=simplifier, alpha_mask=bool(alpha_mask))
         report["stages"] = timer.rows + report["stages"]
         report["total_seconds"] = round(sum(r["seconds"] for r in report["stages"]), 1)
         (job / "report.json").write_text(json.dumps(report, indent=1))
@@ -94,8 +93,8 @@ def make_generate(out_root, registry, runtime):
             print("thumbnail failed:", e)
         yield processed, str(job / "model.glb"), str(job / "model.glb"), summary(report), seed
 
-    def generate_staged(image, key, seed, steps, texture_size, decimation, normal_map, remove_hidden, simplifier,
-                        alpha_mask, progress):
+    def generate_staged(image, key, seed, steps, texture_size, decimation, normal_map, remove_hidden, export_device,
+                        simplifier, alpha_mask, progress):
         from stages.artifacts import Job, read_meta
         from stages.registry import ShapeParams, TextureParams
         job = Job.create(out_root, image, registry, runtime)
@@ -111,7 +110,7 @@ def make_generate(out_root, registry, runtime):
                               TextureParams(seed=int(seed), steps=int(steps), texture_size=int(texture_size),
                                             faces=int(decimation), simplifier=simplifier,
                                             normal_map=bool(normal_map), remove_hidden=bool(remove_hidden),
-                                            alpha_mask=bool(alpha_mask)),
+                                            alpha_mask=bool(alpha_mask), export_device=export_device),
                               shape=shape, background=bg, progress=lambda f, t: progress(0.5 + f * 0.5, desc=t))
         glb = str(tex / "model.glb")
         metas = [read_meta(bg), read_meta(shape), read_meta(tex)]

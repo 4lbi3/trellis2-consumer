@@ -193,10 +193,10 @@ The normal mode turns an image into a GLB in one go. The staged mode (the **Stag
 
 | Stage | Models | Saved result |
 |---|---|---|
-| 1. Background removal | BiRefNet (MIT, the normal mode's) | `background/<model>/rgba.png` |
+| 1. Background removal | BiRefNet (MIT, the normal mode's) | `background/<model>[-<n>]/rgba.png` |
 | 2. Shape | TRELLIS.2 `512`, `1024`, `1024_cascade`; TripoSG (optional, characters and faces); Pixal3D (optional, faces and portraits); or an uploaded mesh (`.glb`, `.obj`, `.ply`) | `shape/<model>-s<seed>/mesh.glb` (+ `state.pt`, `preview.glb`) |
 | 3. Texture and export | TRELLIS.2 native (for TRELLIS.2 shapes); TRELLIS.2 on any mesh; Pixal3D native (for Pixal3D shapes) | `texture/<model>/model.glb` |
-| + Photo reprojection (opt-in, off by default) | front view of the photo blended into the texture, optional face landmarks | `texture/<model>/post/reproject/model.glb` |
+| + Photo reprojection (opt-in, off by default) | front view of the photo blended into the texture, optional face landmarks | `texture/<model>/post/reproject[-<n>]/model.glb` |
 
 Every stage writes its result and a `meta.json` (model, parameters, parent result, time, GPU and RAM peaks) into
 the job folder (`outputs/staged/<timestamp>/`). A later stage takes any earlier result, so you can generate three
@@ -845,7 +845,8 @@ with the GPU temperature.
 
 The gain is smaller on the 780M: its 8-core CPU runs libigl and Telea faster than the laptop's
 4-core CPU, and its GPU is slower. To go back to the previous behavior: `--bvh cpu --texture-fill telea`
-(`TRELLIS_BVH=cpu` for the BVH alone), or "CPU (previous behavior)" under Advanced in the UI. cubvh is
+(`TRELLIS_BVH=cpu` for the BVH alone), or "CPU (previous behavior)" under Advanced in the UI (Generate, for every
+model, and the texture phase of the Staged tab; `--export-device cpu` in `stages/cli.py`). cubvh is
 optional: if it does not build, `setup.sh`/`setup.ps1` print a warning and the export uses libigl.
 On Windows it builds after one change (`patches/cubvh-01`: Thrust included before PyTorch's headers,
 the same `cuda::` ambiguity as in CuMesh).

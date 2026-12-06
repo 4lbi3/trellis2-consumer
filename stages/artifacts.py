@@ -2,11 +2,15 @@
 inspected, switch model and resume from any stage (layout in docs/MODEL_REGISTRY.md).
 
     <job>/input.png
-    <job>/background/<model>/rgba.png                     meta.json   (+ thumbnail.png in each artifact folder)
+    <job>/background/<model>[-<n>]/rgba.png               meta.json   (+ thumbnail.png in each artifact folder)
     <job>/shape/<model>-s<seed>[-<n>]/mesh.glb  state.pt  preview.glb  meta.json
     <job>/shape/upload-<n>/mesh.glb                      meta.json
     <job>/texture/<model>-<n>/model.glb                   meta.json
-    <job>/texture/<model>-<n>/post/<model>/model.glb      meta.json
+    <job>/texture/<model>-<n>/post/<model>[-<n>]/model.glb  meta.json
+
+Every run writes a new folder (-2, -3... after the first): a result is never overwritten, so the results made from
+it (meta.json "parent", "background") keep pointing at what they were made from. Jobs written before every run had
+its own folder (one background/<model> and one post/<model>) read the same.
 """
 from __future__ import annotations
 
@@ -140,6 +144,18 @@ def thumbnail(folder):
         return None
 
 
+def texture_models(registry, key, shape):
+    """The models whose weights the texturer `key` reads on the mesh `shape`, as [(stage, key), ...]: itself, and the
+    model that made the shape when the texturer continues from the shape's saved state (ModelSpec.accepts_states): it
+    runs that model's pipeline again. TRELLIS.2's native texturer loads the shape's own pipeline, 512, 1024 or
+    1024_cascade, whichever other pipeline is complete on the disk."""
+    meta = read_meta(shape) if shape else {}
+    made = meta.get("model")
+    if meta.get("state_format") in registry.get("texture", key).accepts_states and made in registry.specs["shape"]:
+        return [("texture", key), ("shape", made)]
+    return [("texture", key)]
+
+
 def load_mesh(path):
     import trimesh
     mesh = trimesh.load(str(path), force="mesh", process=False)
@@ -215,8 +231,8 @@ class Job:
 
     def run_background(self, key, image=None, progress=None, verbose=False):
         image = image if image is not None else self.input_image()
-        folder = self.root / "background" / key
-        folder.mkdir(parents=True, exist_ok=True)
+        folder = _free(self.root / "background" / key)
+        folder.mkdir(parents=True)
         ctx, t0 = self._context(folder, progress, verbose), time.perf_counter()
         model = self._model("background", key)
         rgba = model.remove(image, ctx)
@@ -280,6 +296,10 @@ class Job:
         if state is None and not spec.accepts_external_mesh:
             raise ValueError(f"{spec.label} needs a shape made by a generator with state "
                              f"{', '.join(spec.accepts_states)}; this shape has none")
+        for stage, made in texture_models(self.registry, key, shape)[1:] if state is not None else []:
+            ok, why = self.registry.get(stage, made).check()      # before anything is loaded
+            if not ok:
+                raise RuntimeError(f"{spec.label} continues a shape of {self.registry.get(stage, made).label}: {why}")
         if params.alpha_mask is None:
             params = dataclasses.replace(params, alpha_mask=self.export_default(shape, "alpha_mask", False))
         folder = _free(self.root / "texture" / key)
@@ -298,8 +318,8 @@ class Job:
         texture = Path(texture or self.latest("texture") or self._missing("texture"))
         tmeta = read_meta(texture)
         background = Path(background or self.root / tmeta["background"])
-        folder = texture / "post" / key
-        folder.mkdir(parents=True, exist_ok=True)
+        folder = _free(texture / "post" / key)
+        folder.mkdir(parents=True)
         ctx, t0 = self._context(folder, progress, verbose), time.perf_counter()
         ctx.input_image = self.input_image()       # the photo at full resolution (the cut-out may be smaller)
         model = self._model("post", key)

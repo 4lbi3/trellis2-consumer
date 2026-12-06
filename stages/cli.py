@@ -46,6 +46,8 @@ def main(argv=None):
     ap.add_argument("--remove-hidden", action=argparse.BooleanOptionalAction, default=True)
     ap.add_argument("--alpha-mask", action=argparse.BooleanOptionalAction, default=None,
                     help="remove transparent backdrops (alphaMode MASK, cutoff 0.1); default: the shape model's")
+    ap.add_argument("--export-device", default="gpu", choices=["gpu", "cpu"],
+                    help="closest-point queries and texture fill of the export (cpu: libigl + cv2 inpainting)")
     ap.add_argument("--opt", action="append", default=[], metavar="NAME=VALUE", help="model option (repeatable)")
     ap.add_argument("--no-stream", action="store_true", help="disable weight streaming")
     ap.add_argument("--verbose", action="store_true")
@@ -82,7 +84,7 @@ def main(argv=None):
             shape = job.add_mesh(a.mesh)
         params = TextureParams(seed=a.seed, steps=a.steps, texture_size=a.texture_size, faces=a.faces,
                                simplifier=a.simplifier, normal_map=a.normal_map, remove_hidden=a.remove_hidden,
-                               alpha_mask=a.alpha_mask, extra=extra)
+                               alpha_mask=a.alpha_mask, export_device=a.export_device, extra=extra)
         folder = job.run_texture(a.model, params, shape=shape, background=a.background, verbose=a.verbose)
     else:
         folder = job.run_post(a.model, texture=a.texture, background=a.background, verbose=a.verbose, **extra)
