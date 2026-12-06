@@ -65,22 +65,27 @@ def timesteps(steps):
 
 def read_safetensors(path, device, dtype, keep=lambda k: True):
     """Tensor by tensor with plain reads (no mmap, so the file does not count in the process RSS), cast and moved to
-    `device` at once: host memory peak = one fp32 tensor."""
-    import json
-    import struct
+    `device` at once: host memory peak = one fp32 tensor. The header is checked against the file size first (only the
+    header is read) and every read must return the whole tensor: a truncated or damaged file raises ValueError naming
+    the file and the tensor instead of leaving zeros in the weights."""
+    import os
+    from .stfile import BadSafetensors, read_header
     dt = {"F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16}
+    name = os.path.basename(str(path))
     out = {}
     with open(path, "rb") as f:
-        n = struct.unpack("<Q", f.read(8))[0]
-        header = json.loads(f.read(n)); base = 8 + n
-        header.pop("__metadata__", None)
+        header, base = read_header(path)
         for k, info in sorted(header.items(), key=lambda kv: kv[1]["data_offsets"][0]):
             if not keep(k):
                 continue
             a, b = info["data_offsets"]
             f.seek(base + a)
-            buf = bytearray(b - a); f.readinto(buf)
-            t = torch.frombuffer(buf, dtype=dt[info["dtype"]]).reshape(info["shape"])
+            buf = bytearray(b - a)
+            got = f.readinto(buf) if b > a else 0
+            if got != b - a:       # the file changed or shrank after the check, or the read came back short
+                raise BadSafetensors(f"{name}: tensor {k!r} read {got} of {b - a} bytes (file truncated)")
+            t = torch.frombuffer(buf, dtype=dt[info["dtype"]]).reshape(info["shape"]) if b > a else \
+                torch.empty(info["shape"], dtype=dt[info["dtype"]])
             # cast on the CPU first: no float32 temporary on the device (less fragmentation without expandable
             # segments, e.g. on Windows); same values (IEEE round-to-nearest either way)
             out[k] = t.to(dtype).to(device)
