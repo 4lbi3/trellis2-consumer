@@ -19,7 +19,7 @@ from PIL import Image
 
 from downloads_ui import Menu, refresh
 from engine import MESHOPT_MAX_FACES, InputImageError
-from stages.artifacts import Job, read_meta, shape_preview, texture_models, thumbnail
+from stages.artifacts import Job, meta_ref, read_meta, shape_preview, texture_models, thumbnail
 from stages.registry import ShapeParams, TextureParams
 
 MAX_SEED = 2**31 - 1
@@ -491,8 +491,7 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
 
     def before(job, folder, name):
         """The folder of the result that `folder` was made from, as its meta.json names it."""
-        relative = read_meta(folder).get(name)
-        path = job / str(relative).replace("\\", "/") if relative else None      # a job made on Windows
+        path = meta_ref(job, read_meta(folder), name)
         return str(path) if path and (path / "meta.json").exists() else None
 
     def settings(results):

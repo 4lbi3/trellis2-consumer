@@ -555,6 +555,24 @@ def available_pipelines():
     return ok
 
 
+def absolute_models(models, root, path=Path):
+    """Model entries of pipeline.json relative to the snapshot `root`, made absolute (`path`: Path, or
+    PureWindowsPath to check the Windows semantics on any host)."""
+    return {k: v if path(v).is_absolute() else str(path(root) / v) for k, v in models.items()}
+
+
+def pipeline_location(cfg_path, path=Path):
+    """(path, config_file) for Pipeline.from_pretrained of the session pipeline.json. The upstream loader opens
+    f"{path}/{config_file}" and loads each model at f"{path}/{entry}" or else at the entry itself, so the session
+    folder is the root and the entries are absolute. A path relative to the snapshot (os.path.relpath) raises
+    ValueError on Windows when the session and the Hub cache are on different drives, and points elsewhere when
+    the cache sits behind a symlink ('..' follows the link target)."""
+    cfg_path = path(cfg_path)
+    if not cfg_path.is_absolute():
+        cfg_path = path(os.path.abspath(cfg_path))
+    return str(cfg_path.parent), cfg_path.name
+
+
 def build_config(pipelines, low_vram, session, rembg):
     """Write a pipeline.json that keeps only the flow models the given pipeline types need."""
     needed = [MAIN_REPO, "microsoft/TRELLIS-image-large",
@@ -566,6 +584,9 @@ def build_config(pipelines, low_vram, session, rembg):
     for name in excluded:
         models.pop(name)
     models["sparse_structure_decoder"] = str(Path(snap["microsoft/TRELLIS-image-large"]) / "ckpts/ss_dec_conv3d_16l8_fp16")
+    # every checkpoint by absolute path: the pipeline loads from the session folder (see Engine), which may sit on
+    # another drive than the Hub cache or reach it through a symlink
+    config["args"]["models"] = absolute_models(models, snap[MAIN_REPO])
     cond = config["args"]["image_cond_model"]["args"]
     cond["model_name"] = snap[cond["model_name"]]
     # Background removal: BiRefNet (MIT) instead of RMBG-2.0 (CC BY-NC); same BiRefNet wrapper
@@ -606,7 +627,7 @@ class Engine:
             print(f"[engine] GPU memory capped at {self.gpu_limit_gib} GiB (the driver would page to RAM)")
 
         self.session = Path(session) if session else ROOT / "runs" / time.strftime("%Y%m%d-%H%M%S")
-        snap, cfg_path = build_config(self.pipelines, profile == "low-vram", self.session, rembg)
+        _, cfg_path = build_config(self.pipelines, profile == "low-vram", self.session, rembg)
         self.timer = Timer(verbose)
 
         if stream:
@@ -628,7 +649,8 @@ class Engine:
             trellis_models.from_pretrained = _streamed_from_pretrained
 
         with self.timer("load"):
-            pipe = Trellis2ImageTo3DPipeline.from_pretrained(snap, config_file=os.path.relpath(cfg_path, snap))
+            root, cfg_name = pipeline_location(cfg_path)
+            pipe = Trellis2ImageTo3DPipeline.from_pretrained(root, config_file=cfg_name)
             for m in list(pipe.models.values()) + [pipe.image_cond_model.model, pipe.rembg_model.model]:
                 if m is not None:
                     m.requires_grad_(False)
