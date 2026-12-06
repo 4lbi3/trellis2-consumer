@@ -240,6 +240,80 @@ def recover_after_failure(pipe, exc, *extra):
     release_memory()
 
 
+# The crop of Trellis2ImageTo3DPipeline.preprocess_image (and Pixal3D's copy of it): the box of the pixels with
+# alpha > 0.8 * 255, then a square of side max(x1 - x0, y1 - y0) around its centre. No such pixel: NumPy fails on an
+# empty reduction; a box of one pixel: a 0 x 0 image that fails later, in the conditioning.
+CROP_ALPHA = 0.8 * 255
+MIN_SUBJECT_PX = 8     # smallest accepted side of that box, in pixels (a smaller box is not a subject to reconstruct)
+
+
+class InputImageError(ValueError):
+    """An input image the crop cannot use. The message is for the user; it is raised before any 3D inference."""
+
+
+def has_own_alpha(image):
+    """True where preprocess_image takes the image's alpha as the cut-out (RGBA with a pixel below 255), so it
+    does not run background removal."""
+    return isinstance(image, Image.Image) and image.mode == "RGBA" and image.getchannel("A").getextrema()[0] < 255
+
+
+def check_cutout(rgba, removed=None):
+    """Raise InputImageError where the TRELLIS.2 crop of `rgba` would fail or come out empty. `rgba` is the cut-out
+    the crop sees (stages.trellis2.cutout's output); removed: its alpha comes from background removal (True), from
+    the uploaded file (False), or either (None: a staged cut-out). A fully opaque or non-RGBA image passes:
+    preprocess_image runs background removal on it. Three outcomes for a cut-out:
+    - fully transparent (alpha 0 everywhere): refused, there is nothing to reconstruct;
+    - a visible subject with no pixel above 80% opacity (alpha <= 204): refused, the crop would keep nothing
+      (premultiplied by such an alpha the subject would also come out dimmed);
+    - a subject whose opaque box is under MIN_SUBJECT_PX pixels on its longest side (one pixel, a speck): refused.
+    Any other cut-out passes unchanged: the crop is the one it always was."""
+    import numpy as np
+    if not has_own_alpha(rgba):
+        return
+    alpha = np.asarray(rgba.getchannel("A"))
+    top = int(alpha.max())
+    photo = "Use a photo where the object stands out from the background"
+    upload = "upload the image without transparency so that background removal cuts the subject out"
+    if top == 0:
+        raise InputImageError({
+            True: f"Background removal found no subject in this image. {photo}.",
+            False: f"The image is fully transparent: its alpha channel hides every pixel. Upload a cut-out with a "
+                   f"visible subject, or {upload}.",
+            None: f"The cut-out is fully transparent: there is no subject to reconstruct. {photo}, or a cut-out "
+                  f"with a visible subject."}[removed])
+    if top <= CROP_ALPHA:
+        need = f"the crop keeps only pixels above 80% opacity (alpha > {int(CROP_ALPHA)})"
+        raise InputImageError({
+            True: f"Background removal found no clear subject: its mask reaches at most {top}/255 and {need}. "
+                  f"{photo}.",
+            False: f"The subject is semi-transparent everywhere (highest alpha {top}/255): {need}. Make the "
+                   f"subject opaque in the cut-out, or {upload}.",
+            None: f"The cut-out is semi-transparent everywhere (highest alpha {top}/255): {need}. {photo}, or "
+                  f"make the subject opaque in the cut-out."}[removed])
+    ys, xs = np.nonzero(alpha > CROP_ALPHA)
+    side = int(max(xs.max() - xs.min(), ys.max() - ys.min())) + 1
+    if side < MIN_SUBJECT_PX:
+        raise InputImageError(
+            f"The subject is too small: its opaque part spans {side} px in a {rgba.width} x {rgba.height} image "
+            f"(at least {MIN_SUBJECT_PX} px are needed). Use a larger cut-out or a photo framed closer to the "
+            "object.")
+
+
+def preprocess_checked(pipe, image):
+    """pipe.preprocess_image(image) with the input checked before the crop. The same calls as the staged mode: the
+    cut-out (stages.trellis2.cutout, the first half of preprocess_image), check_cutout, then preprocess_image of
+    the cut-out, which crops it as before (already RGBA with alpha and at most 1024 px, it is not removed or resized
+    again). Raises InputImageError for an input the crop cannot use. Anything but a PIL image (the fake pipelines
+    of the CPU tests take arrays) goes to preprocess_image unchanged."""
+    from stages.trellis2 import cutout
+    if not isinstance(image, Image.Image):
+        return pipe.preprocess_image(image)
+    removed = not has_own_alpha(image)
+    rgba = cutout(pipe, image)
+    check_cutout(rgba, removed=removed)
+    return pipe.preprocess_image(rgba)
+
+
 def chunked_layer_norm(module, x, original, max_elements=8 * 1024 * 1024):
     """Normalize large 2-D half/bf16 inputs in FP32 row blocks instead of one FP32 copy."""
     if (x.ndim != 2 or tuple(module.normalized_shape) != (x.shape[-1],)
@@ -578,10 +652,11 @@ class Engine:
         self.load_row = self.timer.rows[-1]
 
     def preprocess(self, image):
-        """Background removal (if the image has no alpha) + crop; returns an RGBA PIL image."""
+        """Background removal (if the image has no alpha) + crop; returns an RGBA PIL image. An input the crop
+        cannot use (fully transparent, no opaque pixel, a speck) raises InputImageError before any inference."""
         try:
             with torch.no_grad():
-                return self.pipe.preprocess_image(image)
+                return preprocess_checked(self.pipe, image)
         except BaseException as e:
             recover_after_failure(self.pipe, e)
             raise
@@ -743,7 +818,7 @@ class Engine:
         with torch.no_grad():
             if not preprocessed:
                 with timer("preprocess"):
-                    image = self.pipe.preprocess_image(image)
+                    image = preprocess_checked(self.pipe, image)
             with timer("generate"):
                 mesh = self.pipe.run(image, seed=seed, preprocess_image=False, pipeline_type=pipeline,
                                      sparse_structure_sampler_params=sampler, shape_slat_sampler_params=sampler,

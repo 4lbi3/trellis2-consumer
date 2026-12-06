@@ -121,6 +121,8 @@ class Pixal3DShape:
         Single-view Pixal3D uses the first image only (multi-view weights: a separate model, same state format)."""
         if len(images) != 1:
             raise NotImplementedError("pixal3d (single-view weights) takes one image")
+        from engine import check_cutout
+        check_cutout(images[0])     # its crop is TRELLIS.2's (with a 10% margin): the same refusals
         eng = shared_engine(self.runtime)
         try:
             return self._generate(eng, images[0], (cameras or [None])[0], params, ctx)

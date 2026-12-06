@@ -29,7 +29,7 @@ import gradio as gr
 import downloads_ui
 import history_ui
 import staged_ui
-from engine import MESHOPT_MAX_FACES, ROOT, Engine, Timer, available_pipelines
+from engine import MESHOPT_MAX_FACES, ROOT, Engine, InputImageError, Timer, available_pipelines
 from model_weights import missing, pipeline_keys
 
 TITLE = "TRELLIS.2 on consumer GPUs"
@@ -70,7 +70,10 @@ def make_generate(out_root, registry, runtime):
         engine = runtime.engine([pipeline])        # the one built at startup; rebuilt if this pipeline came later
         timer = Timer(verbose=False)
         with timer("preprocess"):
-            processed = engine.preprocess(image)
+            try:
+                processed = engine.preprocess(image)
+            except InputImageError as e:   # an input the crop cannot use: the reason, before any inference
+                raise gr.Error(str(e)) from e
         processed.save(job / "processed.png")
         yield processed, None, None, f"Background removed in {timer.rows[-1]['seconds']} s. Generating…", seed
 
@@ -99,8 +102,11 @@ def make_generate(out_root, registry, runtime):
         bg = job.run_background(background_for(registry, key))
         processed = str(bg / "rgba.png")
         yield processed, None, None, "Background removed. Generating the shape…", seed
-        shape = job.run_shape(key, ShapeParams(seed=int(seed)), background=bg,
-                              progress=lambda f, t: progress(f * 0.5, desc=t))
+        try:
+            shape = job.run_shape(key, ShapeParams(seed=int(seed)), background=bg,
+                                  progress=lambda f, t: progress(f * 0.5, desc=t))
+        except InputImageError as e:      # the same refusals as the normal mode, before the shape model runs
+            raise gr.Error(str(e)) from e
         tex = job.run_texture(texturer_for(registry, key),
                               TextureParams(seed=int(seed), steps=int(steps), texture_size=int(texture_size),
                                             faces=int(decimation), simplifier=simplifier,
