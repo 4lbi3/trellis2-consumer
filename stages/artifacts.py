@@ -2,11 +2,15 @@
 inspected, switch model and resume from any stage (layout in docs/MODEL_REGISTRY.md).
 
     <job>/input.png
-    <job>/background/<model>/rgba.png                     meta.json   (+ thumbnail.png in each artifact folder)
+    <job>/background/<model>[-<n>]/rgba.png               meta.json   (+ thumbnail.png in each artifact folder)
     <job>/shape/<model>-s<seed>[-<n>]/mesh.glb  state.pt  preview.glb  meta.json
     <job>/shape/upload-<n>/mesh.glb                      meta.json
     <job>/texture/<model>-<n>/model.glb                   meta.json
-    <job>/texture/<model>-<n>/post/<model>/model.glb      meta.json
+    <job>/texture/<model>-<n>/post/<model>[-<n>]/model.glb  meta.json
+
+Every run writes a new folder (-2, -3... after the first): a result is never overwritten, so the results made from
+it (meta.json "parent", "background") keep pointing at what they were made from. Jobs written before every run had
+its own folder (one background/<model> and one post/<model>) read the same.
 """
 from __future__ import annotations
 
@@ -215,8 +219,8 @@ class Job:
 
     def run_background(self, key, image=None, progress=None, verbose=False):
         image = image if image is not None else self.input_image()
-        folder = self.root / "background" / key
-        folder.mkdir(parents=True, exist_ok=True)
+        folder = _free(self.root / "background" / key)
+        folder.mkdir(parents=True)
         ctx, t0 = self._context(folder, progress, verbose), time.perf_counter()
         model = self._model("background", key)
         rgba = model.remove(image, ctx)
@@ -298,8 +302,8 @@ class Job:
         texture = Path(texture or self.latest("texture") or self._missing("texture"))
         tmeta = read_meta(texture)
         background = Path(background or self.root / tmeta["background"])
-        folder = texture / "post" / key
-        folder.mkdir(parents=True, exist_ok=True)
+        folder = _free(texture / "post" / key)
+        folder.mkdir(parents=True)
         ctx, t0 = self._context(folder, progress, verbose), time.perf_counter()
         ctx.input_image = self.input_image()       # the photo at full resolution (the cut-out may be smaller)
         model = self._model("post", key)
