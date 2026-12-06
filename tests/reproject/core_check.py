@@ -10,7 +10,16 @@ python tests/reproject/core_check.py [--part perspective|poisson|landmarks ...]
      casting; pixels within 1e-4 of an edge are not counted), and its round trip must hold too;
    - a texel behind the camera that projects inside the image must not count as seen by the photo.
    Control: screen-space (affine) barycentrics on the same triangle must miss the round trip, or the test proves
-   nothing.
+   nothing. With no face at the near plane, coverage, face ids and depth must stay bitwise as before.
+2. poisson: the blend solver must give a finite solution: the texture itself for a constant 5 x 5 RGB texture with
+   confidence zero (the initial blend already solves the system), the dense solution of the same energy on a general
+   case, the same result when the photo samples of unseen texels are NaN/inf, and no 0/0 on a texture constant up to
+   rounding.
+3. landmarks: the camera refit must keep the MediaPipe ids of the render points that hit the mesh and measure the
+   error in the photo's inter-ocular distance (eye corners 33 and 263): with 263 hits (no IndexError) and with the
+   first ids missed (the right eyes, not the ones at positions 33 and 263 of the shortened list), the refit must
+   bring the landmarks within 0.02 IOD. With an eye corner missing from the photo or too few hits the refit is
+   skipped, the reason given and the camera kept.
 The rasterizer is the fork's pure-PyTorch nvdiffrast shim (the one the reprojection uses). No GPU is used. Prints
 PASS or FAIL per check; exit status 0 when every check passes.
 """
@@ -252,7 +261,104 @@ def part_poisson():
           f"{int(torch.isfinite(R).sum())}/{R.numel()} finite")
 
 
-PARTS = {"perspective": part_perspective, "poisson": part_poisson}
+# ----------------------------------------------------------------------------- 3. landmark identity
+
+LW = LH = 128
+EYES = (33, 263)                            # MediaPipe outer eye corners
+
+
+def face_scene():
+    """A flat 'face' (20 x 20 quads in the plane z = 0.3) in front of a box, 478 landmarks on it (the eye corners at
+    known places), the camera of the photo and a start camera a few degrees off."""
+    n = 20
+    u = np.linspace(-0.5, 0.5, n + 1)
+    gx, gy = np.meshgrid(u, u)
+    V = np.stack([gx.ravel(), gy.ravel(), np.full(gx.size, 0.3)], 1)
+    idx = np.arange((n + 1) ** 2).reshape(n + 1, n + 1)
+    a, b, c, d = idx[:-1, :-1].ravel(), idx[:-1, 1:].ravel(), idx[1:, 1:].ravel(), idx[1:, :-1].ravel()
+    Fq = np.concatenate([np.stack([a, b, c], 1), np.stack([a, c, d], 1)])
+    rng = np.random.default_rng(3)
+    L3 = np.concatenate([rng.uniform(-0.35, 0.35, (478, 2)), np.full((478, 1), 0.3)], 1)
+    L3[EYES[0], :2], L3[EYES[1], :2] = (-0.22, 0.12), (0.22, 0.12)
+    X = torch.from_numpy(V).double()
+    F = torch.from_numpy(Fq).int()
+    cam_true = dict(yaw=0.08, pitch=-0.05, roll=0.02, dist=2.2, cx=0.01, cy=-0.02, fov=30.0)
+    cam0 = dict(cam_true, yaw=cam_true["yaw"] + np.radians(3), dist=cam_true["dist"] * 1.04, cx=0.02)
+    x, y, _ = core.project(torch.from_numpy(L3), cam_true, LW, LH)
+    Lp = np.stack([x.numpy(), y.numpy()], 1).astype(np.float32)
+    fg = (core.raster(dr, X, F, cam_true, LW, LH, LW, LH)[..., 3] > 0).numpy()
+    rast0 = core.raster(dr, X, F, cam0, LW, LH, LW, LH)
+    x, y, _ = core.project(torch.from_numpy(L3), cam0, LW, LH)
+    Lr = np.stack([x.numpy(), y.numpy()], 1).astype(np.float32)
+    true_iod = float(np.linalg.norm(Lp[EYES[0]] - Lp[EYES[1]]))
+    return X, F, L3, cam0, Lp, Lr, fg, rast0, true_iod
+
+
+def refit(X, F, cam0, rast0, Lr, Lp, fg):
+    """The landmark refit of reproject() on one render. -> (camera, info) or the exception it raises."""
+    log = []
+    if hasattr(core, "refit_with_landmarks"):
+        cam, med, iou, info = core.refit_with_landmarks(dr, X, F, dict(cam0), rast0, Lr, Lp, fg, LW, LH, log.append)
+        return cam, info
+    # the starting code, inline in reproject(): the points without a hit are dropped, then landmark_refit
+    P3, okp = core.unproject(X, F, rast0, Lr)
+    used = core.iod(Lp[okp])
+    cam, med, iou = core.landmark_refit(dr, X, F, dict(cam0), P3[torch.from_numpy(okp)], Lp[okp], fg, LW, LH,
+                                        log.append)
+    return cam, {"refit": "done", "hits": int(okp.sum()), "iod_px": used}
+
+
+def lm_error(cam, L3, Lp, true_iod):
+    """Median distance, in true inter-ocular units, between the photo's landmarks and the 3-D ones seen by `cam`."""
+    x, y, _ = core.project(torch.from_numpy(L3), cam, LW, LH)
+    return float(np.median(np.hypot(x.numpy() - Lp[:, 0], y.numpy() - Lp[:, 1]))) / true_iod
+
+
+def part_landmarks():
+    X, F, L3, cam0, Lp, Lr, fg, rast0, true_iod = face_scene()
+    off = np.float32([1.0, 1.0])                # a render pixel the mesh does not cover: no hit
+    assert not (rast0[1, 1, 3] > 0)
+
+    cases = []
+    # 263 hits: the points 263..477 of the render miss the mesh (the eye corner 263 among them)
+    Lr_a = Lr.copy()
+    Lr_a[263:] = off
+    cases.append(("263 hits, render eye 263 missed", Lr_a, Lp))
+    # 400 hits, the first ten missed: positions 33 and 263 of the shortened list are the ids 43 and 273
+    Lr_b = Lr.copy()
+    Lr_b[:10] = off
+    Lr_b[400 + 10:] = off
+    cases.append(("400 hits, ids 0-9 missed", Lr_b, Lp))
+    for label, Lr_, Lp_ in cases:
+        try:
+            cam, info = refit(X, F, cam0, rast0, Lr_, Lp_, fg)
+        except Exception as e:  # noqa: BLE001
+            check(f"landmarks ({label}): refit on the photo's eye corners", False, f"{type(e).__name__}: {e}")
+            continue
+        used = info.get("iod_px")
+        ok = (info.get("refit") == "done" and used is not None and abs(used - true_iod) < 1e-3
+              and lm_error(cam, L3, Lp, true_iod) < 0.02)
+        check(f"landmarks ({label}): refit on the photo's eye corners", ok,
+              f"hits {info.get('hits')}, inter-ocular {used if used is None else round(used, 3)} px "
+              f"(true {true_iod:.3f}), landmark error {lm_error(cam, L3, Lp, true_iod):.4f} IOD (start "
+              f"{lm_error(cam0, L3, Lp, true_iod):.4f})")
+
+    # an eye corner missing from the photo's landmarks (non-finite), and too few hits: refit skipped and declared
+    Lp_c = Lp.copy()
+    Lp_c[EYES[1]] = np.nan
+    Lr_d = Lr.copy()
+    Lr_d[5:] = off
+    for label, Lr_, Lp_ in (("photo eye 263 missing", Lr, Lp_c), ("5 hits", Lr_d, Lp)):
+        try:
+            cam, info = refit(X, F, cam0, rast0, Lr_, Lp_, fg)
+        except Exception as e:  # noqa: BLE001
+            check(f"landmarks ({label}): refit skipped and declared, camera kept", False, f"{type(e).__name__}: {e}")
+            continue
+        ok = info.get("refit") == "skipped" and bool(info.get("reason")) and cam == cam0
+        check(f"landmarks ({label}): refit skipped and declared, camera kept", ok, f"info {info}")
+
+
+PARTS = {"perspective": part_perspective, "poisson": part_poisson, "landmarks": part_landmarks}
 
 
 def main():

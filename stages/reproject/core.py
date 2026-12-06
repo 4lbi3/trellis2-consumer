@@ -377,18 +377,59 @@ def unproject(X, F, rast, pts):
     return u * X[t[:, 0]] + v * X[t[:, 1]] + (1 - u - v) * X[t[:, 2]], ok.cpu().numpy()
 
 
-def iod(L):   # inter-ocular distance (MediaPipe outer eye corners 33, 263)
-    return float(np.linalg.norm(L[33] - L[263])) + 1e-6
+EYES = (33, 263)        # MediaPipe outer eye corners: their distance is the landmark unit
+MIN_LANDMARK_HITS = 16  # fewer render landmarks on the mesh than this: no camera refit
 
 
-def landmark_refit(dr, X, F, cam, P3, Lp, fg, W, H, log):
-    """Camera search (fov included) on the landmark reprojection error, kept honest by the silhouette IoU."""
+def iod(L):
+    """Inter-ocular distance of a landmark array indexed by MediaPipe id, or None when an eye corner is missing (array
+    too short, non-finite point) or the two coincide."""
+    if L is None or len(L) <= max(EYES):
+        return None
+    a, b = np.asarray(L[EYES[0]], np.float64), np.asarray(L[EYES[1]], np.float64)
+    if not (np.isfinite(a).all() and np.isfinite(b).all()):
+        return None
+    d = float(np.linalg.norm(a - b))
+    return d if d > 1e-6 else None
+
+
+def refit_with_landmarks(dr, X, F, cam, rast, Lr, Lp, fg, W, H, log):
+    """Lr: landmarks found on the render made with `cam` (rast its raster), Lp: on the photo, both indexed by
+    MediaPipe id. The render's points that hit the mesh are lifted to 3-D and the camera is refit on them, paired
+    with the photo's points of the same ids, the error measured in the photo's inter-ocular distance.
+    -> (camera, median error, IoU, info); info["refit"] is "done", or "skipped" with the reason (the camera then
+    unchanged, median error and IoU None)."""
+    n = min(len(Lr), len(Lp))
+    ids = np.arange(n)
+    D = iod(Lp)
+    reason = None
+    if D is None:
+        reason = f"an eye corner ({EYES[0]} or {EYES[1]}) is missing from the photo's landmarks"
+    else:
+        finite = np.isfinite(Lr[:n]).all(1) & np.isfinite(Lp[:n]).all(1)
+        P3, ok = unproject(X, F, rast, np.where(finite[:, None], Lr[:n], -1.0))
+        ok = ok & finite
+        ids = ids[ok]
+        if len(ids) < MIN_LANDMARK_HITS:
+            reason = f"{len(ids)} render landmarks on the mesh (< {MIN_LANDMARK_HITS})"
+    info = dict(hits=int(len(ids)), iod_px=D)
+    if reason is not None:
+        log(f"landmarks: camera refit skipped: {reason}")
+        return cam, None, None, dict(info, refit="skipped", reason=reason)
+    sel = torch.from_numpy(ids).to(X.device)
+    cam, med, iou = landmark_refit(dr, X, F, cam, P3[sel], Lp[ids], D, fg, W, H, log)
+    return cam, med, iou, dict(info, refit="done")
+
+
+def landmark_refit(dr, X, F, cam, P3, Lp, D, fg, W, H, log):
+    """Camera search (fov included) on the landmark reprojection error, kept honest by the silhouette IoU.
+    P3 [n,3] and Lp [n,2] are the same landmarks (3-D on the mesh, 2-D on the photo); D the photo's inter-ocular
+    distance (pixels), the unit of the error."""
     dev = X.device
     s = 256 / max(W, H)
     rw, rh = max(8, int(round(W * s))), max(8, int(round(H * s)))
     tgt = torch.from_numpy(cv2.resize(fg.astype(np.uint8), (rw, rh), interpolation=cv2.INTER_AREA) > 0).to(dev)
     Lpt = torch.from_numpy(Lp).to(dev)
-    D = iod(Lp)
 
     def score(c):
         x, y, Z = project(P3, c, W, H)
@@ -635,23 +676,38 @@ def reproject(glb_in, photo, fg, glb_out, o: Options, workdir, log=print):
                     log(f"landmarks: no face in the render (pass {it})")
                     report["landmarks"]["render"] = "no face"
                     break
-                P3, okp = unproject(X, F, rast_l, Lr)
-                cam, med, iou = landmark_refit(dr, X, F, cam, P3[torch.from_numpy(okp).to(dev)], Lp[okp], fg, W, H, log)
-            if Lr is not None:
+                cam, med, iou_l, info = refit_with_landmarks(dr, X, F, cam, rast_l, Lr, Lp, fg, W, H, log)
+                report["landmarks"][f"refit_pass{it}"] = info
+                if info["refit"] != "done":
+                    break                           # camera unchanged; the residual below still decides the warp
+                iou = iou_l
+            D = iod(Lp)
+            if Lr is not None and D is None:
+                log("landmarks: an eye corner is missing from the photo's landmarks: no residual, no face warp")
+                report["landmarks"]["ignored"] = True
+            elif Lr is not None:
                 rimg, _ = render_base(dr, X, F, UVt, T_full, cam, W, H)
                 Image.fromarray(rimg).save(workdir / "lm_render_final.png")
                 (Lr,) = detect_landmarks([workdir / "lm_render_final.png"], workdir)
                 if Lr is not None:
-                    res = np.linalg.norm(Lr - Lp, axis=1) / iod(Lp)
-                    report["landmarks"] = dict(residual_median_iod=float(np.median(res)),
+                    n = min(len(Lr), len(Lp))          # the same ids on both sides, finite points only
+                    keep = np.isfinite(Lr[:n]).all(1) & np.isfinite(Lp[:n]).all(1)
+                    Lr_k, Lp_k = Lr[:n][keep], Lp[:n][keep]
+                    res = np.linalg.norm(Lr_k - Lp_k, axis=1) / D
+                if Lr is not None and len(res) >= MIN_LANDMARK_HITS:
+                    report["landmarks"].update(residual_median_iod=float(np.median(res)),
                                                residual_p90_iod=float(np.percentile(res, 90)))
                     (workdir / "landmarks.json").write_text(json.dumps(dict(photo=Lp.tolist(), render=Lr.tolist())))
                     if np.median(res) <= o.lm_max:
                         log(f"landmarks: residual after the camera, median {np.median(res):.3f} IOD -> thin-plate warp")
-                        lm_disp, lm_w = tps_field(Lr, Lp, W, H, dev), face_weight(Lr, W, H)
+                        lm_disp, lm_w = tps_field(Lr_k, Lp_k, W, H, dev), face_weight(Lr_k, W, H)
                     else:
                         log(f"landmarks: residual {np.median(res):.3f} IOD > {o.lm_max}: landmarks ignored")
                         report["landmarks"]["ignored"] = True
+                else:
+                    why = "no face in the final render" if Lr is None else f"{len(res)} finite landmark pairs"
+                    log(f"landmarks: {why}: no residual, no face warp")
+                    report["landmarks"].update(ignored=True, final=why)
             if lm_disp is None:
                 cam, iou = cam0, iou0               # back to the silhouette camera
 
