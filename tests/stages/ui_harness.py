@@ -1,7 +1,7 @@
-"""Helpers of the CPU checks of the web UI (history_check.py, job_check.py, texture_needs_check.py): the whole web UI
-built on temporary folders, its Gradio callbacks called as registered (the functions the server runs on an event),
-job folders written by hand and models replaced by instrumented ones where a check needs to see their parameters.
-No GPU, no network, no weights.
+"""Helpers of the CPU checks of the web UI (history_check.py, job_check.py, texture_needs_check.py,
+export_device_check.py): the whole web UI built on temporary folders, its Gradio callbacks called as registered (the
+functions the server runs on an event), job folders written by hand and models replaced by instrumented ones where a
+check needs to see their parameters. No GPU, no network, no weights.
 
 Import this module before anything of the project: it sets the environment (empty Hugging Face cache, no GPU).
 """

@@ -16,7 +16,8 @@ from __future__ import annotations
 
 import os
 
-from stages.registry import ModelSpec, Option, Requirements, ShapeResult, TextureResult, options_with_defaults
+from stages.registry import (ModelSpec, Option, Requirements, ShapeResult, TextureResult, export_backends,
+                             options_with_defaults)
 
 STATE_FORMAT = "trellis2.shape_slat/v1"
 LEAN_ENCODER = os.environ.get("TRELLIS_LEAN_ENCODER", "1") != "0"   # 0: the original encoder forward (checks)
@@ -276,7 +277,7 @@ class Trellis2Shape:
 def _export_kwargs(params):
     return dict(texture_size=int(params.texture_size), decimation=int(params.faces), normal_map=bool(params.normal_map),
                 remove_hidden=bool(params.remove_hidden), simplifier=params.simplifier,
-                alpha_mask=bool(params.alpha_mask))
+                alpha_mask=bool(params.alpha_mask), **export_backends(params.export_device))
 
 
 def _used(values):

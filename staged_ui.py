@@ -480,8 +480,14 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
             page[sh_from] = GENERATED_NOTE
         if not results["texture"]:
             page.update(texture_settings(results["shape"], registry.default("texture").key, {
-                "simplifier": "auto", "alpha_mask": False, **p, "faces": p.get("decimation"), "steps": steps}, steps))
+                "simplifier": "auto", "alpha_mask": False, **p, "faces": p.get("decimation"), "steps": steps,
+                "export_device": export_device(p)}, steps))
         return {**page, landing: "texture" if results["shape"] else "shape"}
+
+    def export_device(used):
+        """The export device of a saved result: its own setting, else what its export used (the report of Generate,
+        the "info" of a texture saved before the setting existed: always the GPU then)."""
+        return used.get("export_device") or ("cpu" if used.get("texture_fill") == "telea" else "gpu")
 
     def before(job, folder, name):
         """The folder of the result that `folder` was made from, as its meta.json names it."""
@@ -500,8 +506,10 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
         if meta["shape"].get("model") in registry.specs["shape"]:
             page.update(shape_settings(meta["shape"]["model"], params["shape"]))
         if meta["texture"]:
-            steps = params["texture"].get("steps") or (meta["texture"].get("info") or {}).get("steps") or 0
-            page.update(texture_settings(results["shape"], meta["texture"].get("model"), params["texture"], steps))
+            info = meta["texture"].get("info") or {}
+            steps = params["texture"].get("steps") or info.get("steps") or 0
+            p = {**params["texture"], "export_device": export_device({**info, **params["texture"]})}
+            page.update(texture_settings(results["shape"], meta["texture"].get("model"), p, steps))
             # the version shown: the original (no post-process) or a post-process with its own settings
             shown = Path(results["texture_file"]).parent.resolve() if results.get("texture_file") else None
             post = read_meta(shown) if shown and shown != Path(results["texture"]).resolve() else {}
@@ -522,7 +530,7 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
             return {}
         again = way_of(texturers(mesh)[entry], False).key != key
         fields = ((tx_size, "texture_size"), (tx_faces, "faces"), (tx_simpl, "simplifier"), (tx_normal, "normal_map"),
-                  (tx_hidden, "remove_hidden"), (tx_alpha, "alpha_mask"))
+                  (tx_hidden, "remove_hidden"), (tx_alpha, "alpha_mask"), (tx_export, "export_device"))
         return {tx_model: entry, **choose_texturer(mesh, entry, again), tx_applied: [key, steps],
                 tx_seed: p.get("seed", 42), tx_steps: steps,
                 **{widget: p[name] for widget, name in fields if p.get(name) is not None},
@@ -633,13 +641,15 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
         return page
 
     def run_texture(req, key, seed, steps, texture_size, faces, simplifier, normal_map, remove_hidden, alpha_mask,
-                    reproject, landmarks, *opt_values, progress=gr.Progress(track_tqdm=True)):
+                    reproject, landmarks, *rest, progress=gr.Progress(track_tqdm=True)):
+        """`rest`: the values of the texturers' options, then the export device (last: the API keeps its order)."""
         path, shape = of_request(req)
         job = job_of(path)
+        opt_values, device = rest[:len(tex_opts.slots)], rest[len(tex_opts.slots):] or ("gpu",)
         params = TextureParams(seed=int(seed), steps=int(steps) or None, texture_size=int(texture_size),
                                faces=int(faces), simplifier=simplifier, normal_map=bool(normal_map),
                                remove_hidden=bool(remove_hidden), alpha_mask=bool(alpha_mask),
-                               extra=tex_opts.values(key, opt_values))
+                               export_device=device[0] or "gpu", extra=tex_opts.values(key, opt_values))
         try:
             folder = job.run_texture(key, params, shape=shape, progress=lambda f, t: progress(f, desc=t))
         except ValueError as e:
@@ -803,6 +813,9 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
                         tx_again = gr.Checkbox(value=False, interactive=False, label="Encode the mesh again",
                                                info="Instead of continuing from its saved state. Only for a mesh "
                                                     "that the chosen model can texture in both ways")
+                        tx_export = gr.Radio([("GPU (faster)", "gpu"), ("CPU (previous behavior)", "cpu")],
+                                             value="gpu", label="Export: closest-point queries and texture fill",
+                                             info="Same surface; CPU = libigl + cv2 inpainting")
                     with gr.Accordion("Photo reprojection (experimental, off by default)", open=False):
                         tx_reproj = gr.Checkbox(value=False, label="Project the photo onto the front",
                                                 info="Sharper front detail where the shape matches the photo; the "
@@ -904,7 +917,7 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
     window.guard(tx_run, need_texture, [job_path, sh_used, tx_key] + tex_opts.widgets, chain(
         tx_run, start_texture, ([job_path, sh_used], [tx_req, tx_run]),
         run_texture, ([tx_req, tx_key, tx_seed, tx_steps, tx_size, tx_faces, tx_simpl, tx_normal, tx_hidden, tx_alpha,
-                       tx_reproj, tx_lm] + tex_opts.widgets, [tx_result]), tx_view,
+                       tx_reproj, tx_lm] + tex_opts.widgets + [tx_export], [tx_result]), tx_view,
         finish_texture, ([job_path, tx_result], [job_path] + of_texture + textures)), shown)
 
     def opened(event):
@@ -914,7 +927,7 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
 
     restored = list(dict.fromkeys(
         tab + [bg_model, sh_model, sh_applied, sh_seed, sh_random, sh_steps, shape_opts.sheet, tx_model, tx_seed,
-               tx_reproj, tx_lm, landing] + shape_opts.widgets + way + values))
+               tx_reproj, tx_lm, tx_export, landing] + shape_opts.widgets + way + values))
 
     def open_from(event, folder):
         """On `event`, with the tab open: the result (or the job of Generate) in the State `folder`, in its phase."""

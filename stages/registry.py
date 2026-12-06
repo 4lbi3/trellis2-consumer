@@ -152,7 +152,21 @@ class TextureParams:
     remove_hidden: bool = True            # drop the never-visible inner surface before simplifying
     alpha_mask: Optional[bool] = None     # remove transparent backdrops (alphaMode MASK, cutoff 0.1); None = the
                                           # shape model's export_defaults, else off
+    export_device: str = "gpu"            # "gpu" | "cpu": closest-point queries and texture fill of the export
+                                          # (export_backends); "gpu" is what every texturer did before the choice
     extra: dict = field(default_factory=dict)
+
+
+EXPORT_DEVICES = ("gpu", "cpu")
+
+
+def export_backends(device):
+    """engine.export_glb's `bvh` and `texture_fill` for an export device: "gpu" keeps TRELLIS_BVH (the GPU unless
+    cubvh is missing) and fills the texture on the GPU; "cpu" uses libigl and cv2's inpainting (the previous
+    behavior). The normal mode and every texturer pass these, so the choice means the same everywhere."""
+    if device not in EXPORT_DEVICES:
+        raise ValueError(f"export device {device!r}: one of {', '.join(EXPORT_DEVICES)}")
+    return {"bvh": None, "texture_fill": "gpu"} if device == "gpu" else {"bvh": "cpu", "texture_fill": "telea"}
 
 
 @dataclass
