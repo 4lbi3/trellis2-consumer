@@ -493,7 +493,12 @@ def texel_visibility(Pt, covered, cam, Zbuf, W, H):
 
 def solve_poisson(T, P, c, valid_r, valid_d, covered, alpha, beta, iters, log):
     """E = sum a_i |R_i - T_i|^2 + b_i |R_i - P_i|^2 + sum_edges |(R_i - R_j) - g_ij|^2, a = alpha (1-c)^2 + eps,
-    b = beta c, g = c_ij grad(P) + (1 - c_ij) grad(T); T, P [H,W,3], c [H,W], valid_r/valid_d edge masks."""
+    b = beta c, g = c_ij grad(P) + (1 - c_ij) grad(T); T, P [H,W,3], c [H,W], valid_r/valid_d edge masks.
+    Preconditioned conjugate gradient from the confidence blend, stopped at 1e-4 of the initial residual. It returns
+    the blend when that residual is already at rounding level, and stops early if the curvature or the preconditioned
+    residual reaches zero (no 0/0). The result is always finite: P only counts where c > 0 (texels the photo does not
+    see may project to inf/NaN), and a non-finite iterate falls back to the blend."""
+    P = torch.where((c > 0)[..., None] & torch.isfinite(P), P, T)   # same system: P enters only with weight c
     a = (alpha * (1 - c) ** 2 + 1e-3) * covered + (~covered.bool()).float() * 1e3
     b = beta * c
     cr, cd = torch.minimum(c, torch.roll(c, -1, 1)), torch.minimum(c, torch.roll(c, -1, 0))
@@ -507,25 +512,41 @@ def solve_poisson(T, P, c, valid_r, valid_d, covered, alpha, beta, iters, log):
               + valid_d[..., None] * (x - torch.roll(x, -1, 0)) + torch.roll(valid_d, 1, 0)[..., None] * (x - torch.roll(x, 1, 0)))
         return (a + b)[..., None] * x + Lx
 
-    x = (c[..., None] * P + (1 - c[..., None]) * T).clone()
+    x0 = c[..., None] * P + (1 - c[..., None]) * T
+    x = x0.clone()
     r = rhs - A(x)
+    r0 = r.norm()
+    # an initial residual at rounding level (float32 on |rhs|): the blend already solves the system, and the first
+    # step would divide 0 by 0
+    if not bool(r0 > 1e-7 * rhs.norm()):
+        log(f"CG 0 iterations: the blend already solves the system (residual {r0.item():.2e})")
+        return x
+    tol = 1e-4 * r0
     z = r / diag
     p = z.clone()
     rz = (r * z).sum()
-    r0 = r.norm()
-    it = 0
+    it, rn = 0, r0
     for it in range(iters):
         Ap = A(p)
-        al = rz / (p * Ap).sum().clamp(min=1e-20)
+        pAp = (p * Ap).sum()
+        if not bool(pAp > 0):                       # A is positive definite: only p = 0 (or rounding) gets here
+            break
+        al = rz / pAp
         x += al * p
         r -= al * Ap
-        if r.norm() < 1e-4 * r0:
+        rn = r.norm()
+        if rn < tol:
             break
         z = r / diag
         rz2 = (r * z).sum()
+        if not bool(rz2 > 0):
+            break
         p = z + (rz2 / rz) * p
         rz = rz2
-    log(f"CG {it + 1} iterations, residual {(r.norm() / r0).item():.2e}")
+    if not bool(torch.isfinite(x).all()):
+        log(f"CG diverged after {it + 1} iterations: confidence blend kept")
+        return x0
+    log(f"CG {it + 1} iterations, residual {(rn / r0).item():.2e}")
     return x
 
 
@@ -727,6 +748,11 @@ def reproject(glb_in, photo, fg, glb_out, o: Options, workdir, log=print):
     valid_d[-1, :] = 0
     Rb = solve_poisson(T, P, c, valid_r, valid_d, covered.float(), o.alpha, o.beta, o.iters, log)
     Rb = torch.where(covered[..., None], Rb, T)
+    bad = ~torch.isfinite(Rb).all(-1)
+    if bad.any():                                   # never reached with the guards of solve_poisson; kept as a net
+        log(f"blend: {int(bad.sum())} non-finite texels replaced by the generated texture")
+        report["nonfinite_texels"] = int(bad.sum())
+        Rb = torch.where(bad[..., None], T, Rb)
     Rb, _ = dilate_into(Rb, covered, 8)
     out_rgba = tex_rgba.copy()
     out_rgba[..., :3] = (Rb.clamp(0, 1) * 255).round().byte().cpu().numpy()

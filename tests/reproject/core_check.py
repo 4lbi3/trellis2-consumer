@@ -167,7 +167,92 @@ def part_perspective():
           f"visible {vis.tolist()}")
 
 
-PARTS = {"perspective": part_perspective}
+# ----------------------------------------------------------------------------- 2. Poisson solver
+
+def edges(h, w, holes=()):
+    valid_r, valid_d = torch.ones(h, w), torch.ones(h, w)
+    valid_r[:, -1] = 0
+    valid_d[-1, :] = 0
+    for i, j in holes:                      # cut a few edges, as the surface-neighbour test does
+        valid_r[i, j] = 0
+        valid_d[j % h, i % w] = 0
+    return valid_r, valid_d
+
+
+def dense_solution(T, P, c, valid_r, valid_d, covered, alpha, beta):
+    """The minimizer of the energy in solve_poisson's docstring, by a dense solve in float64 (independent of the CG)."""
+    h, w = c.shape
+    n = h * w
+    T, P, c, covered = T.double(), P.double(), c.double(), covered.double()
+    a = ((alpha * (1 - c) ** 2 + 1e-3) * covered + (1 - covered) * 1e3).flatten()
+    b = (beta * c).flatten()
+    M = torch.diag(a + b)
+    rhs = a[:, None] * T.reshape(n, 3) + b[:, None] * P.reshape(n, 3)
+    for (di, dj), valid in (((0, 1), valid_r), ((1, 0), valid_d)):
+        for i in range(h):
+            for j in range(w):
+                if not valid[i, j]:
+                    continue
+                p, q = i * w + j, ((i + di) % h) * w + (j + dj) % w
+                cij = min(c[i, j].item(), c[(i + di) % h, (j + dj) % w].item())
+                g = cij * (P.reshape(n, 3)[p] - P.reshape(n, 3)[q]) + (1 - cij) * (T.reshape(n, 3)[p] - T.reshape(n, 3)[q])
+                M[p, p] += 1
+                M[q, q] += 1
+                M[p, q] -= 1
+                M[q, p] -= 1
+                rhs[p] += g
+                rhs[q] -= g
+    return torch.linalg.solve(M, rhs).reshape(h, w, 3)
+
+
+def part_poisson():
+    log = []
+    # a constant RGB texture with confidence zero: the initial solution already solves the system
+    T = torch.tensor([0.4, 0.5, 0.6]).expand(5, 5, 3).contiguous()
+    P = torch.rand(5, 5, 3)
+    c = torch.zeros(5, 5)
+    valid_r, valid_d = edges(5, 5)
+    R = core.solve_poisson(T, P, c, valid_r, valid_d, torch.ones(5, 5), 1.0, 1.0, 600, log.append)
+    fin = int(torch.isfinite(R).sum())
+    check("poisson: constant texture, confidence zero -> the texture itself", fin == 75 and torch.equal(R, T),
+          f"{fin}/75 finite, max |R - T| {(R - T).abs().nan_to_num(9.0).max().item():.2e}; log {log[-1:]}")
+
+    # a general case must match a dense solve of the same energy (the iteration converges, no NaN)
+    g = torch.Generator().manual_seed(2)
+    h, w = 9, 11
+    T, P = torch.rand(h, w, 3, generator=g), torch.rand(h, w, 3, generator=g)
+    c = torch.rand(h, w, generator=g) * (torch.rand(h, w, generator=g) > 0.4)
+    covered = (torch.rand(h, w, generator=g) > 0.15).float()
+    c = c * covered                         # as in reproject(): no confidence outside the atlas charts
+    valid_r, valid_d = edges(h, w, holes=((2, 3), (5, 7), (7, 1)))
+    valid_r, valid_d = valid_r * covered * covered.roll(-1, 1), valid_d * covered * covered.roll(-1, 0)
+    log = []
+    R = core.solve_poisson(T, P, c, valid_r, valid_d, covered, 1.0, 1.0, 600, log.append)
+    ref = dense_solution(T, P, c, valid_r, valid_d, covered, 1.0, 1.0)
+    err = (R.double() - ref).abs().max().item() if torch.isfinite(R).all() else float("inf")
+    check("poisson: a general case matches the dense solve within 1e-4", err < 1e-4, f"max error {err:.2e}; {log[-1:]}")
+
+    # texels the photo does not see (c = 0) may carry NaN or inf in P: the solution must not change
+    P2 = P.clone()
+    unseen = (c == 0)
+    P2[unseen] = float("nan")
+    P2[unseen.nonzero()[:3].unbind(1)] = float("inf")
+    R2 = core.solve_poisson(T, P2, c, valid_r, valid_d, covered, 1.0, 1.0, 600, lambda s: None)
+    check("poisson: NaN/inf in P where the confidence is zero leave the solution unchanged",
+          torch.isfinite(R2).all().item() and torch.equal(R2, R),
+          f"{int(torch.isfinite(R2).sum())}/{R2.numel()} finite")
+
+    # a texture that is constant up to rounding: the iteration must stop, not divide 0 by 0
+    T = torch.full((6, 6, 3), 0.3) + torch.randn(6, 6, 3, generator=g) * 1e-7
+    valid_r, valid_d = edges(6, 6)
+    R = core.solve_poisson(T, T.clone(), torch.zeros(6, 6), valid_r, valid_d, torch.ones(6, 6), 1.0, 1.0, 600,
+                           lambda s: None)
+    check("poisson: a texture constant up to rounding stays finite and in place",
+          torch.isfinite(R).all().item() and (R - T).abs().max().item() < 1e-5,
+          f"{int(torch.isfinite(R).sum())}/{R.numel()} finite")
+
+
+PARTS = {"perspective": part_perspective, "poisson": part_poisson}
 
 
 def main():
