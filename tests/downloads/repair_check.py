@@ -184,8 +184,10 @@ def start_app():
     def launch(self, *a, **kw):
         raise Launched()
     import gradio
-    real = app.Engine, gradio.Blocks.launch, sys.argv
-    app.Engine, gradio.Blocks.launch = FakeEngine, launch
+    import stages.registry as registry
+    real = app.Engine, gradio.Blocks.launch, sys.argv, registry.gpu_visible
+    # the GPU is hidden from this process (see above); the app is checked as on a machine that has one
+    app.Engine, gradio.Blocks.launch, registry.gpu_visible = FakeEngine, launch, lambda: (True, "")
     sys.argv = ["app.py", "--outputs", str(Path(tmp.name) / "out"), "--staged-outputs", str(Path(tmp.name) / "st"),
                 "--gallery", str(Path(tmp.name) / "out")]
     try:
@@ -194,7 +196,7 @@ def start_app():
     except Launched:
         return built
     finally:
-        app.Engine, gradio.Blocks.launch, sys.argv = real
+        app.Engine, gradio.Blocks.launch, sys.argv, registry.gpu_visible = real
 
 
 # ----------------------------------------------------------------------------- the cases

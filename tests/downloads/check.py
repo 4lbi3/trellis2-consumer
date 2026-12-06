@@ -20,7 +20,9 @@ os.environ.update(HF_HOME=tmp.name, HF_HUB_OFFLINE="1")
 for name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_HUB_CACHE", "TRIPOSG_WEIGHTS"):
     os.environ.pop(name, None)
 os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
-sys.modules.setdefault("torch", types.SimpleNamespace(version=types.SimpleNamespace(hip=None)))
+# a CUDA build that sees its GPU: the registry tells apart the weights to download and a model that cannot start
+GPU = types.SimpleNamespace(is_available=lambda: True)
+sys.modules.setdefault("torch", types.SimpleNamespace(version=types.SimpleNamespace(hip=None, cuda="12.8"), cuda=GPU))
 import download_models
 import model_weights as mw
 from models.pixal3d import weights as pw
@@ -218,7 +220,7 @@ shutil.rmtree(bi._folder())
 from stages.registry import Runtime
 calls, had_engine = [], sys.modules.get("engine")
 sys.modules["engine"] = types.SimpleNamespace(limit_gpu_memory=lambda: calls.append("cap"))
-sys.modules["torch"].cuda = types.SimpleNamespace(init=lambda: calls.append("init"))
+sys.modules["torch"].cuda = types.SimpleNamespace(init=lambda: calls.append("init"), is_available=lambda: True)
 rt = Runtime()
 rt.prepare_gpu(), rt.prepare_gpu()
 assert calls == ["cap", "init"], calls
@@ -226,7 +228,8 @@ rt = Runtime()
 rt.set_engine(object())
 rt.prepare_gpu()
 assert calls == ["cap", "init"], calls
-del sys.modules["engine"], sys.modules["torch"].cuda
+del sys.modules["engine"]
+sys.modules["torch"].cuda = GPU
 if had_engine is not None:
     sys.modules["engine"] = had_engine
 print("offline PASS")
