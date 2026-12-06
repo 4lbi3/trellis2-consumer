@@ -29,7 +29,7 @@ def weights_dir():
     """The weights folder, or None when it is not there (no network access)."""
     local = os.environ.get(ENV)
     if local:
-        return local if _complete(local) else None
+        return local if _complete(local, deep=True) else None
     try:
         from huggingface_hub import snapshot_download
         path = snapshot_download(REPO, revision=REV, local_files_only=True)
@@ -38,8 +38,29 @@ def weights_dir():
     return path if _complete(path) else None
 
 
-def _complete(path):
-    return all(os.path.isfile(os.path.join(path, f)) for f in FILES)
+def _complete(path, deep=False):
+    """All the files are there. `deep` (a local TRIPOSG_WEIGHTS folder, which nothing else verified) also reads the header
+    of each .safetensors file, a few hundred KB, and compares the sizes it declares with the file's: a truncated copy is
+    reported as missing. Not applied to the Hugging Face snapshot, whose downloader checks sizes itself."""
+    if not all(os.path.isfile(os.path.join(path, f)) for f in FILES):
+        return False
+    return not deep or all(_header_ok(os.path.join(path, f)) for f in FILES if f.endswith(".safetensors"))
+
+
+_checked = {}      # (path, size, mtime_ns) -> True: a file that passed is not read again while it is unchanged
+
+
+def _header_ok(path):
+    from .stfile import BadSafetensors, read_header
+    st = os.stat(path)
+    key = (path, st.st_size, st.st_mtime_ns)
+    if key not in _checked:
+        try:
+            read_header(path, st.st_size)
+        except (BadSafetensors, OSError):
+            return False
+        _checked[key] = True
+    return True
 
 
 class TripoSGGenerator:
@@ -98,7 +119,7 @@ def _available():
         why.append(f"missing Python packages: run setup.sh (setup.ps1 on Windows) again, or "
                    f"uv pip install -p \"{sys.executable}\" --no-deps {' '.join(missing)}")
     if os.environ.get(ENV) and weights_dir() is None:     # a download would not help: the variable wins over it
-        why.append(f"{ENV} names a folder without the TripoSG weights")
+        why.append(f"{ENV} names a folder without the TripoSG weights (missing or truncated files)")
     return not why, "; ".join(why)
 
 

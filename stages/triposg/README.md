@@ -11,7 +11,9 @@ listed when its packages (scikit-image, tifffile, lazy-loader, in `requirements-
 command downloads first if they are missing; DINOv3 is gated and needs an account that accepted its license), or a
 folder with the same layout named by `TRIPOSG_WEIGHTS` (e.g. the reduced fp16 set of
 `tests/triposg/laptop/make_laptop_weights.py`, 3.7 GB: every tensor in it equals the fp32 one cast to fp16, compared
-tensor by tensor; meshes from the two sets were not compared). Shape only: texture it with `trellis2_mesh`.
+tensor by tensor; meshes from the two sets were not compared). For such a folder the listing also reads the header of
+each `.safetensors` file and compares the sizes it declares with the file's, so a truncated copy is reported as missing;
+the loader does the same per tensor and refuses a damaged file, naming it and the tensor. Shape only: texture it with `trellis2_mesh`.
 
 ```bash
 python -m stages.cli shape triposg JOB --seed 42 [--opt guidance=7.0]
