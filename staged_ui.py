@@ -19,7 +19,7 @@ from PIL import Image
 
 from downloads_ui import Menu, refresh
 from engine import MESHOPT_MAX_FACES, InputImageError
-from stages.artifacts import Job, read_meta, shape_preview, thumbnail
+from stages.artifacts import Job, read_meta, shape_preview, texture_models, thumbnail
 from stages.registry import ShapeParams, TextureParams
 
 MAX_SEED = 2**31 - 1
@@ -295,7 +295,7 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
         return ways["mesh"] if "mesh" in ways and (again or "state" not in ways) else ways["state"]
 
     def texturer_menu(folder):
-        return Menu(window.models, [(entry, entry, [("texture", way_of(ways, False).key)])
+        return Menu(window.models, [(entry, entry, texture_models(registry, way_of(ways, False).key, folder))
                                     for entry, ways in texturers(folder).items()])
 
     def texturer_labels(folder):
@@ -558,7 +558,7 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
         spec, fmt = registry.get("texture", key), read_meta(shape).get("state_format")
         if not spec.accepts_external_mesh and fmt not in spec.accepts_states:
             raise gr.Error(f"{spec.label} needs a shape made by its own model; choose another model for this one.")
-        return [("texture", key)], {key: tex_opts.values(key, opt_values)}
+        return texture_models(registry, key, shape), {key: tex_opts.values(key, opt_values)}
 
     def start_background(path, image):
         path = ensure_job(path, image)

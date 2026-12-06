@@ -144,6 +144,18 @@ def thumbnail(folder):
         return None
 
 
+def texture_models(registry, key, shape):
+    """The models whose weights the texturer `key` reads on the mesh `shape`, as [(stage, key), ...]: itself, and the
+    model that made the shape when the texturer continues from the shape's saved state (ModelSpec.accepts_states): it
+    runs that model's pipeline again. TRELLIS.2's native texturer loads the shape's own pipeline, 512, 1024 or
+    1024_cascade, whichever other pipeline is complete on the disk."""
+    meta = read_meta(shape) if shape else {}
+    made = meta.get("model")
+    if meta.get("state_format") in registry.get("texture", key).accepts_states and made in registry.specs["shape"]:
+        return [("texture", key), ("shape", made)]
+    return [("texture", key)]
+
+
 def load_mesh(path):
     import trimesh
     mesh = trimesh.load(str(path), force="mesh", process=False)
@@ -284,6 +296,10 @@ class Job:
         if state is None and not spec.accepts_external_mesh:
             raise ValueError(f"{spec.label} needs a shape made by a generator with state "
                              f"{', '.join(spec.accepts_states)}; this shape has none")
+        for stage, made in texture_models(self.registry, key, shape)[1:] if state is not None else []:
+            ok, why = self.registry.get(stage, made).check()      # before anything is loaded
+            if not ok:
+                raise RuntimeError(f"{spec.label} continues a shape of {self.registry.get(stage, made).label}: {why}")
         if params.alpha_mask is None:
             params = dataclasses.replace(params, alpha_mask=self.export_default(shape, "alpha_mask", False))
         folder = _free(self.root / "texture" / key)

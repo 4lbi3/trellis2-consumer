@@ -79,7 +79,9 @@ class ModelSpec:
     default: bool = False                 # the stage's default model (exactly one per stage)
     # shape generators: the format tag of the state they return (None = mesh only)
     state_format: Optional[str] = None
-    # texturers: state formats they can use, and whether they texture a mesh without state (external mesh)
+    # texturers: state formats they can use, and whether they texture a mesh without state (external mesh). Continuing
+    # a state runs the shape model's pipeline again: such a run also needs the weights of the model that made the shape
+    # (artifacts.texture_models)
     accepts_states: tuple = ()
     accepts_external_mesh: bool = True
     # shape generators: defaults of the common export options for their shapes, e.g. {"alpha_mask": True} for a
