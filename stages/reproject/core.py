@@ -138,11 +138,77 @@ def to_clip(x, y, Z, W, H):
     return torch.stack([x / W * 2 - 1, y / H * 2 - 1, zn, torch.ones_like(zn)], 1)[None]
 
 
+def clip_near(X, F, Z):
+    """Clip the faces at the camera's near plane Z = NEAR. Faces wholly in front are kept, faces wholly behind are
+    dropped, a face crossing the plane becomes one or two triangles. Returns the points of the new triangles as
+    barycentrics of their original face, B [T, 3, 3] (triangle, corner, original vertex slot), and the original face
+    of each, or None when no face reaches behind the plane."""
+    Fl = F.long()
+    front = Z[Fl] >= NEAR                                   # [F, 3]
+    n_in = front.sum(1)
+    if bool((n_in == 3).all()):
+        return None
+    dev = X.device
+    eye = torch.eye(3, dtype=X.dtype, device=dev)
+    whole = torch.nonzero(n_in == 3).squeeze(1)
+    Bs, fids = [eye.expand(len(whole), 3, 3)], [whole]
+    for k_in in (1, 2):
+        ids = torch.nonzero(n_in == k_in).squeeze(1)
+        if not len(ids):
+            continue
+        # rotate the corners (winding kept) so that the vertex alone on its side comes first
+        odd = front[ids] if k_in == 1 else ~front[ids]
+        k = odd.float().argmax(1)
+        slot = (k[:, None] + torch.arange(3, device=dev)) % 3   # [n, 3] original slots in the rotated order
+        Zs = Z[Fl[ids]].gather(1, slot)
+        e = eye[slot]                                           # [n, 3 corners, 3 slots]
+
+        def cut(i, j):   # the point at Z = NEAR on the edge from corner i to corner j
+            t = ((Zs[:, i] - NEAR) / (Zs[:, i] - Zs[:, j]))[:, None]
+            return e[:, i] * (1 - t) + e[:, j] * t
+        if k_in == 1:    # corner 0 in front: one triangle
+            Bs.append(torch.stack([e[:, 0], cut(0, 1), cut(0, 2)], 1))
+            fids.append(ids)
+        else:            # corner 0 behind: the quad 1, 2, (2-0), (1-0) as two triangles
+            c20, c10 = cut(2, 0), cut(1, 0)
+            Bs += [torch.stack([e[:, 1], e[:, 2], c20], 1), torch.stack([e[:, 1], c20, c10], 1)]
+            fids += [ids, ids]
+    return torch.cat(Bs), torch.cat(fids)
+
+
 def raster(dr, X, F, cam, W, H, rw, rh):
-    """Rasterize at (rh, rw) a camera defined for an image of size (W, H)."""
+    """Rasterize at (rh, rw) a camera defined for an image of size (W, H). Same layout as nvdiffrast's output,
+    (u, v, z_ndc, face id + 1), with the faces clipped at the near plane and (u, v) the perspective-correct
+    barycentrics of the original face F, so that u * X0 + v * X1 + (1 - u - v) * X2 is the 3-D point seen by the
+    pixel center. The rasterizer is given pre-divided positions (w = 1), so its own barycentrics are affine in
+    screen space with every backend (the fork's shim or nvdiffrast), and corrected here."""
     x, y, Z = project(X, cam, W, H)
-    rast, _ = dr.rasterize(None, to_clip(x, y, Z, W, H).contiguous(), F, (rh, rw))
-    return rast[0]
+    clipped = clip_near(X, F, Z)
+    if clipped is None:
+        Fr, fmap, B = F, None, None
+    else:
+        B, fmap = clipped
+        Xn = (B @ X[F.long()[fmap]]).reshape(-1, 3)             # [T * 3, 3] corners of the clipped triangles
+        x, y, Z = project(Xn, cam, W, H)
+        Z = Z.clamp(min=NEAR)                                   # the cut points sit on the plane up to rounding
+        Fr = torch.arange(len(Xn), dtype=torch.int32, device=X.device).view(-1, 3)
+    rast, _ = dr.rasterize(None, to_clip(x, y, Z, W, H).contiguous(), Fr.int().contiguous(), (rh, rw))
+    rast = rast[0]
+    hit = rast[..., 3] > 0
+    if not bool(hit.any()):
+        return rast
+    r = rast[hit]
+    fid = r[:, 3].long() - 1
+    Zc = Z[Fr.long()[fid]].to(r.dtype)                         # [n, 3] depth of the corners
+    s = torch.stack([r[:, 0], r[:, 1], 1 - r[:, 0] - r[:, 1]], 1)
+    lam = s / Zc
+    lam = lam / lam.sum(1, keepdim=True)                        # perspective-correct barycentrics of the triangle
+    if B is not None:
+        lam = (lam[:, :, None] * B[fid].to(r.dtype)).sum(1)    # -> barycentrics of the original face
+        fid = fmap[fid]
+    out = rast.clone()
+    out[hit] = torch.stack([lam[:, 0], lam[:, 1], r[:, 2], (fid + 1).to(r.dtype)], 1)
+    return out
 
 
 def bandpass(g, sigma):
@@ -311,18 +377,59 @@ def unproject(X, F, rast, pts):
     return u * X[t[:, 0]] + v * X[t[:, 1]] + (1 - u - v) * X[t[:, 2]], ok.cpu().numpy()
 
 
-def iod(L):   # inter-ocular distance (MediaPipe outer eye corners 33, 263)
-    return float(np.linalg.norm(L[33] - L[263])) + 1e-6
+EYES = (33, 263)        # MediaPipe outer eye corners: their distance is the landmark unit
+MIN_LANDMARK_HITS = 16  # fewer render landmarks on the mesh than this: no camera refit
 
 
-def landmark_refit(dr, X, F, cam, P3, Lp, fg, W, H, log):
-    """Camera search (fov included) on the landmark reprojection error, kept honest by the silhouette IoU."""
+def iod(L):
+    """Inter-ocular distance of a landmark array indexed by MediaPipe id, or None when an eye corner is missing (array
+    too short, non-finite point) or the two coincide."""
+    if L is None or len(L) <= max(EYES):
+        return None
+    a, b = np.asarray(L[EYES[0]], np.float64), np.asarray(L[EYES[1]], np.float64)
+    if not (np.isfinite(a).all() and np.isfinite(b).all()):
+        return None
+    d = float(np.linalg.norm(a - b))
+    return d if d > 1e-6 else None
+
+
+def refit_with_landmarks(dr, X, F, cam, rast, Lr, Lp, fg, W, H, log):
+    """Lr: landmarks found on the render made with `cam` (rast its raster), Lp: on the photo, both indexed by
+    MediaPipe id. The render's points that hit the mesh are lifted to 3-D and the camera is refit on them, paired
+    with the photo's points of the same ids, the error measured in the photo's inter-ocular distance.
+    -> (camera, median error, IoU, info); info["refit"] is "done", or "skipped" with the reason (the camera then
+    unchanged, median error and IoU None)."""
+    n = min(len(Lr), len(Lp))
+    ids = np.arange(n)
+    D = iod(Lp)
+    reason = None
+    if D is None:
+        reason = f"an eye corner ({EYES[0]} or {EYES[1]}) is missing from the photo's landmarks"
+    else:
+        finite = np.isfinite(Lr[:n]).all(1) & np.isfinite(Lp[:n]).all(1)
+        P3, ok = unproject(X, F, rast, np.where(finite[:, None], Lr[:n], -1.0))
+        ok = ok & finite
+        ids = ids[ok]
+        if len(ids) < MIN_LANDMARK_HITS:
+            reason = f"{len(ids)} render landmarks on the mesh (< {MIN_LANDMARK_HITS})"
+    info = dict(hits=int(len(ids)), iod_px=D)
+    if reason is not None:
+        log(f"landmarks: camera refit skipped: {reason}")
+        return cam, None, None, dict(info, refit="skipped", reason=reason)
+    sel = torch.from_numpy(ids).to(X.device)
+    cam, med, iou = landmark_refit(dr, X, F, cam, P3[sel], Lp[ids], D, fg, W, H, log)
+    return cam, med, iou, dict(info, refit="done")
+
+
+def landmark_refit(dr, X, F, cam, P3, Lp, D, fg, W, H, log):
+    """Camera search (fov included) on the landmark reprojection error, kept honest by the silhouette IoU.
+    P3 [n,3] and Lp [n,2] are the same landmarks (3-D on the mesh, 2-D on the photo); D the photo's inter-ocular
+    distance (pixels), the unit of the error."""
     dev = X.device
     s = 256 / max(W, H)
     rw, rh = max(8, int(round(W * s))), max(8, int(round(H * s)))
     tgt = torch.from_numpy(cv2.resize(fg.astype(np.uint8), (rw, rh), interpolation=cv2.INTER_AREA) > 0).to(dev)
     Lpt = torch.from_numpy(Lp).to(dev)
-    D = iod(Lp)
 
     def score(c):
         x, y, Z = project(P3, c, W, H)
@@ -410,11 +517,29 @@ def face_weight(L, W, H, margin_frac=0.25):
     return np.clip(1 - d / (margin_frac * size + 1), 0, 1).astype(np.float32)
 
 
+def texel_visibility(Pt, covered, cam, Zbuf, W, H):
+    """Texel 3-D points Pt [TH,TW,3] -> photo pixel x, y, depth and the texels the photo sees: covered, in front of
+    the near plane (a point behind the camera projects mirrored into the image), inside the image and not behind the
+    depth buffer Zbuf [H,W]."""
+    TH, TW = Pt.shape[:2]
+    xs, ys, Zt = project(Pt.reshape(-1, 3), cam, W, H)
+    xs, ys, Zt = xs.view(TH, TW), ys.view(TH, TW), Zt.view(TH, TW)
+    inimg = (Zt >= NEAR) & (xs >= 0) & (xs <= W - 1) & (ys >= 0) & (ys <= H - 1) & covered
+    xi = torch.where(inimg, xs, torch.zeros_like(xs)).round().long().clamp(0, W - 1)
+    yi = torch.where(inimg, ys, torch.zeros_like(ys)).round().long().clamp(0, H - 1)
+    return xs, ys, Zt, inimg & (Zt - Zbuf[yi, xi] < 0.01)
+
+
 # ----------------------------------------------------------------------------- blend
 
 def solve_poisson(T, P, c, valid_r, valid_d, covered, alpha, beta, iters, log):
     """E = sum a_i |R_i - T_i|^2 + b_i |R_i - P_i|^2 + sum_edges |(R_i - R_j) - g_ij|^2, a = alpha (1-c)^2 + eps,
-    b = beta c, g = c_ij grad(P) + (1 - c_ij) grad(T); T, P [H,W,3], c [H,W], valid_r/valid_d edge masks."""
+    b = beta c, g = c_ij grad(P) + (1 - c_ij) grad(T); T, P [H,W,3], c [H,W], valid_r/valid_d edge masks.
+    Preconditioned conjugate gradient from the confidence blend, stopped at 1e-4 of the initial residual. It returns
+    the blend when that residual is already at rounding level, and stops early if the curvature or the preconditioned
+    residual reaches zero (no 0/0). The result is always finite: P only counts where c > 0 (texels the photo does not
+    see may project to inf/NaN), and a non-finite iterate falls back to the blend."""
+    P = torch.where((c > 0)[..., None] & torch.isfinite(P), P, T)   # same system: P enters only with weight c
     a = (alpha * (1 - c) ** 2 + 1e-3) * covered + (~covered.bool()).float() * 1e3
     b = beta * c
     cr, cd = torch.minimum(c, torch.roll(c, -1, 1)), torch.minimum(c, torch.roll(c, -1, 0))
@@ -428,25 +553,41 @@ def solve_poisson(T, P, c, valid_r, valid_d, covered, alpha, beta, iters, log):
               + valid_d[..., None] * (x - torch.roll(x, -1, 0)) + torch.roll(valid_d, 1, 0)[..., None] * (x - torch.roll(x, 1, 0)))
         return (a + b)[..., None] * x + Lx
 
-    x = (c[..., None] * P + (1 - c[..., None]) * T).clone()
+    x0 = c[..., None] * P + (1 - c[..., None]) * T
+    x = x0.clone()
     r = rhs - A(x)
+    r0 = r.norm()
+    # an initial residual at rounding level (float32 on |rhs|): the blend already solves the system, and the first
+    # step would divide 0 by 0
+    if not bool(r0 > 1e-7 * rhs.norm()):
+        log(f"CG 0 iterations: the blend already solves the system (residual {r0.item():.2e})")
+        return x
+    tol = 1e-4 * r0
     z = r / diag
     p = z.clone()
     rz = (r * z).sum()
-    r0 = r.norm()
-    it = 0
+    it, rn = 0, r0
     for it in range(iters):
         Ap = A(p)
-        al = rz / (p * Ap).sum().clamp(min=1e-20)
+        pAp = (p * Ap).sum()
+        if not bool(pAp > 0):                       # A is positive definite: only p = 0 (or rounding) gets here
+            break
+        al = rz / pAp
         x += al * p
         r -= al * Ap
-        if r.norm() < 1e-4 * r0:
+        rn = r.norm()
+        if rn < tol:
             break
         z = r / diag
         rz2 = (r * z).sum()
+        if not bool(rz2 > 0):
+            break
         p = z + (rz2 / rz) * p
         rz = rz2
-    log(f"CG {it + 1} iterations, residual {(r.norm() / r0).item():.2e}")
+    if not bool(torch.isfinite(x).all()):
+        log(f"CG diverged after {it + 1} iterations: confidence blend kept")
+        return x0
+    log(f"CG {it + 1} iterations, residual {(rn / r0).item():.2e}")
     return x
 
 
@@ -535,23 +676,38 @@ def reproject(glb_in, photo, fg, glb_out, o: Options, workdir, log=print):
                     log(f"landmarks: no face in the render (pass {it})")
                     report["landmarks"]["render"] = "no face"
                     break
-                P3, okp = unproject(X, F, rast_l, Lr)
-                cam, med, iou = landmark_refit(dr, X, F, cam, P3[torch.from_numpy(okp).to(dev)], Lp[okp], fg, W, H, log)
-            if Lr is not None:
+                cam, med, iou_l, info = refit_with_landmarks(dr, X, F, cam, rast_l, Lr, Lp, fg, W, H, log)
+                report["landmarks"][f"refit_pass{it}"] = info
+                if info["refit"] != "done":
+                    break                           # camera unchanged; the residual below still decides the warp
+                iou = iou_l
+            D = iod(Lp)
+            if Lr is not None and D is None:
+                log("landmarks: an eye corner is missing from the photo's landmarks: no residual, no face warp")
+                report["landmarks"]["ignored"] = True
+            elif Lr is not None:
                 rimg, _ = render_base(dr, X, F, UVt, T_full, cam, W, H)
                 Image.fromarray(rimg).save(workdir / "lm_render_final.png")
                 (Lr,) = detect_landmarks([workdir / "lm_render_final.png"], workdir)
                 if Lr is not None:
-                    res = np.linalg.norm(Lr - Lp, axis=1) / iod(Lp)
-                    report["landmarks"] = dict(residual_median_iod=float(np.median(res)),
+                    n = min(len(Lr), len(Lp))          # the same ids on both sides, finite points only
+                    keep = np.isfinite(Lr[:n]).all(1) & np.isfinite(Lp[:n]).all(1)
+                    Lr_k, Lp_k = Lr[:n][keep], Lp[:n][keep]
+                    res = np.linalg.norm(Lr_k - Lp_k, axis=1) / D
+                if Lr is not None and len(res) >= MIN_LANDMARK_HITS:
+                    report["landmarks"].update(residual_median_iod=float(np.median(res)),
                                                residual_p90_iod=float(np.percentile(res, 90)))
                     (workdir / "landmarks.json").write_text(json.dumps(dict(photo=Lp.tolist(), render=Lr.tolist())))
                     if np.median(res) <= o.lm_max:
                         log(f"landmarks: residual after the camera, median {np.median(res):.3f} IOD -> thin-plate warp")
-                        lm_disp, lm_w = tps_field(Lr, Lp, W, H, dev), face_weight(Lr, W, H)
+                        lm_disp, lm_w = tps_field(Lr_k, Lp_k, W, H, dev), face_weight(Lr_k, W, H)
                     else:
                         log(f"landmarks: residual {np.median(res):.3f} IOD > {o.lm_max}: landmarks ignored")
                         report["landmarks"]["ignored"] = True
+                else:
+                    why = "no face in the final render" if Lr is None else f"{len(res)} finite landmark pairs"
+                    log(f"landmarks: {why}: no residual, no face warp")
+                    report["landmarks"].update(ignored=True, final=why)
             if lm_disp is None:
                 cam, iou = cam0, iou0               # back to the silhouette camera
 
@@ -581,11 +737,7 @@ def reproject(glb_in, photo, fg, glb_out, o: Options, workdir, log=print):
     rast_img = raster(dr, X, F, cam, W, H, W, H)
     zbuf_ndc, hit = rast_img[..., 2], rast_img[..., 3] > 0
     Zbuf = torch.where(hit, 2 * NEAR / (1 - zbuf_ndc).clamp(min=1e-6), torch.full_like(zbuf_ndc, 1e9))
-    xs, ys, Zt = project(Pt.reshape(-1, 3), cam, W, H)
-    xs, ys, Zt = xs.view(TH, TW), ys.view(TH, TW), Zt.view(TH, TW)
-    inimg = (xs >= 0) & (xs <= W - 1) & (ys >= 0) & (ys <= H - 1) & covered
-    xi, yi = xs.round().long().clamp(0, W - 1), ys.round().long().clamp(0, H - 1)
-    vis = inimg & (Zt - Zbuf[yi, xi] < 0.01)
+    xs, ys, Zt, vis = texel_visibility(Pt, covered, cam, Zbuf, W, H)
     R = torch.tensor(rot(cam["yaw"], cam["pitch"], cam["roll"]), dtype=X.dtype, device=dev)
     C = R.T @ torch.tensor([0, 0, cam["dist"]], dtype=X.dtype, device=dev)   # camera center, object coordinates
     ndv = (Nt * Fn.normalize(C - Pt, dim=-1)).sum(-1)
@@ -652,6 +804,11 @@ def reproject(glb_in, photo, fg, glb_out, o: Options, workdir, log=print):
     valid_d[-1, :] = 0
     Rb = solve_poisson(T, P, c, valid_r, valid_d, covered.float(), o.alpha, o.beta, o.iters, log)
     Rb = torch.where(covered[..., None], Rb, T)
+    bad = ~torch.isfinite(Rb).all(-1)
+    if bad.any():                                   # never reached with the guards of solve_poisson; kept as a net
+        log(f"blend: {int(bad.sum())} non-finite texels replaced by the generated texture")
+        report["nonfinite_texels"] = int(bad.sum())
+        Rb = torch.where(bad[..., None], T, Rb)
     Rb, _ = dilate_into(Rb, covered, 8)
     out_rgba = tex_rgba.copy()
     out_rgba[..., :3] = (Rb.clamp(0, 1) * 255).round().byte().cpu().numpy()
