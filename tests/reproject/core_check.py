@@ -1,0 +1,186 @@
+"""Photo reprojection (stages/reproject/core.py), synthetic cases on the CPU (review 05/12, C1).
+
+python tests/reproject/core_check.py [--part perspective|poisson|landmarks ...]
+
+1. perspective: the camera rasterizer must give perspective-correct barycentrics and clip at the near plane.
+   - round trip: every pixel center covered by an oblique triangle (depth 0.8 to 3.4), lifted to 3-D with the
+     rasterizer's barycentrics (unproject) and projected again, must come back to its center (1e-3 px);
+   - a triangle entirely behind the camera must not appear, the face in front of it must keep every pixel;
+   - a triangle crossing the near plane must cover exactly the pixels whose ray meets it at depth >= NEAR (ray
+     casting; pixels within 1e-4 of an edge are not counted), and its round trip must hold too;
+   - a texel behind the camera that projects inside the image must not count as seen by the photo.
+   Control: screen-space (affine) barycentrics on the same triangle must miss the round trip, or the test proves
+   nothing.
+The rasterizer is the fork's pure-PyTorch nvdiffrast shim (the one the reprojection uses). No GPU is used. Prints
+PASS or FAIL per check; exit status 0 when every check passes.
+"""
+import argparse
+import os
+import sys
+from pathlib import Path
+
+for _var in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
+    os.environ[_var] = ""
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "shims"))
+sys.path.insert(0, str(ROOT))
+
+import numpy as np  # noqa: E402
+import torch  # noqa: E402
+
+import nvdiffrast.torch as dr  # noqa: E402
+from stages.reproject import core  # noqa: E402
+
+FAILED = []
+
+
+def check(name, ok, detail=""):
+    print(f"{'PASS' if ok else 'FAIL'}  {name}" + (f"  ({detail})" if detail else ""))
+    if not ok:
+        FAILED.append(name)
+
+
+# ----------------------------------------------------------------------------- 1. perspective and near plane
+
+W = H = 64
+CAM = dict(yaw=0.25, pitch=-0.15, roll=0.05, dist=2.0, cx=0.0, cy=0.0, fov=45.0)
+
+
+def to_object(cam, Zc):
+    """Camera-space depth Z along the ray of each pixel center -> object coordinates [H, W, 3] (float64)."""
+    f = 0.5 * H / np.tan(np.radians(cam["fov"]) / 2)
+    px, py = np.meshgrid(np.arange(W) + 0.5, np.arange(H) + 0.5)
+    a = (px - W / 2 - cam["cx"] * W) / f
+    b = -(py - H / 2 - cam["cy"] * H) / f
+    R = core.rot(cam["yaw"], cam["pitch"], cam["roll"])
+    origin = R.T @ np.array([0.0, 0.0, cam["dist"]])
+    d = np.stack([a, b, -np.ones_like(a)], -1) @ R            # R^T (a, b, -1) per pixel
+    return origin, d                                            # X(Z) = origin + Z d
+
+
+def ray_cast(tri, cam):
+    """Ground truth: per pixel center, does the ray meet the triangle at depth >= NEAR, and how far from an edge."""
+    origin, d = to_object(cam, None)
+    A, B, C = tri
+    n = np.cross(B - A, C - A)
+    den = d @ n
+    Z = (n @ (A - origin)) / np.where(np.abs(den) > 1e-12, den, np.nan)
+    P = origin + Z[..., None] * d
+    # barycentrics of P in the triangle
+    v0, v1, v2 = B - A, C - A, P - A
+    d00, d01, d11 = v0 @ v0, v0 @ v1, v1 @ v1
+    d20, d21 = v2 @ v0, v2 @ v1
+    den2 = d00 * d11 - d01 * d01
+    l1 = (d11 * d20 - d01 * d21) / den2
+    l2 = (d00 * d21 - d01 * d20) / den2
+    lam = np.stack([1 - l1 - l2, l1, l2], -1)
+    inside = (lam.min(-1) >= 0) & (Z >= core.NEAR)
+    margin = np.minimum(np.abs(lam).min(-1), np.abs(Z - core.NEAR))
+    return inside, margin
+
+
+def round_trip(X, F, rast, cam):
+    """Pixel centers covered by the raster -> unproject -> project; the error in pixels per covered pixel."""
+    hit = rast[..., 3] > 0
+    rows, cols = torch.nonzero(hit, as_tuple=True)
+    pts = np.stack([cols.numpy() + 0.5, rows.numpy() + 0.5], 1).astype(np.float64)
+    P3, ok = core.unproject(X, F, rast, pts)
+    x, y, Z = core.project(P3, cam, W, H)
+    err = np.hypot(x.numpy() - pts[:, 0], y.numpy() - pts[:, 1])
+    return pts, err, ok
+
+
+def part_perspective():
+    # oblique triangle: depth 0.8 to 3.4 from the camera (yaw/pitch/roll not zero)
+    R = core.rot(CAM["yaw"], CAM["pitch"], CAM["roll"])
+
+    def at(xc, yc, Z):            # camera-space point at depth Z -> object coordinates
+        return R.T @ np.array([xc, yc, CAM["dist"] - Z])
+    tri = np.stack([at(-0.30, -0.35, 0.8), at(1.6, -0.9, 3.4), at(-0.7, 1.3, 2.6)])
+    X = torch.from_numpy(tri).double()
+    F = torch.tensor([[0, 1, 2]], dtype=torch.int32)
+    rast = core.raster(dr, X, F, CAM, W, H, W, H)
+    pts, err, ok = round_trip(X, F, rast, CAM)
+    i = int(np.argmin(np.abs(pts - 20.5).sum(1)))
+    xr, yr, _ = core.project(core.unproject(X, F, rast, pts[i:i + 1])[0], CAM, W, H)
+    check("perspective: round trip of every covered pixel center within 1e-3 px", ok.all() and err.max() < 1e-3,
+          f"{len(pts)} pixels, max error {err.max():.4f} px, mean {err.mean():.4f} px; "
+          f"pixel (20.5, 20.5) -> ({xr.item():.3f}, {yr.item():.3f})")
+    # control: affine (screen-space) barycentrics of the same triangle must fail the round trip
+    x, y, Z = core.project(X, CAM, W, H)
+    affine, _ = dr.rasterize(None, core.to_clip(x, y, Z, W, H).contiguous(), F, (H, W))
+    _, err_aff, _ = round_trip(X, F, affine[0], CAM)
+    check("perspective control: affine barycentrics miss the round trip", err_aff.max() > 0.5,
+          f"max error {err_aff.max():.2f} px")
+
+    # a face entirely behind the camera (depth -0.4 to -1.2) and a face in front of it (depth 1.5)
+    front = np.stack([at(-2, -2, 1.5), at(2, -2, 1.5), at(2, 2, 1.5), at(-2, 2, 1.5)])
+    back = np.stack([at(-0.3, -0.3, -0.4), at(0.6, -0.2, -1.2), at(-0.2, 0.5, -0.8)])
+    X = torch.from_numpy(np.concatenate([front, back])).double()
+    F = torch.tensor([[0, 1, 2], [0, 2, 3], [4, 5, 6]], dtype=torch.int32)
+    fid = core.raster(dr, X, F, CAM, W, H, W, H)[..., 3].long()
+    check("near plane: a face behind the camera does not appear", (fid == 3).sum().item() == 0 and (fid > 0).all(),
+          f"{(fid == 3).sum().item()} pixels of the face behind, {(fid == 0).sum().item()} pixels empty")
+
+    # triangles crossing the near plane: one vertex behind the camera, then two
+    for label, tri in (("one vertex behind", np.stack([at(-0.2, -0.1, -0.6), at(0.9, -0.7, 2.0), at(-0.8, 0.9, 1.6)])),
+                       ("two vertices behind", np.stack([at(0.3, -0.4, -0.5), at(-0.05, -0.02, 0.4),
+                                                         at(-0.6, 0.7, -0.9)]))):
+        X = torch.from_numpy(tri).double()
+        F = torch.tensor([[0, 1, 2]], dtype=torch.int32)
+        rast = core.raster(dr, X, F, CAM, W, H, W, H)
+        gt, margin = ray_cast(tri, CAM)
+        got = (rast[..., 3] > 0).numpy()
+        wrong = (got != gt) & (margin > 1e-4)
+        check(f"near plane ({label}): the triangle covers exactly the pixels it reaches at depth >= NEAR",
+              wrong.sum() == 0 and gt.sum() > 100,
+              f"{gt.sum()} pixels expected, {got.sum()} rasterized, {wrong.sum()} wrong away from the edges")
+        pts, err, ok = round_trip(X, F, rast, CAM)
+        check(f"near plane ({label}): round trip within 1e-3 px", ok.all() and len(err) and err.max() < 1e-3,
+              f"{len(pts)} pixels, max error {err.max() if len(err) else float('nan'):.4f} px")
+
+    # nothing crosses the near plane: coverage, face ids and depth as the plain rasterizer gives them
+    g = torch.Generator().manual_seed(1)
+    X = (torch.rand(300, 3, generator=g, dtype=torch.float64) - 0.5) * 1.2
+    F = torch.randint(0, 300, (400, 3), generator=g, dtype=torch.int32)
+    x, y, Z = core.project(X, CAM, W, H)
+    plain, _ = dr.rasterize(None, core.to_clip(x, y, Z, W, H).contiguous(), F, (H, W))
+    new = core.raster(dr, X, F, CAM, W, H, W, H)
+    same = torch.equal(new[..., 2:], plain[0, ..., 2:])
+    check("in front of the near plane: coverage, face ids and depth unchanged (bitwise)", same,
+          f"{(plain[0, ..., 3] > 0).sum().item()} pixels covered")
+
+    # a texel behind the camera, projecting inside the image where the depth buffer is empty
+    Pt = torch.from_numpy(np.stack([at(0.1, 0.05, -0.5), at(0.1, 0.05, 1.0)])).double().view(1, 2, 3)
+    covered = torch.ones(1, 2, dtype=torch.bool)
+    Zbuf = torch.full((H, W), 1e9, dtype=torch.float64)
+    if hasattr(core, "texel_visibility"):
+        _, _, _, vis = core.texel_visibility(Pt, covered, CAM, Zbuf, W, H)
+    else:   # the starting code, inline in reproject()
+        xs, ys, Zt = core.project(Pt.reshape(-1, 3), CAM, W, H)
+        xs, ys, Zt = xs.view(1, 2), ys.view(1, 2), Zt.view(1, 2)
+        inimg = (xs >= 0) & (xs <= W - 1) & (ys >= 0) & (ys <= H - 1) & covered
+        xi, yi = xs.round().long().clamp(0, W - 1), ys.round().long().clamp(0, H - 1)
+        vis = inimg & (Zt - Zbuf[yi, xi] < 0.01)
+    check("visibility: a texel behind the camera is not seen, one in front is", vis.tolist() == [[False, True]],
+          f"visible {vis.tolist()}")
+
+
+PARTS = {"perspective": part_perspective}
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--part", nargs="*", choices=sorted(PARTS), default=list(PARTS))
+    args = ap.parse_args()
+    torch.manual_seed(0)
+    for name in args.part:
+        print(f"== {name}")
+        PARTS[name]()
+    print("FAIL" if FAILED else "PASS", f"({len(FAILED)} failed)" if FAILED else "")
+    return 1 if FAILED else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
