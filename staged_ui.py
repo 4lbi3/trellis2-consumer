@@ -17,7 +17,7 @@ import gradio as gr
 from PIL import Image
 
 from downloads_ui import Menu, refresh
-from engine import MESHOPT_MAX_FACES
+from engine import MESHOPT_MAX_FACES, InputImageError
 from stages.artifacts import Job, read_meta, shape_preview, thumbnail
 from stages.registry import ShapeParams, TextureParams
 
@@ -562,7 +562,10 @@ def build_staged_tab(registry, runtime, jobs_root, window, landmarks_ready, othe
             progress(0, desc="Removing the background")
             background = str(job.run_background(registry.default("background").key))
             made = {"background": background}
-        folder = job.run_shape(key, params, background=background, progress=lambda f, t: progress(f, desc=t))
+        try:
+            folder = job.run_shape(key, params, background=background, progress=lambda f, t: progress(f, desc=t))
+        except InputImageError as e:      # a cut-out the crop cannot use: the reason, before the shape model runs
+            raise gr.Error(str(e)) from e
         return {"job": path, "folder": str(folder), "seed": int(seed), **made}
 
     def upload_mesh(req, file):

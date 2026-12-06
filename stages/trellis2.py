@@ -228,6 +228,8 @@ class Trellis2Shape:
         self.runtime, self.pipeline = runtime, pipeline
 
     def generate(self, rgba, params, ctx):
+        from engine import check_cutout
+        check_cutout(rgba)          # before loading the models: the same refusals as the normal mode
         pipe = self.runtime.engine([self.pipeline]).pipe
         try:
             return self._generate(rgba, params, ctx)
@@ -387,6 +389,8 @@ class Trellis2MeshTexturer:
         return slat, guides
 
     def texture(self, mesh, rgba, params, output, ctx, state=None):
+        from engine import check_cutout
+        check_cutout(rgba)          # its conditioning crops the cut-out as the shape models do
         try:
             return self._texture(mesh, rgba, params, output, ctx, state)
         except BaseException as e:
