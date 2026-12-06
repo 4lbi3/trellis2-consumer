@@ -10,7 +10,7 @@ from pathlib import Path
 import gradio as gr
 
 from stages.artifacts import read_meta, shape_preview, thumbnail
-from staged_ui import caption, clicked, generated, headline
+from staged_ui import caption, clicked, generated, headline, post_note, ref
 
 KINDS = (("Textured models", "texture"), ("Shapes", "shape"), ("Cut-outs", "background"))
 CSS = """
@@ -82,11 +82,16 @@ class Library:
         return [(p, self.artifact(p)) for p in sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)]
 
     def item(self, kind, path, folder):
-        """(picture, caption) of a file in the gallery."""
+        """(picture, caption) of a file in the gallery. Every caption ends with the file's `ref`: no two are alike."""
+        picture, text = self._item(kind, path, folder)
+        return picture, f"{text} · {ref(path)}"
+
+    def _item(self, kind, path, folder):
         if folder is not None and path.parent == folder:
             return str(thumbnail(folder) or path), f"{caption(folder)} · {when(path)}"
-        if folder is not None:                # a step after the texture
-            return str(self.glb_thumbnail(path)), f"{caption(folder)} · photo reprojected · {when(path)}"
+        if folder is not None:                # a step after the texture: what it did
+            return str(self.glb_thumbnail(path)), f"{caption(folder)} · {post_note(read_meta(path.parent))} · " \
+                                                  f"{when(path)}"
         if kind == "background":
             return str(path), f"Generate · {when(path)}"
         params = (find_report(path) or {}).get("params") or {}
@@ -95,9 +100,13 @@ class Library:
         return str(self.glb_thumbnail(path)), f"{made} · {when(path)}"
 
     def opens(self, path, folder):
-        """What the Staged tab opens for a result: its folder, the job of a TRELLIS.2 run of Generate, or None."""
+        """What the Staged tab opens for a result: the file itself when it is in a stage result's folder (the Staged
+        tab shows that very file: a texture's original or a post-processed version), the job of a TRELLIS.2 run of
+        Generate, or None."""
+        if folder is not None:
+            return Path(path)
         job = Path(path).resolve().parent
-        return folder or (job if job.parent in self.roots and generated(job) else None)
+        return job if job.parent in self.roots and generated(job) else None
 
     def input_of(self, path, folder):
         """The photo a result comes from, when it is known."""
@@ -132,6 +141,8 @@ def build_history_tab(library, staged, summary):
         path, folder, _ = rows[i]
         path, folder = Path(path), Path(folder) if folder else None
         text = headline(read_meta(folder)) if folder is not None else ""
+        if folder is not None and kind == "texture" and path.parent != folder:      # a post-processed version
+            text += "\n\n" + post_note(read_meta(path.parent), bold=True)
         if folder is None and kind == "texture":
             report = find_report(path)
             text = summary(report) if report else ""
