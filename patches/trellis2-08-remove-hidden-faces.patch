@@ -9,7 +9,7 @@ diff --git a/o-voxel/o_voxel/postprocess.py b/o-voxel/o_voxel/postprocess.py
  
  
  def _vertex_normals(vertices, faces):
-@@ -21,6 +22,89 @@
+@@ -21,6 +22,118 @@
      return torch.nn.functional.normalize(vn, dim=-1)
  
  
@@ -63,6 +63,7 @@ diff --git a/o-voxel/o_voxel/postprocess.py b/o-voxel/o_voxel/postprocess.py
 +        i = to_idx(p)
 +        occ[i[:, 0], i[:, 1], i[:, 2]] = True
 +    del tri
++    _mark_large_faces(occ, orig_vertices, of, grid, to_idx)
 +    # empty space not connected to the grid border (6-connectivity) is enclosed
 +    # holes narrower than about 2 * close voxels do not connect a cavity to the outside
 +    walls = occ
@@ -96,10 +97,38 @@ diff --git a/o-voxel/o_voxel/postprocess.py b/o-voxel/o_voxel/postprocess.py
 +    return ~seen & (thin_front | enclosed_front)
 +
 +
++def _mark_large_faces(occ, vertices, faces, grid, to_idx, block=1 << 20, max_points=1 << 22):
++    """Mark the cells of `occ` crossed by the triangles whose longest edge spans more than 2 cells.
++
++    The vertices, centroids and edge midpoints marked by _hidden_faces are at most one cell apart on a triangle
++    whose edges span up to 2 cells (the decoded meshes: almost all of them), but they leave most of the cells
++    crossed by a larger triangle empty, so that the walls of a coarsely triangulated surface can be crossed.
++    Such a triangle gets a barycentric lattice of k + 1 points per edge, k = its longest edge in cells rounded
++    up: neighbouring samples are at most one cell apart, as on the small triangles."""
++    for s in range(0, faces.shape[0], block):
++        tri = vertices[faces[s:s + block]]
++        k = torch.ceil((tri - tri.roll(1, dims=1)).norm(dim=2).amax(dim=1) * grid).long()
++        large = (k > 2).nonzero()[:, 0]
++        tri, k = tri[large], k[large]
++        for kk in k.unique().tolist():
++            a = torch.arange(kk + 1, device=vertices.device)
++            i, j = torch.meshgrid(a, a, indexing="ij")
++            keep = i + j <= kk
++            i, j = i[keep], j[keep]
++            w = torch.stack([kk - i - j, i, j], dim=1).to(vertices.dtype) / kk  # (points, 3)
++            t = tri[k == kk]
++            for c in range(0, t.shape[0], max(1, max_points // w.shape[0])):
++                p = torch.einsum("lc,tcd->tld", w, t[c:c + max(1, max_points // w.shape[0])]).reshape(-1, 3)
++                x = to_idx(p)
++                occ[x[:, 0], x[:, 1], x[:, 2]] = True
++                del p, x
++        del tri, k, large
++
++
  def _vertex_tangents(vertices, faces, uvs, normals):
      """Per-vertex tangents (xyz + handedness w) in the glTF convention for the baked textures.
  
-@@ -75,6 +159,7 @@
+@@ -75,6 +188,7 @@
      verbose: bool = False,
      use_tqdm: bool = False,
      normal_map: bool = False,
@@ -107,7 +136,7 @@ diff --git a/o-voxel/o_voxel/postprocess.py b/o-voxel/o_voxel/postprocess.py
  ):
      """
      Convert an extracted mesh to a GLB file.
-@@ -100,6 +185,9 @@
+@@ -100,6 +214,9 @@
          mesh_cluster_smooth_strength: strength of smoothing for clustering in uv unwrapping
          mesh_cluster_max_faces: split clusters larger than this before xatlas (0 = never); bounds the
              UV unwrapping time when the fast clustering leaves one very large cluster
@@ -117,7 +146,7 @@ diff --git a/o-voxel/o_voxel/postprocess.py b/o-voxel/o_voxel/postprocess.py
          verbose: whether to print verbose messages
          normal_map: also bake a tangent-space normal map of the original (full-resolution) surface and
              export vertex tangents, so a strongly decimated mesh keeps the fine geometric detail
-@@ -237,6 +325,15 @@
+@@ -237,6 +354,15 @@
          if verbose:
              print(f"After remeshing: {mesh.num_vertices} vertices, {mesh.num_faces} faces")
          
