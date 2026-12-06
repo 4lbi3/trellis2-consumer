@@ -20,6 +20,8 @@ os.environ.update(HF_HOME=tmp.name, HF_HUB_OFFLINE="1")
 for name in ("HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "HF_HUB_CACHE", "TRIPOSG_WEIGHTS"):
     os.environ.pop(name, None)
 os.environ["HF_HUB_DISABLE_IMPLICIT_TOKEN"] = "1"
+for name in ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES"):
+    os.environ.pop(name, None)            # torch is the stub below: masks meant for the real one do not apply
 # a CUDA build that sees its GPU: the registry tells apart the weights to download and a model that cannot start
 GPU = types.SimpleNamespace(is_available=lambda: True)
 sys.modules.setdefault("torch", types.SimpleNamespace(version=types.SimpleNamespace(hip=None, cuda="12.8"), cuda=GPU))
