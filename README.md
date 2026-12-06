@@ -610,16 +610,22 @@ same frame). It adds 2–3 seconds to the export.
   without (13.4° if the green channel is read inverted, so the orientation convention is the right one).
 - The decoder winds every quad by its grid axis, not by inside and outside, so neighbouring faces of the
   full-resolution mesh can have opposite normals (6–20% of the two-face edges on nine decoded meshes), and a plain sum
-  cancelled there: pits and speckles in the normal map. `patches/trellis2-19` flips the face normals around a vertex to
-  the side of its largest face, and the three corner normals of a triangle to one side, before interpolating. On the
-  same decoded mesh only the normal texture changes; geometry, UVs, tangents and the other textures stay byte-identical
-  (six objects, RTX 3060).
+  cancelled there: pits and speckles in the normal map. `patches/trellis2-19` sums, per vertex, the area-weighted
+  products n nᵀ of the unit face normals, which do not depend on the winding. At a texel each corner then takes the
+  normal it has for the sampled face: its neighbours turned to that face's side and weighted by the cosine of their
+  angle to it. Nearly parallel faces count as in a plain average; a perpendicular one counts zero, so on a sharp edge
+  each face keeps its own normal, with no jump at 90° (a first version oriented the neighbours by the sign of a dot
+  product with the vertex's largest face, which cannot orient a perpendicular face: 70° of change on a right-angle
+  edge when only the neighbour was flipped). On the same decoded mesh only the normal texture changes; geometry, UVs,
+  tangents and the other textures stay byte-identical (six objects, RTX 3060, first version).
   The normals are computed a block of faces at a time: on a 22M-face mesh (RTX 3060) the step takes 0.7 GiB on top of
   its inputs instead of 2.1 before trellis2-19, in 0.34 s instead of 0.10 s, and the export's allocated peak is the one of
   before (bonsai at `1024`, full pipeline: 4.36 GiB). Its reserved peak under a 5.5 GiB cap is 5.00 GiB, against 4.71
   without `patches/flexgemm-03`; part of it is cache the allocator keeps when there is room: under a 5.0 GiB cap the same
   run reserves 4.79 GiB and writes the same GLB, byte for byte. `tests/normal_map/winding_check.py`
-  (CPU, seconds) flips half of the faces of two meshes at random and checks that the baked normals stay the same.
+  (CPU, seconds) flips half of the faces of two meshes at random and checks that the baked normals stay the same, then
+  flips the faces of a sharp edge one at a time at 90° and around it and checks the sampled face's normal. The memory
+  and time figures above are of the first version.
 - A pair of boots at `512`: generation 4:28 (the same image at `1024` took 40 minutes), export ~20 s.
   At 20k faces with the normal map, seams, wrinkles and laces are sharper than at 100k faces without
   it, in a 2.4 MB GLB (measured with the normal map still lossy).

@@ -5,6 +5,11 @@ Usage: python tests/normal_map/winding_check.py [--postprocess FILE]
 A sphere and a rotated box with sharp edges are meshed on a voxel grid as the decoder does, every quad wound by its
 grid axis. Half of the faces are then flipped at random (seeded), the barycentric coordinates of the texels with them,
 and the code of the bake (_surface_normals) runs on both meshes: the normals must stay the same and near the true ones.
+Then two triangles on a sharp edge, the case where the side of a neighbouring face cannot be told by the sign of a
+dot product: each face is flipped alone and both together, either face is the larger, either is the one sampled, and the
+angle between them is 90 degrees exactly or close to it. The normal at a texel must not change with the flips, must be
+the sampled face's own normal when its neighbour is perpendicular, and must leave it only gradually as the angle moves
+away from 90 degrees.
 Control: a plain area-weighted sum on the same meshes must fail, or the test proves nothing. Prints PASS or FAIL.
 """
 import argparse
@@ -119,6 +124,58 @@ def check(name, sdf, normals, bake):
     return ok
 
 
+# degrees between the normals of the two faces of the sharp edge; 90 is the case the sign of a dot product cannot orient
+EDGE_ANGLES = (90.0, 89.9, 90.1, 89.0, 91.0, 85.0, 95.0, 80.0, 100.0)
+EDGE_UVW = (0.45, 0.45, 0.10)  # a texel near the shared edge, on the corners in the order of the face
+EDGE_SAME = 0.01  # degrees: the largest change with the winding, and the largest distance from the own normal at 90
+EDGE_SLOPE = 2.0  # degrees of distance from the own normal allowed per degree away from 90
+
+
+def edge_mesh(degrees, length):
+    """Face 0 = (0, 1, 2) in the plane z = 0, normal +z, area 0.5; face 1 = (1, 0, 3) shares the edge 0-1 and has its
+    normal `degrees` away from +z, area length / 2. degrees = 90, length = 0.8 is the case found by the review."""
+    a = math.radians(degrees)
+    c, s = (0.0, 1.0) if degrees == 90 else (math.cos(a), math.sin(a))  # exactly perpendicular: no rounding to orient it
+    vertices = torch.tensor([[0, 0, 0], [1, 0, 0], [0, 1, 0], [0, -length * c, length * s]])
+    return vertices.float(), torch.tensor([[0, 1, 2], [1, 0, 3]], dtype=torch.int32)
+
+
+def own_normal(vertices, face):
+    v0, v1, v2 = vertices[face.long()].double()
+    return torch.nn.functional.normalize(torch.linalg.cross(v1 - v0, v2 - v0), dim=0).float()
+
+
+def edge_check(bake):
+    """Every flip of the two faces, both sizes, both sampled faces, the angles above; prints one line per group."""
+    ok = True
+    for length in (0.8, 1.25):
+        for sampled in (0, 1):
+            change = distance = excess = 0.0
+            for degrees in EDGE_ANGLES:
+                vertices, faces = edge_mesh(degrees, length)
+                own = own_normal(vertices, faces[sampled])
+                got = []
+                for flip in ((False, False), (True, False), (False, True), (True, True)):
+                    f = torch.stack([faces[i][[0, 2, 1]] if flip[i] else faces[i] for i in range(2)])
+                    uvw = torch.tensor(EDGE_UVW)[[0, 2, 1] if flip[sampled] else [0, 1, 2]]
+                    for side in (own, -own):
+                        n = bake(vertices, f, torch.tensor([sampled], dtype=torch.int32), uvw[None], side[None])[0]
+                        got.append(n * (side @ own).sign())  # back to the side of `own`, to compare them all
+                got = torch.stack(got)
+                change = max(change, float(angle(got, got[:1].expand_as(got)).max()))
+                d = float(angle(got, own[None].expand_as(got)).max())
+                if degrees == 90.0:
+                    distance = max(distance, d)
+                else:
+                    excess = max(excess, d - EDGE_SLOPE * abs(degrees - 90.0))
+            good = change <= EDGE_SAME and distance <= EDGE_SAME and excess <= 0
+            ok &= good
+            print(f"  sharp edge, areas 1 : {length:g}, face {sampled} sampled: change "
+                  f"with the flips max {change:.4f} deg; at 90 deg {distance:.4f} deg from its own normal; near 90 "
+                  f"{max(excess, 0):.4f} deg beyond {EDGE_SLOPE:g} deg per deg: {'ok' if good else 'FAILS'}")
+    return ok
+
+
 def load(path):
     """The real postprocess.py. Its GPU extensions are replaced by placeholders: the normals only use PyTorch, and
     importing them would start the GPU runtime."""
@@ -144,9 +201,9 @@ def main():
         sys.exit("FAIL: this o_voxel.postprocess has no _surface_normals (patches/trellis2-19 not applied)")
     shapes = [("sphere", sphere, sphere_normals), ("box", box, box_normals)]
     print("bake:")
-    ok = all([check(*s, pp._surface_normals) for s in shapes])
+    ok = all([check(*s, pp._surface_normals) for s in shapes] + [edge_check(pp._surface_normals)])
     print("control (plain sum), must fail:")
-    control = any([check(*s, plain_sum) for s in shapes])
+    control = any([check(*s, plain_sum) for s in shapes] + [edge_check(plain_sum)])
     print("PASS" if ok and not control else "FAIL")
     sys.exit(0 if ok and not control else 1)
 
